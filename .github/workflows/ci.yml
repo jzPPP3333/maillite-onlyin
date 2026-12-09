@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master, dev, 'feat/**', 'fix/**', 'perf/**', 'hotfix/**']
+  pull_request:
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  build-test-and-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify version consistency & doc tone
+        run: |
+          sh ./scripts/bump-version.sh --check
+          sh ./scripts/check-doc-tone.sh
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install frontend dependencies, test & build
+        working-directory: web
+        run: |
+          npm ci --no-audit --no-fund
+          npm test
+          npm run build
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: 'go.mod'
+          check-latest: true
+
+      - name: Run Go race tests & zero-outbound binary audit
+        run: |
+          go test -race -v ./cmd/... ./internal/...
+          CGO_ENABLED=0 GOOS=darwin  GOARCH=arm64 go build -trimpath -o bin/maillite-onlyin-darwin ./cmd/mailbox-hub
+          CGO_ENABLED=0 GOOS=linux   GOARCH=amd64 go build -trimpath -o bin/maillite-onlyin-linux ./cmd/mailbox-hub
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -o bin/maillite-onlyin-win.exe ./cmd/mailbox-hub
+          for b in bin/maillite-onlyin-darwin bin/maillite-onlyin-linux bin/maillite-onlyin-win.exe; do
+            if strings "$b" | grep -Eq "(translate\.google|api\.telegram\.org|api\.day\.app|net/smtp)"; then
+              echo "ERROR: $b contains unexpected non-IMAP outbound symbols!" >&2
+              exit 1
+            fi
+          done

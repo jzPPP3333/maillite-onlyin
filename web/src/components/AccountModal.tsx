@@ -1,0 +1,345 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import { X, Layers, UserPlus, Server, KeyRound, AlertCircle, CheckCircle2 } from 'lucide-react';
+import type { Account, ProviderPreset } from '../api/client';
+import { localizePreset, useI18n } from '../i18n';
+import { buildAccountSwitcherList } from '../utils/accountDetail';
+import { parseAccountConnectionError } from '../utils/accountError';
+import { AccountStatusDot, ProviderBadge } from './ProviderBadge';
+import { BatchImportPanel } from './account/BatchImportPanel';
+import { ProviderPickerGrid } from './account/ProviderPickerGrid';
+import { SingleAccountForm } from './account/SingleAccountForm';
+
+export interface AccountModalProps {
+  open: boolean;
+  editingAccount: Account | null;
+  accounts?: Account[];
+  onSelectAccount?: (acc: Account) => void;
+  onSyncAccount?: (id: number) => void;
+  presets: ProviderPreset[];
+  onClose: () => void;
+  onSaved: () => void;
+}
+
+export const AccountModal: React.FC<AccountModalProps> = ({
+  open,
+  editingAccount,
+  accounts = [],
+  onSelectAccount,
+  onSyncAccount,
+  presets,
+  onClose,
+  onSaved,
+}) => {
+  const { isEn, tr } = useI18n();
+  const [tab, setTab] = useState<'single' | 'batch'>('single');
+  const [step, setStep] = useState<'pick' | 'form'>('pick');
+  const [selectedPreset, setSelectedPreset] = useState<ProviderPreset | null>(
+    null
+  );
+  const [recentlyHandledEmail, setRecentlyHandledEmail] = useState('');
+
+  useEffect(() => {
+    if (!open) {
+      setRecentlyHandledEmail('');
+      return;
+    }
+    setTab('single');
+    if (editingAccount) {
+      setStep('form');
+      setSelectedPreset(null);
+    } else {
+      setStep('pick');
+      setSelectedPreset(presets.find((p) => p.provider === 'gmail') || null);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, editingAccount?.id]);
+
+  const localizedPresets = useMemo(
+    () => presets.map((p) => localizePreset(p, isEn)),
+    [presets, isEn]
+  );
+
+  const editingErr = useMemo(
+    () =>
+      editingAccount && editingAccount.status === 'error' && editingAccount.last_error
+        ? parseAccountConnectionError(editingAccount.last_error)
+        : null,
+    [editingAccount]
+  );
+
+  const errorAccounts = useMemo(
+    () =>
+      accounts.filter((a) => a.status === 'error' && Boolean(a.last_error)),
+    [accounts]
+  );
+
+  const switcherAccounts = useMemo(() => {
+    if (!editingAccount || !onSelectAccount) {
+      return [];
+    }
+    return buildAccountSwitcherList(accounts);
+  }, [editingAccount, onSelectAccount, accounts]);
+
+  const handleCompletedCurrentAccount = (completedEmail: string): boolean => {
+    if (!editingAccount || !editingErr || !onSelectAccount) return false;
+    const remaining = errorAccounts.filter((a) => a.id !== editingAccount.id);
+    if (remaining.length === 0) return false;
+    setRecentlyHandledEmail(completedEmail);
+    onSelectAccount(remaining[0]);
+    return true;
+  };
+
+  if (!open) return null;
+
+  const selectProviderCard = (p: ProviderPreset) => {
+    setSelectedPreset(p);
+    setStep('form');
+  };
+
+  return (
+    <div
+      data-mh-modal-open="1"
+      role="dialog"
+      aria-modal="true"
+      className="fixed inset-0 z-50 bg-black/45 dark:bg-black/65 backdrop-blur-xs flex items-center justify-center p-4 desktop-no-drag"
+    >
+      <div className="bg-white dark:bg-tg-panel rounded-2xl shadow-xl border border-slate-200 dark:border-tg-elevated w-full max-w-2xl overflow-hidden flex flex-col max-h-[90vh]">
+        {/* 弹窗头部 */}
+        <div className="px-6 py-4 border-b border-slate-100 dark:border-tg-border flex items-center justify-between gap-3 shrink-0">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <h3 className="text-base font-semibold text-slate-900 dark:text-tg-text truncate">
+              {editingAccount
+                ? editingErr?.kind === 'auth'
+                  ? tr(
+                      `重新认证邮箱 · ${editingAccount.email}`,
+                      `Re-authenticate · ${editingAccount.email}`
+                    )
+                  : editingErr
+                  ? tr(
+                      `修复邮箱连接 · ${editingAccount.email}`,
+                      `Fix Connection · ${editingAccount.email}`
+                    )
+                  : tr(
+                      `邮箱详情 · ${editingAccount.email}`,
+                      `Mailbox Details · ${editingAccount.email}`
+                    )
+                : tr('添加邮箱账户', 'Add Mailbox')}
+            </h3>
+            {editingErr && (
+              <span className="shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-rose-50 text-rose-700 border border-rose-200/90 dark:bg-rose-500/15 dark:text-rose-300 dark:border-rose-500/30">
+                {editingErr.kind === 'auth' ? (
+                  <KeyRound className="w-3 h-3" />
+                ) : (
+                  <AlertCircle className="w-3 h-3" />
+                )}
+                <span>
+                  {editingErr.kind === 'auth'
+                    ? tr('需重新认证', 'Re-auth Needed')
+                    : editingErr.kind === 'proxy'
+                    ? tr('代理/网络超时', 'Proxy / Timeout')
+                    : tr('连接异常', 'Connection Error')}
+                </span>
+              </span>
+            )}
+            {!editingAccount && (
+              <span className="hidden sm:inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium bg-blue-50 text-blue-700 border border-blue-100 dark:bg-blue-500/15 dark:text-blue-300 dark:border-blue-500/30">
+                {tr(
+                  `${presets.length} 家内置预设 · 含授权码指引`,
+                  `${presets.length} Presets · App Password Guides`
+                )}
+              </span>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            title={tr('关闭', 'Close')}
+            aria-label={tr('关闭', 'Close')}
+            className="p-1 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 dark:text-tg-muted dark:hover:text-white dark:hover:bg-tg-hover cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        {/* 已添加邮箱快速切换栏：异常邮箱置顶靠前，无需关闭弹窗即可自由点选任意已绑邮箱查看详情或修复 */}
+        {editingAccount && onSelectAccount && (switcherAccounts.length > 0 || recentlyHandledEmail) && (
+          <div className="px-6 py-2.5 bg-slate-50/80 dark:bg-tg-canvas-deep border-b border-slate-100 dark:border-tg-border space-y-2 shrink-0">
+            {recentlyHandledEmail && (
+              <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-emerald-700 dark:text-emerald-300">
+                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                <span>
+                  {tr(
+                    `已处理 ${recentlyHandledEmail}，已为您切换至下一个待修复邮箱`,
+                    `Updated ${recentlyHandledEmail} — switched to the next mailbox needing attention`
+                  )}
+                </span>
+              </div>
+            )}
+
+            {switcherAccounts.length > 0 && (
+              <div className="flex items-center gap-2 overflow-x-auto no-scrollbar">
+                <span className="shrink-0 text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                  {errorAccounts.length > 0
+                    ? tr(
+                        `已绑邮箱 (${switcherAccounts.length} · ${errorAccounts.length} 异常):`,
+                        `Mailboxes (${switcherAccounts.length} · ${errorAccounts.length} failed):`
+                      )
+                    : tr(
+                        `已绑邮箱 (${switcherAccounts.length}):`,
+                        `Mailboxes (${switcherAccounts.length}):`
+                      )}
+                </span>
+                <div className="flex items-center gap-1.5">
+                  {switcherAccounts.map((acc) => {
+                    const active = acc.id === editingAccount.id;
+                    const isErr = acc.status === 'error' && Boolean(acc.last_error);
+                    const parsed = isErr
+                      ? parseAccountConnectionError(acc.last_error)
+                      : null;
+                    const tag = parsed
+                      ? parsed.kind === 'auth'
+                        ? tr('重认证', 'Auth')
+                        : parsed.kind === 'proxy'
+                        ? tr('代理', 'Proxy')
+                        : tr('异常', 'Error')
+                      : '';
+                    return (
+                      <button
+                        key={acc.id}
+                        type="button"
+                        onClick={() => {
+                          setRecentlyHandledEmail('');
+                          onSelectAccount(acc);
+                        }}
+                        title={
+                          parsed
+                            ? `${acc.email} · ${parsed.summary}`
+                            : `${acc.email} · ${tr(`${acc.total_count} 封`, `${acc.total_count} msgs`)}`
+                        }
+                        className={`shrink-0 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs transition-all cursor-pointer ${
+                          active
+                            ? isErr
+                              ? 'bg-rose-600 text-white border-rose-600 font-semibold shadow-2xs'
+                              : 'bg-tg-accent text-white border-tg-accent font-semibold shadow-2xs'
+                            : isErr
+                            ? 'bg-white hover:bg-rose-50/80 text-slate-700 border-rose-200/90 dark:bg-slate-800/90 dark:hover:bg-rose-950/40 dark:text-slate-200 dark:border-rose-500/35'
+                            : 'bg-white hover:bg-slate-100/80 text-slate-700 border-slate-200/90 dark:bg-tg-elevated dark:hover:bg-tg-hover dark:text-tg-text dark:border-white/[0.1]'
+                        }`}
+                      >
+                        <ProviderBadge provider={acc.provider} size="sm" />
+                        {!isErr && (
+                          <AccountStatusDot status={acc.status} error={acc.last_error} />
+                        )}
+                        <span className="max-w-[168px] truncate">
+                          {acc.display_name || acc.email}
+                        </span>
+                        {tag ? (
+                          <span
+                            className={`px-1.5 py-[0.5px] rounded text-[10px] font-medium ${
+                              active
+                                ? 'bg-white/20 text-white'
+                                : 'bg-rose-500/12 text-rose-700 dark:bg-rose-500/20 dark:text-rose-300'
+                            }`}
+                          >
+                            {tag}
+                          </span>
+                        ) : (
+                          acc.unread_count > 0 && (
+                            <span
+                              className={`px-1.5 py-[0.5px] rounded-full text-[10px] font-semibold tabular-nums ${
+                                active
+                                  ? 'bg-white/20 text-white'
+                                  : 'bg-slate-100 text-slate-600 dark:bg-white/[0.1] dark:text-tg-muted'
+                              }`}
+                            >
+                              {acc.unread_count}
+                            </span>
+                          )
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* 顶部模式切换栏 */}
+        {!editingAccount && (
+          <div className="px-6 pt-2.5 flex items-center justify-between border-b border-slate-100 dark:border-tg-border shrink-0">
+            <div className="flex gap-4">
+              <button
+                type="button"
+                onClick={() => setTab('single')}
+                className={`pb-2.5 px-1 text-xs font-semibold border-b-2 flex items-center gap-1.5 cursor-pointer ${
+                  tab === 'single'
+                    ? 'border-tg-accent text-tg-accent-ink dark:border-tg-accent-soft dark:text-tg-accent-soft'
+                    : 'border-transparent text-slate-500 hover:text-slate-800 dark:text-tg-muted dark:hover:text-white'
+                }`}
+              >
+                <UserPlus className="w-3.5 h-3.5" />
+                <span>{tr('选择服务商接入', 'Choose Provider')}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setTab('batch')}
+                className={`pb-2.5 px-1 text-xs font-semibold border-b-2 flex items-center gap-1.5 cursor-pointer ${
+                  tab === 'batch'
+                    ? 'border-tg-accent text-tg-accent-ink dark:border-tg-accent-soft dark:text-tg-accent-soft'
+                    : 'border-transparent text-slate-500 hover:text-slate-800 dark:text-tg-muted dark:hover:text-white'
+                }`}
+              >
+                <Layers className="w-3.5 h-3.5" />
+                <span>{tr('批量导入', 'Batch Import')}</span>
+              </button>
+            </div>
+
+            {tab === 'single' && step === 'pick' && (
+              <button
+                type="button"
+                onClick={() => {
+                  const custom = localizedPresets.find(
+                    (p) => p.provider === 'custom'
+                  );
+                  if (custom) selectProviderCard(custom);
+                }}
+                className="mb-1.5 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 dark:border-tg-border-strong hover:bg-slate-50 dark:bg-tg-elevated dark:hover:bg-tg-hover text-[11px] font-medium text-slate-600 dark:text-tg-text cursor-pointer"
+              >
+                <Server className="w-3 h-3" />
+                <span>{tr('手动 IMAP', 'Manual IMAP')}</span>
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* 主体区域 */}
+        {tab === 'single' && step === 'pick' && !editingAccount ? (
+          <ProviderPickerGrid
+            presets={presets}
+            localizedPresets={localizedPresets}
+            onSelectPreset={selectProviderCard}
+          />
+        ) : tab === 'single' ? (
+          <SingleAccountForm
+            editingAccount={editingAccount}
+            selectedPreset={selectedPreset}
+            presets={presets}
+            localizedPresets={localizedPresets}
+            onBackToPicker={() => setStep('pick')}
+            onSaved={onSaved}
+            onSyncAccount={onSyncAccount}
+            onCompletedCurrentAccount={handleCompletedCurrentAccount}
+            onClose={onClose}
+          />
+        ) : (
+          <BatchImportPanel
+            localizedPresets={localizedPresets}
+            onSaved={onSaved}
+            onClose={onClose}
+          />
+        )}
+      </div>
+    </div>
+  );
+};

@@ -1,0 +1,1300 @@
+import { IS_LITE_EDITION } from '../edition';
+import { copyHostClipboard, isHostApp } from '../platform/bridge';
+import {
+  checkGitHubReleaseFromBrowser,
+  compareSemVerTags,
+  rewriteUrlWithUpdateSource,
+} from '../utils/updateRelease';
+
+export { compareSemVerTags, rewriteUrlWithUpdateSource };
+
+export type MailFilter =
+  | 'all'
+  | 'unread'
+  | 'otp'
+  | 'starred'
+  | 'sent'
+  | 'spam'
+  | 'feedback';
+
+export interface OverviewCounts {
+  total: number;
+  unread: number;
+  otp: number;
+  starred: number;
+  sent?: number;
+  spam?: number;
+  spam_unread?: number;
+  feedback?: number;
+  feedback_unread?: number;
+}
+
+export interface Account {
+  id: number;
+  email: string;
+  display_name: string;
+  provider: string;
+  imap_host: string;
+  imap_port: number;
+  smtp_host?: string;
+  smtp_port?: number;
+  auth_type?: 'password' | 'oauth2' | string;
+  proxy_mode: 'auto_proxy' | 'direct' | 'custom' | string;
+  custom_proxy: string;
+  initial_fetch_limit: number;
+  sort_order: number;
+  enabled: boolean;
+  uid_validity: number;
+  last_synced_uid: number;
+  status: 'idle' | 'connecting' | 'syncing' | 'listening' | 'error' | 'disabled' | string;
+  last_error: string;
+  last_sync_at?: string;
+  created_at: string;
+  unread_count: number;
+  total_count: number;
+  has_password: boolean;
+  has_oauth_token?: boolean;
+  oauth_provider?: string;
+  oauth_client_id?: string;
+  oauth_tenant?: string;
+  oauth_scope?: string;
+  oauth_expires_at?: string;
+  full_sync_done?: boolean;
+  syncing_full?: boolean;
+  sync_queued?: boolean;
+  sync_synced?: number;
+  sync_total?: number;
+}
+
+export interface AccountInput {
+  email: string;
+  display_name?: string;
+  provider?: string;
+  imap_host?: string;
+  imap_port?: number;
+  smtp_host?: string;
+  smtp_port?: number;
+  auth_type?: 'password' | 'oauth2' | string;
+  password?: string;
+  oauth_ticket?: string;
+  oauth_provider?: string;
+  oauth_client_id?: string;
+  oauth_client_secret?: string;
+  oauth_tenant?: string;
+  oauth_refresh_token?: string;
+  proxy_mode?: string;
+  custom_proxy?: string;
+  initial_fetch_limit?: number;
+  enabled?: boolean;
+}
+
+export interface OutlookAuthFlowSnapshot {
+  flow_id: string;
+  mode: 'pkce' | 'device_code' | string;
+  status: 'pending' | 'authorized' | 'failed' | 'cancelled' | string;
+  auth_url?: string;
+  redirect_uri?: string;
+  user_code?: string;
+  verification_uri?: string;
+  expires_in?: number;
+  interval?: number;
+  resolved_client_id: string;
+  resolved_tenant: string;
+  resolved_email?: string;
+  oauth_ticket?: string;
+  expires_at?: string;
+  scope?: string;
+  error?: string;
+}
+
+export interface StartOutlookOAuthInput {
+  mode: 'pkce' | 'device_code';
+  account_id?: number;
+  email?: string;
+  client_id?: string;
+  client_secret?: string;
+  tenant?: string;
+  redirect_uri?: string;
+  proxy_mode?: string;
+  custom_proxy?: string;
+  include_smtp?: boolean;
+}
+
+export interface ProviderPreset {
+  provider: string;
+  label: string;
+  domain_desc: string;
+  category: string;
+  badge: string;
+  imap_host: string;
+  imap_port: number;
+  default_proxy_mode: string;
+  needs_imap_id: boolean;
+  auth_hint: string;
+  auth_url: string;
+  auth_button_label: string;
+  secondary_url?: string;
+  secondary_label?: string;
+}
+
+export interface Attachment {
+  id: number;
+  message_id: number;
+  part_id: string;
+  filename: string;
+  content_type: string;
+  content_id?: string;
+  is_inline: boolean;
+  size: number;
+  cached: boolean;
+}
+
+export interface MessageSummary {
+  id: number;
+  account_id: number;
+  account_email: string;
+  account_name: string;
+  account_provider: string;
+  uid: number;
+  mailbox?: string;
+  message_id: string;
+  subject: string;
+  from_name: string;
+  from_address: string;
+  to_address: string;
+  cc_address?: string;
+  reply_to?: string;
+  received_at: string;
+  snippet: string;
+  otp_code: string;
+  verify_url?: string;
+  otp_ttl_sec?: number;
+  otp_platform?: string;
+  otp_consumed_at?: number;
+  otp_consumed_by?: string;
+  direction?: 'inbound' | 'outbound' | string;
+  is_read: boolean;
+  is_starred: boolean;
+  has_attachments: boolean;
+  raw_size: number;
+}
+
+export interface MessageDetail extends MessageSummary {
+  in_reply_to?: string;
+  references?: string;
+  text_body: string;
+  html_body: string;
+  has_remote_images?: boolean;
+  translated_subject: string;
+  translated_body: string;
+  translated_html?: string;
+  has_translated_html: boolean;
+  attachments: Attachment[];
+}
+
+export type TGSenderCategory = 'people' | 'feeds';
+export type TGSenderCategoryFilter = 'all' | 'people' | 'feeds';
+
+export type TGSceneKey = 'security' | 'people' | 'billing' | 'dev' | 'promo';
+export type TGListGroupSortMode = 'time' | 'scene' | 'unread_first' | 'volume';
+
+export interface TGCategoryCounts {
+  all: number;
+  people: number;
+  feeds: number;
+}
+
+export type TGPrefAction =
+  | 'pin'
+  | 'unpin'
+  | 'mute'
+  | 'unmute'
+  | 'archive'
+  | 'unarchive'
+  | 'set_people'
+  | 'set_feeds'
+  | 'clear_category'
+  | 'set_scene:security'
+  | 'set_scene:people'
+  | 'set_scene:billing'
+  | 'set_scene:dev'
+  | 'set_scene:promo'
+  | 'clear_scene';
+
+export interface TGCustomFolder {
+  id: number;
+  name: string;
+  icon: string;
+  color: string;
+  sort_order: number;
+  sender_keys: string[];
+  account_ids: number[];
+  patterns?: string[];
+  thread_count: number;
+  unread_count: number;
+}
+
+export interface TGCustomFolderInput {
+  name: string;
+  icon: string;
+  color: string;
+  sender_keys?: string[];
+  account_ids?: number[];
+  patterns?: string[];
+}
+
+export interface SenderThread {
+  sender_key: string;
+  sender_name: string;
+  custom_name?: string;
+  sender_address: string;
+  category?: TGSenderCategory;
+  category_override?: '' | TGSenderCategory;
+  scene?: TGSceneKey;
+  scene_override?: '' | TGSceneKey;
+  folder_ids?: number[];
+  outbound_count?: number;
+  is_pinned: boolean;
+  is_muted: boolean;
+  is_archived: boolean;
+  total_count: number;
+  unread_count: number;
+  otp_count: number;
+  starred_count: number;
+  account_count?: number;
+  account_ids?: number[];
+  last_message_id: number;
+  last_account_id: number;
+  last_account_email: string;
+  last_account_name: string;
+  last_account_provider: string;
+  last_direction: string;
+  last_subject: string;
+  last_snippet: string;
+  last_otp_code: string;
+  last_verify_url: string;
+  last_received_at: string;
+  last_is_read: boolean;
+  last_is_starred: boolean;
+  last_has_attachments: boolean;
+}
+
+export interface ChannelThread {
+  account_id: number;
+  email: string;
+  display_name: string;
+  provider: string;
+  status: string;
+  last_error: string;
+  enabled: boolean;
+  total_count: number;
+  unread_count: number;
+  otp_count: number;
+  starred_count: number;
+  last_message_id: number;
+  last_direction: string;
+  last_from_name: string;
+  last_from_address: string;
+  last_subject: string;
+  last_snippet: string;
+  last_otp_code: string;
+  last_verify_url: string;
+  last_received_at?: string;
+  last_is_read: boolean;
+  last_is_starred: boolean;
+  last_has_attachments: boolean;
+}
+
+export interface OTPBotSummary {
+  total_count: number;
+  unread_count: number;
+  fresh_count?: number;
+  verify_only_count?: number;
+  active_bot_count?: number;
+  last_message_id: number;
+  last_sender_name: string;
+  last_account: string;
+  last_subject: string;
+  last_otp_code: string;
+  last_verify_url?: string;
+  last_received_at?: string;
+}
+
+export interface ArchivedSummary {
+  thread_count: number;
+  unread_count: number;
+}
+
+export interface ChatReplyPreview {
+  id: number;
+  direction?: 'inbound' | 'outbound' | string;
+  from_name: string;
+  from_address: string;
+  account_name: string;
+  account_email: string;
+  subject: string;
+  snippet: string;
+  received_at: string;
+  attachments?: Attachment[];
+}
+
+export interface ChatBubbleMessage extends MessageSummary {
+  in_reply_to?: string;
+  references?: string;
+  reply_to_preview?: ChatReplyPreview | null;
+  sender_key: string;
+  text_body: string;
+  text_truncated: boolean;
+  html_body?: string;
+  html_truncated?: boolean;
+  has_html: boolean;
+  has_remote_images?: boolean;
+  translated_subject: string;
+  translated_body: string;
+  translated_html?: string;
+  has_translated_html: boolean;
+  attachments: Attachment[];
+}
+
+export interface TGThreadsResponse {
+  mode: 'sender' | 'channel';
+  senders?: SenderThread[];
+  channels?: ChannelThread[];
+  total: number;
+  otp_bot: OTPBotSummary;
+  archived: ArchivedSummary;
+  category_counts?: TGCategoryCounts;
+  custom_folders?: TGCustomFolder[];
+}
+
+export interface TriageSenderCandidate {
+  sender_key: string;
+  sender_name: string;
+  sender_address: string;
+  total_count: number;
+  unread_count: number;
+  otp_count: number;
+  last_subject: string;
+  last_received_at: string;
+}
+
+export interface TGTriagePlan {
+  unread_otp_ids: number[];
+  unread_otp_count: number;
+  stale_unread_otp_count: number;
+  feed_senders: TriageSenderCandidate[];
+  total_cleanable: number;
+}
+
+export interface OutgoingAttachmentInput {
+  filename: string;
+  content_type: string;
+  data_base64: string;
+}
+
+export interface SendMailPayload {
+  account_id: number;
+  to: string;
+  cc?: string;
+  bcc?: string;
+  subject?: string;
+  text_body: string;
+  reply_to_msg_id?: number;
+  forward_from_msg_id?: number;
+  attachments?: OutgoingAttachmentInput[];
+}
+
+export interface SystemSettings {
+  global_proxy: string;
+  desktop_notify: boolean;
+  notify_sound: boolean;
+  auto_copy_otp: boolean;
+  idle_keepalive_sec: number;
+  allow_lan: boolean;
+  access_pin: string;
+  bark_enabled: boolean;
+  bark_url: string;
+  bark_only_otp: boolean;
+  bark_auto_copy: boolean;
+  public_url: string;
+  auto_pretranslate: boolean;
+  disable_online_translate?: boolean;
+  tg_bot_enabled?: boolean;
+  tg_bot_token?: string;
+  tg_chat_id?: string;
+  tg_only_otp?: boolean;
+  api_token?: string;
+  totp_enabled?: boolean;
+  outlook_client_id?: string;
+  outlook_tenant?: string;
+}
+
+export interface ProxyCandidate {
+  url: string;
+  label: string;
+  reachable_gmail: boolean;
+  latency_ms: number;
+  error?: string;
+}
+
+export interface ServiceStatus {
+  supported: boolean;
+  installed: boolean;
+  plist_path: string;
+  binary_path: string;
+}
+
+export interface TestConnectionResult {
+  success: boolean;
+  message_count: number;
+  latency_ms: number;
+  effective_route: string;
+  supports_idle: boolean;
+  auth_type?: string;
+  error?: string;
+}
+
+export class ApiRequestError extends Error {
+  status: number;
+  permissionDenied: boolean;
+
+  constructor(message: string, status: number, permissionDenied = false) {
+    super(message);
+    this.name = 'ApiRequestError';
+    this.status = status;
+    this.permissionDenied = permissionDenied;
+  }
+}
+
+async function request<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    headers: {
+      'Content-Type': 'application/json',
+      ...(init?.headers || {}),
+    },
+    ...init,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new ApiRequestError(
+      data.error || `请求失败 (${res.status})`,
+      res.status,
+      res.status === 403 && Boolean(data.permission_denied)
+    );
+  }
+  return data as T;
+}
+
+export const api = {
+  getOverview: () =>
+    request<{ counts: OverviewCounts; accounts: Account[] }>('/api/overview'),
+
+  getPresets: () => request<ProviderPreset[]>('/api/presets'),
+
+  listMessages: (params: {
+    account_id?: number;
+    filter?: MailFilter | string;
+    search?: string;
+    limit?: number;
+    offset?: number;
+  }) => {
+    const q = new URLSearchParams();
+    if (params.account_id) q.set('account_id', String(params.account_id));
+    if (params.filter) q.set('filter', params.filter);
+    if (params.search) q.set('search', params.search);
+    if (params.limit) q.set('limit', String(params.limit));
+    if (params.offset) q.set('offset', String(params.offset));
+    return request<{ items: MessageSummary[]; total: number }>(
+      `/api/messages?${q.toString()}`
+    );
+  },
+
+  getMessage: (id: number, markRead = true) =>
+    request<MessageDetail>(`/api/messages/${id}?mark_read=${markRead ? '1' : '0'}`),
+
+  getRawMessageUrl: (id: number) => `/api/messages/${id}/raw`,
+
+  getAttachmentUrl: (messageId: number, attId: number, inline = false) =>
+    `/api/messages/${messageId}/attachments/${attId}${inline ? '?inline=1' : ''}`,
+
+  translateMessage: IS_LITE_EDITION
+    ? (async () => {
+        throw new Error('Lite edition');
+      })
+    : (id: number, force = false) =>
+        request<{
+          translated_subject: string;
+          translated_body: string;
+          translated_html?: string;
+          has_translated_html: boolean;
+          source_lang: string;
+          target_lang?: string;
+        }>(`/api/messages/${id}/translate?force=${force ? '1' : '0'}`, {
+          method: 'POST',
+        }),
+
+  messageAction: (
+    action:
+      | 'mark_read'
+      | 'mark_unread'
+      | 'star'
+      | 'unstar'
+      | 'delete'
+      | 'restore'
+      | 'mark_all_read'
+      | 'mark_sender_read'
+      | 'mark_otp_read'
+      | 'mark_spam_read',
+    ids: number[] = [],
+    accountId = 0,
+    senderKey = ''
+  ) =>
+    request<{ ok: boolean; affected: number }>('/api/messages/actions', {
+      method: 'POST',
+      body: JSON.stringify({
+        action,
+        ids,
+        account_id: accountId,
+        sender_key: senderKey,
+      }),
+    }),
+
+  listTGThreads: (params: {
+    mode?: 'sender' | 'channel';
+    account_id?: number;
+    folder_id?: number;
+    category?: TGSenderCategoryFilter;
+    filter?: string;
+    sort?: 'time' | 'unread_first' | 'volume';
+    archived?: boolean;
+    search?: string;
+    limit?: number;
+    offset?: number;
+  }) => {
+    const q = new URLSearchParams();
+    if (params.mode) q.set('mode', params.mode);
+    if (params.account_id) q.set('account_id', String(params.account_id));
+    if (params.folder_id && params.folder_id > 0) {
+      q.set('folder_id', String(params.folder_id));
+    }
+    if (params.category && params.category !== 'all') {
+      q.set('category', params.category);
+    }
+    if (params.filter) q.set('filter', params.filter);
+    if (params.sort && params.sort !== 'time') {
+      q.set('sort', params.sort);
+    }
+    if (params.archived) q.set('archived', '1');
+    if (params.search) q.set('search', params.search);
+    if (params.limit) q.set('limit', String(params.limit));
+    if (params.offset) q.set('offset', String(params.offset));
+    return request<TGThreadsResponse>(`/api/tg/threads?${q.toString()}`);
+  },
+
+  updateTGPref: (senderKey: string, action: TGPrefAction) =>
+    request<{ ok: boolean; affected?: number }>('/api/tg/prefs', {
+      method: 'POST',
+      body: JSON.stringify({ sender_key: senderKey, action }),
+    }),
+
+  updateTGAlias: (senderKey: string, customName: string) =>
+    request<{
+      ok: boolean;
+      affected?: number;
+      custom_name: string;
+      sender_name?: string;
+    }>('/api/tg/prefs', {
+      method: 'POST',
+      body: JSON.stringify({
+        sender_key: senderKey,
+        action: customName.trim() ? 'set_alias' : 'clear_alias',
+        custom_name: customName,
+      }),
+    }),
+
+  updateTGPrefsBatch: (senderKeys: string[], action: TGPrefAction) =>
+    request<{ ok: boolean; affected?: number }>('/api/tg/prefs', {
+      method: 'POST',
+      body: JSON.stringify({ sender_keys: senderKeys, action }),
+    }),
+
+  listTGFolders: () =>
+    request<{ folders: TGCustomFolder[] }>('/api/tg/folders'),
+
+  createTGFolder: (input: TGCustomFolderInput) =>
+    request<TGCustomFolder>('/api/tg/folders', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+
+  updateTGFolder: (id: number, input: TGCustomFolderInput) =>
+    request<TGCustomFolder>(`/api/tg/folders/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(input),
+    }),
+
+  reorderTGFolders: (orderedIds: number[]) =>
+    request<{ folders: TGCustomFolder[] }>('/api/tg/folders/reorder', {
+      method: 'PUT',
+      body: JSON.stringify({ ordered_ids: orderedIds }),
+    }),
+
+  deleteTGFolder: (id: number) =>
+    request<{ ok: boolean }>(`/api/tg/folders/${id}`, {
+      method: 'DELETE',
+    }),
+
+  updateTGFolderMembership: (
+    folderId: number,
+    senderKey: string,
+    action: 'add' | 'remove' | 'toggle' = 'toggle'
+  ) =>
+    request<{ ok: boolean; in_folder: boolean }>(
+      `/api/tg/folders/${folderId}/membership`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ sender_key: senderKey, action }),
+      }
+    ),
+
+  getTGTriage: (accountId = 0) => {
+    const q = new URLSearchParams();
+    if (accountId > 0) q.set('account_id', String(accountId));
+    const suffix = q.toString() ? `?${q.toString()}` : '';
+    return request<TGTriagePlan>(`/api/tg/triage${suffix}`);
+  },
+
+  sendTGMail: IS_LITE_EDITION
+    ? (async () => {
+        throw new Error('Lite edition');
+      })
+    : (payload: SendMailPayload) =>
+        request<MessageSummary>('/api/tg/send', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        }),
+
+  sendMail: IS_LITE_EDITION
+    ? (async () => {
+        throw new Error('Lite edition');
+      })
+    : (payload: SendMailPayload) =>
+        request<MessageSummary>('/api/tg/send', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        }),
+
+  listTGMessages: (params: {
+    sender_key?: string;
+    account_id?: number;
+    filter?: string;
+    search?: string;
+    limit?: number;
+    offset?: number;
+  }) => {
+    const q = new URLSearchParams();
+    if (params.sender_key) q.set('sender_key', params.sender_key);
+    if (params.account_id) q.set('account_id', String(params.account_id));
+    if (params.filter) q.set('filter', params.filter);
+    if (params.search) q.set('search', params.search);
+    if (params.limit) q.set('limit', String(params.limit));
+    if (params.offset) q.set('offset', String(params.offset));
+    return request<{ items: ChatBubbleMessage[]; total: number }>(
+      `/api/tg/messages?${q.toString()}`
+    );
+  },
+
+  createAccount: (input: AccountInput) =>
+    request<Account>('/api/accounts', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+
+  batchImportAccounts: (lines: string, initialFetchLimit = 50) =>
+    request<{
+      created_count: number;
+      failed_count: number;
+      created: Account[];
+      failed: Array<{ line: string; error: string }>;
+    }>('/api/accounts/batch', {
+      method: 'POST',
+      body: JSON.stringify({ lines, initial_fetch_limit: initialFetchLimit }),
+    }),
+
+  updateAccount: (id: number, input: AccountInput) =>
+    request<Account>(`/api/accounts/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(input),
+    }),
+
+  deleteAccount: (id: number) =>
+    request<{ ok: boolean }>(`/api/accounts/${id}`, {
+      method: 'DELETE',
+    }),
+
+  reorderAccounts: (orderedIds: number[]) =>
+    request<Account[]>('/api/accounts/reorder', {
+      method: 'PUT',
+      body: JSON.stringify({ ordered_ids: orderedIds }),
+    }),
+
+  testAccount: (input: AccountInput & { account_id?: number }) =>
+    request<TestConnectionResult>('/api/accounts/test', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+
+  syncAccount: (id: number) =>
+    request<{ ok: boolean }>(`/api/accounts/${id}/sync`, { method: 'POST' }),
+
+  syncAccountFull: (id: number) =>
+    request<Account>(`/api/accounts/${id}/sync-full`, { method: 'POST' }),
+
+  syncAll: () => request<{ ok: boolean }>('/api/accounts/sync-all', { method: 'POST' }),
+
+  startOutlookOAuth: (input: StartOutlookOAuthInput) =>
+    request<OutlookAuthFlowSnapshot>('/api/oauth/outlook/start', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+
+  getOutlookOAuthFlow: (flowId: string) =>
+    request<OutlookAuthFlowSnapshot>(
+      `/api/oauth/outlook/flow/${encodeURIComponent(flowId)}`
+    ),
+
+  completeOutlookOAuthCallback: (flowId: string, callbackUrlOrCode: string) =>
+    request<OutlookAuthFlowSnapshot>(
+      `/api/oauth/outlook/flow/${encodeURIComponent(flowId)}/callback`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ callback_url_or_code: callbackUrlOrCode }),
+      }
+    ),
+
+  cancelOutlookOAuthFlow: (flowId: string) =>
+    request<{ ok: boolean }>(
+      `/api/oauth/outlook/flow/${encodeURIComponent(flowId)}/cancel`,
+      {
+        method: 'POST',
+        body: '{}',
+      }
+    ),
+
+  getSettings: () =>
+    request<{
+      settings: SystemSettings;
+      bark_url_masked?: string;
+      tg_bot_token_masked?: string;
+      api_token_masked?: string;
+      system_proxy: string;
+      data_dir: string;
+      lan_urls: string[];
+      is_loopback: boolean;
+      require_auth?: boolean;
+      locked_auth_ips?: number;
+      platform?: string;
+    }>('/api/settings'),
+
+  saveSettings: (settings: SystemSettings) =>
+    request<{
+      settings: SystemSettings;
+      bark_url_masked?: string;
+      tg_bot_token_masked?: string;
+      api_token_masked?: string;
+      require_auth?: boolean;
+      locked_auth_ips?: number;
+      lan_urls?: string[];
+    }>('/api/settings', {
+      method: 'PUT',
+      body: JSON.stringify(settings),
+    }),
+
+  unlockAuth: () =>
+    request<{ ok: boolean; cleared: number; locked_auth_ips: number }>(
+      '/api/settings/unlock-auth',
+      { method: 'POST' }
+    ),
+
+  manageAPIToken: (clear = false) =>
+    request<{
+      ok: boolean;
+      token: string;
+      api_token_masked: string;
+    }>('/api/settings/api-token', {
+      method: 'POST',
+      body: JSON.stringify({ clear }),
+    }),
+
+  setupTOTP: () =>
+    request<{ secret: string; otpauth_uri: string; qr_svg?: string }>(
+      '/api/settings/totp/setup',
+      { method: 'POST' }
+    ),
+
+  createPairing: (baseUrl: string, target: '/' | '/tg' = '/tg') =>
+    request<{
+      ticket: string;
+      pair_url: string;
+      claim_url: string;
+      qr_svg: string;
+      expires_in: number;
+    }>('/api/settings/pairing', {
+      method: 'POST',
+      body: JSON.stringify({ base_url: baseUrl, target }),
+    }),
+
+  revokeSessions: () =>
+    request<{ ok: boolean; session_epoch: number }>(
+      '/api/settings/revoke-sessions',
+      { method: 'POST' }
+    ),
+
+  enableTOTP: (secret: string, code: string) =>
+    request<{ ok: boolean; totp_enabled: boolean }>(
+      '/api/settings/totp/enable',
+      {
+        method: 'POST',
+        body: JSON.stringify({ secret, code }),
+      }
+    ),
+
+  disableTOTP: () =>
+    request<{ ok: boolean; totp_enabled: boolean }>(
+      '/api/settings/totp/disable',
+      { method: 'POST' }
+    ),
+
+  testTGBot: IS_LITE_EDITION
+    ? (async () => {
+        throw new Error('Lite edition');
+      })
+    : (payload: {
+        tg_bot_token?: string;
+        tg_chat_id?: string;
+        public_url?: string;
+      }) =>
+        request<{ ok: boolean }>('/api/notify/test-tg', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        }),
+
+  detectProxies: () =>
+    request<{ candidates: ProxyCandidate[] }>('/api/proxy/detect'),
+
+  testNotify: () =>
+    request<{ ok: boolean }>('/api/notify/test', { method: 'POST', body: '{}' }),
+
+  openNotifySettings: () =>
+    request<{ ok: boolean }>('/api/notify/open-settings', {
+      method: 'POST',
+      body: '{}',
+    }),
+
+  testBark: IS_LITE_EDITION
+    ? (async () => {
+        throw new Error('Lite edition');
+      })
+    : (payload: {
+        bark_url?: string;
+        bark_auto_copy?: boolean;
+        public_url?: string;
+      }) =>
+        request<{ ok: boolean }>('/api/notify/test-bark', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        }),
+
+  getServiceStatus: () => request<ServiceStatus>('/api/service/status'),
+
+  toggleService: (enable: boolean) =>
+    request<ServiceStatus>('/api/service/toggle', {
+      method: 'POST',
+      body: JSON.stringify({ enable }),
+    }),
+
+  getHealth: () =>
+    request<{
+      ok: boolean;
+      service: string;
+      edition: string;
+      version: string;
+    }>('/api/health'),
+
+  getSystemVersion: () => request<SystemVersionInfo>('/api/system/version'),
+
+  getUpdateConfig: () => request<UpdateConfigInfo>('/api/system/update/config'),
+
+  saveUpdateConfig: (payload: {
+    source_id?: string;
+    custom_sources?: UpdateSource[];
+    auto_update?: boolean;
+  }) =>
+    request<UpdateConfigInfo>('/api/system/update/config', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  checkSystemUpdate: IS_LITE_EDITION
+    ? async (
+        _sourceId?: string,
+        options?: { locale?: 'zh' | 'en' }
+      ): Promise<ReleaseCheckInfo> => {
+        const cfg = await request<UpdateConfigInfo>('/api/system/update/config');
+        // Lite 纯收件版仅通过浏览器直连 GitHub 官方源检查，不向第三方镜像发起 CORS 请求
+        return checkGitHubReleaseFromBrowser(cfg.runtime, {
+          locale: options?.locale,
+        });
+      }
+    : async (
+        sourceId?: string,
+        _options?: { locale?: 'zh' | 'en' }
+      ): Promise<ReleaseCheckInfo> => {
+        return request<ReleaseCheckInfo>('/api/system/update/check', {
+          method: 'POST',
+          body: JSON.stringify(sourceId ? { source_id: sourceId } : {}),
+        });
+      },
+
+  stageSystemUpdate: IS_LITE_EDITION
+    ? async (): Promise<{
+        ok: boolean;
+        staged: boolean;
+        latest_version: string;
+        staged_update?: StagedUpdateInfo | null;
+      }> => {
+        throw new Error('Self-update is disabled in Lite edition');
+      }
+    : (payload?: { source_id?: string }) =>
+        request<{
+          ok: boolean;
+          staged: boolean;
+          latest_version: string;
+          staged_update?: StagedUpdateInfo | null;
+        }>('/api/system/update/stage', {
+          method: 'POST',
+          body: JSON.stringify(payload || {}),
+        }),
+
+  applySystemUpdate: IS_LITE_EDITION
+    ? async (): Promise<{
+        ok: boolean;
+        updated: boolean;
+        latest_version: string;
+        restarting: boolean;
+        install_method?: InstallMethod;
+      }> => {
+        throw new Error('Self-update is disabled in Lite edition');
+      }
+    : (payload?: { source_id?: string }) =>
+        request<{
+          ok: boolean;
+          updated: boolean;
+          latest_version: string;
+          restarting: boolean;
+          install_method?: InstallMethod;
+        }>('/api/system/update/apply', {
+          method: 'POST',
+          body: JSON.stringify(payload || {}),
+        }),
+
+  getOTPBotAudit: () =>
+    request<{ ok: boolean; count: number; items: OTPAuditEntry[] }>(
+      '/api/tg/otp-bot/audit'
+    ),
+
+  listAgentBots: () =>
+    request<{ ok: boolean; count: number; items: AgentBot[] }>('/api/tg/bots'),
+
+  createAgentBot: (input: AgentBotCreateInput) =>
+    request<{ ok: boolean; bot: AgentBot; token: string }>('/api/tg/bots', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+
+  updateAgentBot: (
+    id: number,
+    patch: { name?: string; allowed_targets?: string; enabled?: boolean }
+  ) =>
+    request<{ ok: boolean; bot: AgentBot }>(`/api/tg/bots/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    }),
+
+  rotateAgentBot: (id: number) =>
+    request<{ ok: boolean; bot: AgentBot; token: string }>(
+      `/api/tg/bots/${id}/rotate`,
+      {
+        method: 'POST',
+        body: JSON.stringify({}),
+      }
+    ),
+
+  deleteAgentBot: (id: number) =>
+    request<{ ok: boolean }>(`/api/tg/bots/${id}`, {
+      method: 'DELETE',
+    }),
+
+  listAgentBotAudit: (botId = 0, limit = 25) =>
+    request<{ ok: boolean; count: number; items: BotAuditLog[] }>(
+      `/api/tg/bots/audit?bot_id=${botId}&limit=${limit}`
+    ),
+
+  interactOTPBot: (payload: {
+    command?: string;
+    callback_data?: string;
+    card_id?: string;
+    wizard_step?: string;
+    wizard_draft?: Record<string, string>;
+    account_id?: number;
+    lang?: string;
+    origin?: string;
+  }) =>
+    request<BotInteractResponse>('/api/tg/otp-bot/interact', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+};
+
+export interface AgentBot {
+  id: number;
+  name: string;
+  username: string;
+  token_masked: string;
+  allowed_targets: string;
+  enabled: boolean;
+  last_offset: number;
+  extract_count: number;
+  last_used_at?: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AgentBotCreateInput {
+  name: string;
+  username?: string;
+  allowed_targets?: string;
+}
+
+export interface BotAuditLog {
+  id: number;
+  bot_id: number;
+  bot_username: string;
+  action: string;
+  client_ip: string;
+  target_filter?: string;
+  domain_filter?: string;
+  matched_to?: string;
+  platform?: string;
+  message_id?: number;
+  found: boolean;
+  consumed: boolean;
+  blocked: boolean;
+  block_reason?: string;
+  created_at: string;
+}
+
+export interface BotInlineButton {
+  text: string;
+  copy_text?: string;
+  url?: string;
+  callback_data?: string;
+  danger?: boolean;
+  accent?: boolean;
+}
+
+export interface BotCardKVRow {
+  label: string;
+  value: string;
+  highlight?: '' | 'code' | 'emerald' | 'amber' | 'rose';
+}
+
+export interface BotInteractCard {
+  id: string;
+  title: string;
+  badge?: string;
+  body_lines?: string[];
+  kv_rows?: BotCardKVRow[];
+  code_block?: string;
+  airlock_note?: string;
+  edited_at?: string;
+  keyboard?: BotInlineButton[][];
+}
+
+export interface BotInteractResponse {
+  ok: boolean;
+  mode: 'append' | 'edit';
+  toast?: string;
+  filter_patch?: 'all' | 'fresh' | 'unconsumed' | 'magic' | string;
+  search_patch?: string;
+  next_wizard?: string;
+  wizard_hint?: string;
+  wizard_draft?: Record<string, string>;
+  card: BotInteractCard;
+}
+
+export interface OTPAuditEntry {
+  time: string;
+  client_ip: string;
+  user_agent?: string;
+  to_filter?: string;
+  sender?: string;
+  redacted: boolean;
+  found: boolean;
+  message_id?: number;
+  matched_to?: string;
+  has_otp: boolean;
+  has_verify: boolean;
+}
+
+export type InstallMethod =
+  | 'docker'
+  | 'homebrew'
+  | 'desktop'
+  | 'readonly_binary'
+  | 'standalone';
+
+export interface SystemVersionInfo {
+  current_version: string;
+  edition: string;
+  os: string;
+  arch: string;
+  install_method: InstallMethod;
+  desktop_portable?: boolean;
+  can_self_update: boolean;
+  upgrade_command: string;
+}
+
+export interface UpdateSource {
+  id: string;
+  name: string;
+  base_url: string;
+  builtin?: boolean;
+}
+
+export interface StagedUpdateInfo {
+  version: string;
+  edition: string;
+  install_method: InstallMethod;
+  asset_name: string;
+  asset_path?: string;
+  sha256: string;
+  source_id: string;
+  checksum_source?: string;
+  downloaded_at: string;
+  ready: boolean;
+}
+
+export interface UpdateConfigInfo {
+  runtime: SystemVersionInfo;
+  source_id: string;
+  sources: UpdateSource[];
+  auto_update: boolean;
+  can_auto_update: boolean;
+  staged_update?: StagedUpdateInfo | null;
+}
+
+export interface ReleaseItem {
+  version: string;
+  name: string;
+  published_at: string;
+  release_url: string;
+  release_notes: string;
+  asset_name?: string;
+  asset_url?: string;
+  asset_size?: number;
+  checksums_url?: string;
+  desktop_asset_name?: string;
+  desktop_asset_url?: string;
+  desktop_asset_size?: number;
+  desktop_checksums_url?: string;
+  direct_download_url?: string;
+  is_current?: boolean;
+  is_latest?: boolean;
+}
+
+export interface ReleaseCheckInfo extends SystemVersionInfo {
+  source_id?: string;
+  source_name?: string;
+  checksum_source?: string;
+  latest_version: string;
+  release_name: string;
+  release_notes: string;
+  release_url: string;
+  published_at: string;
+  has_update: boolean;
+  asset_name?: string;
+  asset_url?: string;
+  asset_size?: number;
+  checksums_url?: string;
+  desktop_asset_name?: string;
+  desktop_asset_url?: string;
+  desktop_asset_size?: number;
+  desktop_checksums_url?: string;
+  direct_download_url?: string;
+  releases?: ReleaseItem[];
+  staged_update?: StagedUpdateInfo | null;
+}
+
+export function applyAccountOrder(
+  accounts: Account[],
+  orderedIds: number[]
+): Account[] {
+  if (!orderedIds || orderedIds.length === 0 || accounts.length <= 1) {
+    return accounts;
+  }
+  const byId = new Map<number, Account>();
+  for (const acc of accounts) {
+    byId.set(acc.id, acc);
+  }
+  const next: Account[] = [];
+  const seen = new Set<number>();
+  for (const id of orderedIds) {
+    const hit = byId.get(id);
+    if (hit && !seen.has(id)) {
+      seen.add(id);
+      next.push({ ...hit, sort_order: next.length + 1 });
+    }
+  }
+  for (const acc of accounts) {
+    if (!seen.has(acc.id)) {
+      seen.add(acc.id);
+      next.push({ ...acc, sort_order: next.length + 1 });
+    }
+  }
+  return next;
+}
+
+import { formatRelativeTimeZh } from '../utils/time';
+
+export function formatRelativeTime(iso: string): string {
+  return formatRelativeTimeZh(iso);
+}
+
+export function formatBytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return '未知大小';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+export async function copyText(text: string): Promise<boolean> {
+  if (isHostApp()) {
+    const okHost = await copyHostClipboard(text);
+    if (okHost) return true;
+  }
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    const area = document.createElement('textarea');
+    area.value = text;
+    area.style.position = 'fixed';
+    area.style.opacity = '0';
+    document.body.appendChild(area);
+    area.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(area);
+    return ok;
+  }
+}

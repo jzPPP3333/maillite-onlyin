@@ -1,0 +1,868 @@
+import React, { useMemo, useRef } from 'react';
+import {
+  AlertCircle, Archive, ArchiveRestore, ArrowUp, Bell, BellOff, Check, CheckCheck,
+  Download, FolderPlus, KeyRound, Link2, MoreVertical, Paperclip, Pencil, Pin, PinOff,
+  Radio, RefreshCw, RotateCcw, SlidersHorizontal, Star,
+} from 'lucide-react';
+import type {
+  Account, ChannelThread, SenderThread, TGCustomFolder,
+  TGListGroupSortMode, TGPrefAction, TGSceneKey,
+} from '../../api/client';
+import { useI18n } from '../../i18n';
+import { parseAccountConnectionError } from '../../utils/accountError';
+import type { ActiveChatTarget } from '../TelegramChatList';
+import { renderTGFolderIcon } from '../TelegramFolderModal';
+import { SenderAvatar } from '../../components/SenderAvatar';
+import {
+  getOfficialFeedbackBotName,
+  isOfficialFeedbackEmail,
+} from '../../utils/officialFeedback';
+import {
+  TG_SCENE_ORDER, cleanPreviewText, formatSceneShortLabel, formatTGChatListTime,
+  getAvatarGradient, getAvatarInitials, getFolderColorStyles,
+  inferLocalSenderCategory, inferLocalSenderScene,
+} from '../tgUtils';
+
+export interface ContextMenuState {
+  x: number;
+  y: number;
+  thread: SenderThread;
+}
+
+export function resolveThreadScene(item: SenderThread): TGSceneKey {
+  const cat =
+    item.category ||
+    inferLocalSenderCategory(
+      item.sender_address,
+      item.sender_key,
+      item.category_override,
+      item.otp_count,
+      Boolean(item.last_verify_url),
+      item.outbound_count || 0
+    );
+  return (
+    item.scene ||
+    inferLocalSenderScene(
+      item.sender_address,
+      item.sender_key,
+      item.sender_name,
+      item.last_subject,
+      cat,
+      item.scene_override,
+      item.otp_count,
+      Boolean(item.last_verify_url)
+    )
+  );
+}
+
+interface TelegramSenderRowProps {
+  item: SenderThread;
+  selected: boolean;
+  isSwiped: boolean;
+  primaryFolder?: TGCustomFolder;
+  groupSortMode: TGListGroupSortMode;
+  accountsCount: number;
+  accountScopeId: number;
+  onSelectChat: (chat: ActiveChatTarget) => void;
+  onSwipeChange: (key: string | null) => void;
+  onOpenContextMenu: (e: React.MouseEvent, thread: SenderThread) => void;
+  onMarkSenderRead: (senderKey: string) => void;
+  onPrefAction: (senderKey: string, action: TGPrefAction) => void;
+}
+
+export const TelegramSenderRow: React.FC<TelegramSenderRowProps> = ({
+  item, selected, isSwiped, primaryFolder, groupSortMode, accountsCount,
+  accountScopeId, onSelectChat, onSwipeChange, onOpenContextMenu,
+  onMarkSenderRead, onPrefAction,
+}) => {
+  const { tr } = useI18n();
+  const touchStartRef = useRef<{ x: number; y: number; key: string } | null>(null);
+
+  const isFeedbackBot = isOfficialFeedbackEmail(
+    item.sender_address || item.sender_key
+  );
+  const displaySenderName = isFeedbackBot
+    ? getOfficialFeedbackBotName(tr)
+    : item.sender_name;
+  const grad = getAvatarGradient(item.sender_key);
+  const initials = getAvatarInitials(displaySenderName, item.sender_address);
+  const cat =
+    item.category ||
+    inferLocalSenderCategory(
+      item.sender_address,
+      item.sender_key,
+      item.category_override,
+      item.otp_count,
+      Boolean(item.last_verify_url),
+      item.outbound_count || 0
+    );
+
+  // 对标 ChatInbox：仅真人往来未静音会话采用苹果蓝高亮时间与角标；订阅/通知采用克制中性灰角标
+  const isPeopleUnread = item.unread_count > 0 && cat === 'people' && !item.is_muted;
+  const hoverBtnCls =
+    'hover:bg-black/[0.08] dark:hover:bg-white/[0.12] text-[#6e6e73] hover:text-[#1d1d1f] dark:text-tg-muted dark:hover:text-white';
+
+  return (
+    <div
+      className={`relative ${item.is_pinned ? '-mx-2' : 'rounded-[10px]'} ${
+        isSwiped ? 'overflow-hidden' : ''
+      }`}
+    >
+      {/* 移动端左滑露出的快捷动作底栏 */}
+      {isSwiped && (
+        <div className="absolute inset-y-0 right-0 flex items-center gap-1 pr-1 z-10 md:hidden">
+          {item.unread_count > 0 && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onMarkSenderRead(item.sender_key);
+                onSwipeChange(null);
+              }}
+              className="h-11 px-2.5 rounded-lg bg-tg-accent text-white text-[11px] font-semibold flex flex-col items-center justify-center cursor-pointer"
+            >
+              <CheckCheck className="w-3.5 h-3.5" />
+              <span>{tr('已读', 'Read')}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onPrefAction(item.sender_key, item.is_pinned ? 'unpin' : 'pin');
+              onSwipeChange(null);
+            }}
+            className="h-11 px-2.5 rounded-lg bg-amber-500 text-white text-[11px] font-semibold flex flex-col items-center justify-center cursor-pointer"
+          >
+            <Pin className="w-3.5 h-3.5" />
+            <span>{item.is_pinned ? tr('取置', 'Unpin') : tr('置顶', 'Pin')}</span>
+          </button>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onPrefAction(item.sender_key, item.is_archived ? 'unarchive' : 'archive');
+              onSwipeChange(null);
+            }}
+            className="h-11 px-2.5 rounded-lg bg-neutral-600 text-white text-[11px] font-semibold flex flex-col items-center justify-center cursor-pointer"
+          >
+            <Archive className="w-3.5 h-3.5" />
+            <span>{item.is_archived ? tr('还原', 'Restore') : tr('归档', 'Archive')}</span>
+          </button>
+        </div>
+      )}
+
+      <div
+        data-tg-selected={selected ? '1' : undefined}
+        data-tg-pinned={item.is_pinned ? '1' : undefined}
+        onContextMenu={(e) => onOpenContextMenu(e, item)}
+        onTouchStart={(e) => {
+          const t = e.touches[0];
+          touchStartRef.current = { x: t.clientX, y: t.clientY, key: item.sender_key };
+        }}
+        onTouchEnd={(e) => {
+          const start = touchStartRef.current;
+          if (!start || start.key !== item.sender_key) return;
+          const end = e.changedTouches[0];
+          const dx = end.clientX - start.x;
+          const dy = Math.abs(end.clientY - start.y);
+          if (dy < 30 && dx < -48) onSwipeChange(item.sender_key);
+          else if (dy < 30 && dx > 36 && isSwiped) onSwipeChange(null);
+        }}
+        onClick={() => {
+          if (isSwiped) {
+            onSwipeChange(null);
+            return;
+          }
+          onSelectChat({
+            kind: 'sender',
+            senderKey: item.sender_key,
+            senderName: displaySenderName,
+            senderAddress: item.sender_address,
+          });
+        }}
+        className={`tg-chat-row flex items-center gap-2.5 py-2 cursor-pointer ${
+          item.is_pinned ? 'px-[18px] rounded-none' : 'px-2.5 rounded-[10px]'
+        } ${isSwiped ? '-translate-x-36 md:translate-x-0' : ''}`}
+      >
+        {/* 优先匹配零外联离线品牌矢量图标，官方反馈 Bot 叠加认证蓝勾，其余未命中则回退人物圆头像 / 订阅圆角方形渐变头像 */}
+        <div className="relative shrink-0">
+          <SenderAvatar
+            address={item.sender_address || item.sender_key}
+            name={isFeedbackBot ? 'MailLite' : displaySenderName}
+            sizeClass="w-10.5 h-10.5 shadow-2xs"
+            roundedClass={
+              isFeedbackBot
+                ? 'rounded-full'
+                : cat === 'feeds'
+                ? 'rounded-[10px]'
+                : 'rounded-full'
+            }
+            tgFallback={
+              <div
+                className={`w-10.5 h-10.5 ${
+                  isFeedbackBot
+                    ? 'rounded-full'
+                    : cat === 'feeds'
+                    ? 'rounded-[10px]'
+                    : 'rounded-full'
+                } bg-gradient-to-br ${grad} flex items-center justify-center text-white font-bold text-[13px] shadow-2xs shrink-0`}
+              >
+                {initials}
+              </div>
+            }
+          />
+          {isFeedbackBot && (
+            <span
+              aria-hidden="true"
+              className="absolute -bottom-0.5 -right-0.5 w-[15px] h-[15px] rounded-full bg-tg-accent border-[1.5px] border-[var(--tg-row-bg)] text-white flex items-center justify-center shadow-2xs"
+            >
+              <Check className="w-2.5 h-2.5 stroke-[3]" />
+            </span>
+          )}
+        </div>
+
+        <div className="min-w-0 flex-1">
+          {/* 第一行：联系人名 + BOT/文件夹微标/状态图标 + 时间 / 悬停快捷操作条 */}
+          <div className="relative flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1 min-w-0">
+              <span
+                className={`text-[13.5px] truncate text-[#1d1d1f] dark:text-tg-text ${
+                  item.unread_count > 0 ? 'font-bold' : 'font-semibold'
+                }`}
+              >
+                {displaySenderName}
+              </span>
+              {isFeedbackBot && (
+                <span className="shrink-0 px-1.5 py-[0.5px] rounded-[4px] bg-tg-accent/14 text-tg-accent-ink dark:bg-tg-accent/25 dark:text-tg-accent-soft text-[9.5px] font-bold tracking-wider uppercase">
+                  BOT
+                </span>
+              )}
+              {primaryFolder && (
+                <span
+                  className={`shrink-0 inline-flex items-center gap-0.5 px-1.5 py-[1px] rounded-full text-[9.5px] font-medium max-w-[78px] ${
+                    getFolderColorStyles(primaryFolder.color).miniTag
+                  }`}
+                >
+                  {renderTGFolderIcon(primaryFolder.icon, 'w-2.5 h-2.5')}
+                  <span className="truncate">{primaryFolder.name}</span>
+                </span>
+              )}
+              {item.is_muted && (
+                <BellOff className="w-3 h-3 shrink-0 text-[#8e8e93] dark:text-tg-faint" />
+              )}
+              {item.starred_count > 0 && (
+                <Star className="w-3 h-3 shrink-0 fill-amber-400 text-amber-400" />
+              )}
+            </div>
+
+            <div className="tg-chat-row-time flex items-center gap-1 shrink-0">
+              {item.is_pinned && (
+                <Pin className="w-3 h-3 rotate-45 text-tg-accent/85 dark:text-tg-accent-soft/90" />
+              )}
+              <span
+                className={`text-[11px] tabular-nums ${
+                  isPeopleUnread
+                    ? 'text-tg-accent dark:text-tg-accent-soft font-semibold'
+                    : 'text-[#86868b] dark:text-tg-subtle'
+                }`}
+              >
+                {formatTGChatListTime(item.last_received_at)}
+              </span>
+            </div>
+
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="tg-chat-row-actions hidden md:flex items-center gap-0.5 pl-4 absolute right-0 top-1/2 -translate-y-1/2 z-10"
+            >
+              {item.unread_count > 0 && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onMarkSenderRead(item.sender_key);
+                  }}
+                  title={tr('标为已读', 'Mark as read')}
+                  className="p-1 rounded-md hover:bg-black/[0.08] dark:hover:bg-white/[0.12] text-tg-accent dark:text-tg-accent-soft transition-colors cursor-pointer"
+                >
+                  <CheckCheck className="w-3.5 h-3.5" />
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onPrefAction(item.sender_key, item.is_pinned ? 'unpin' : 'pin');
+                }}
+                title={item.is_pinned ? tr('取消置顶', 'Unpin') : tr('置顶会话', 'Pin chat')}
+                className={`p-1 rounded-md transition-colors cursor-pointer ${hoverBtnCls}`}
+              >
+                {item.is_pinned ? <PinOff className="w-3.5 h-3.5" /> : <Pin className="w-3.5 h-3.5" />}
+              </button>
+
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onPrefAction(item.sender_key, item.is_archived ? 'unarchive' : 'archive');
+                }}
+                title={item.is_archived ? tr('移出归档', 'Unarchive') : tr('归档折叠', 'Archive')}
+                className={`p-1 rounded-md transition-colors cursor-pointer ${hoverBtnCls}`}
+              >
+                {item.is_archived ? <ArchiveRestore className="w-3.5 h-3.5" /> : <Archive className="w-3.5 h-3.5" />}
+              </button>
+
+              <button
+                type="button"
+                onClick={(e) => onOpenContextMenu(e, item)}
+                title={tr('更多选项', 'More options')}
+                className={`p-1 rounded-md transition-colors cursor-pointer ${hoverBtnCls}`}
+              >
+                <MoreVertical className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+
+          {/* 第二行：消息摘要 + 频次徽标 / 跨邮箱徽标 / 未读角标 */}
+          <div className="mt-0.5 flex items-center justify-between gap-2">
+            <div
+              className={`text-[12.5px] truncate flex items-center gap-1 min-w-0 ${
+                item.unread_count > 0
+                  ? 'text-[#3a3a3c] dark:text-[#d1d1d6]'
+                  : 'text-[#86868b] dark:text-tg-subtle'
+              }`}
+            >
+              {item.last_direction === 'outbound' && (
+                <span
+                  title={tr('你是最后写信的人', 'You sent the last message')}
+                  className="inline-flex items-center shrink-0 text-[#86868b] dark:text-tg-subtle"
+                >
+                  <ArrowUp className="w-3 h-3 stroke-[2.2]" />
+                </span>
+              )}
+              {item.last_otp_code && (
+                <span className="font-mono font-semibold shrink-0 tabular-nums text-emerald-600 dark:text-emerald-400">
+                  [{item.last_otp_code}]
+                </span>
+              )}
+              {!item.last_otp_code && item.last_verify_url && (
+                <Link2 className="w-3.5 h-3.5 shrink-0 text-tg-accent dark:text-tg-accent-soft" />
+              )}
+              {item.last_has_attachments && <Paperclip className="w-3 h-3 shrink-0 opacity-75" />}
+              <span className="truncate">
+                {cleanPreviewText(item.last_subject) || cleanPreviewText(item.last_snippet) || tr('（无主题）', '(No subject)')}
+              </span>
+            </div>
+
+            <div className="flex items-center gap-1 shrink-0">
+              {groupSortMode === 'volume' && (
+                <span
+                  title={tr(`历史往来邮件共 ${item.total_count} 封`, `${item.total_count} total messages`)}
+                  className="shrink-0 text-[10px] px-1.5 py-[1px] rounded-full font-semibold tabular-nums bg-black/[0.06] dark:bg-white/[0.1] text-[#6e6e73] dark:text-tg-muted"
+                >
+                  {tr(`${item.total_count} 封`, `${item.total_count} msgs`)}
+                </span>
+              )}
+
+              {accountsCount > 1 && accountScopeId === 0 && (item.account_count || 0) > 1 && (
+                <span
+                  title={tr(
+                    `此发件人横跨你的 ${item.account_count} 个收件邮箱 · 最近收件: ${item.last_account_email}`,
+                    `Across ${item.account_count} of your mailboxes · Latest: ${item.last_account_email}`
+                  )}
+                  className="shrink-0 text-[10px] px-1.5 py-[1px] rounded font-medium tabular-nums bg-tg-accent/10 dark:bg-white/[0.1] text-tg-accent-ink dark:text-tg-accent-soft"
+                >
+                  {tr(`跨 ${item.account_count} 邮箱`, `${item.account_count} boxes`)}
+                </span>
+              )}
+
+              {item.unread_count > 0 ? (
+                <span
+                  className={`shrink-0 min-w-[18px] h-[18px] px-1.5 rounded-full text-[11px] font-semibold flex items-center justify-center tabular-nums ${
+                    isPeopleUnread
+                      ? 'bg-tg-accent text-white'
+                      : 'bg-black/26 text-white dark:bg-white/24 dark:text-tg-text'
+                  }`}
+                >
+                  {item.unread_count > 99 ? '99+' : item.unread_count}
+                </span>
+              ) : (
+                accountsCount > 1 &&
+                !(accountScopeId === 0 && (item.account_count || 0) > 1) && (
+                  <span
+                    data-allhub-sender-account={item.last_account_email}
+                    title={tr(`关联收件邮箱: ${item.last_account_email}`, `Received by: ${item.last_account_email}`)}
+                    className="shrink-0 text-[10px] px-1.5 py-[1px] rounded max-w-[92px] truncate bg-black/[0.05] dark:bg-white/[0.07] text-[#86868b] dark:text-tg-faint"
+                  >
+                    {item.last_account_name || item.last_account_email.split('@')[0]}
+                  </span>
+                )
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+interface TelegramChannelRowProps {
+  channel: ChannelThread;
+  rawAccount?: Account;
+  selected: boolean;
+  onSelectChat: (chat: ActiveChatTarget) => void;
+  onSyncAccount: (id: number) => void;
+  onFullSyncAccount?: (id: number) => void;
+  onEditAccount: (acc: Account) => void;
+}
+
+export const TelegramChannelRow: React.FC<TelegramChannelRowProps> = ({
+  channel: ch, rawAccount, selected, onSelectChat, onSyncAccount,
+  onFullSyncAccount, onEditAccount,
+}) => {
+  const { tr } = useI18n();
+  const title = ch.display_name || ch.email;
+  const isOfficialChannel = isOfficialFeedbackEmail(ch.email);
+  const grad = getAvatarGradient(ch.email);
+  const initials = getAvatarInitials(title, ch.email);
+
+  const progressPct =
+    rawAccount?.sync_total && rawAccount.sync_total > 0
+      ? Math.min(100, Math.max(6, Math.round(((rawAccount.sync_synced || 0) / rawAccount.sync_total) * 100)))
+      : 15;
+
+  return (
+    <div
+      data-tg-selected={selected ? '1' : undefined}
+      onClick={() => onSelectChat({ kind: 'channel', accountId: ch.account_id })}
+      onContextMenu={(e) => {
+        if (!rawAccount) return;
+        e.preventDefault();
+        e.stopPropagation();
+        onEditAccount(rawAccount);
+      }}
+      title={tr('点击打开频道 · 右键查看邮箱详情与配置', 'Open channel · Right-click for mailbox details')}
+      className="tg-chat-row flex items-center gap-2.5 px-2.5 py-2 rounded-[10px] cursor-pointer"
+    >
+      <div className="relative shrink-0">
+        {isOfficialChannel ? (
+          <SenderAvatar
+            address={ch.email}
+            name="MailLite"
+            sizeClass="w-10.5 h-10.5 shadow-2xs"
+            roundedClass="rounded-full"
+          />
+        ) : (
+          <div className={`w-10.5 h-10.5 rounded-full bg-gradient-to-br ${grad} flex items-center justify-center text-white font-bold text-[13px] shadow-2xs`}>
+            {initials}
+          </div>
+        )}
+        <span
+          title={ch.status === 'listening' ? tr('IMAP IDLE 实时监听中', 'IMAP IDLE live listening') : ch.last_error || ch.status}
+          className={`absolute right-0 bottom-0 w-3 h-3 rounded-full border-2 border-[var(--tg-row-bg)] ${
+            ch.status === 'listening'
+              ? 'bg-emerald-500'
+              : ch.status === 'syncing' || ch.status === 'connecting'
+              ? 'bg-tg-accent animate-pulse'
+              : ch.status === 'error'
+              ? 'bg-rose-500'
+              : 'bg-neutral-400'
+          }`}
+        />
+      </div>
+
+      <div className="min-w-0 flex-1">
+        <div className="relative flex items-center justify-between gap-2">
+          <div data-allhub-channel-email={ch.email} className="flex items-center gap-1.5 min-w-0">
+            <Radio className="w-3.5 h-3.5 shrink-0 text-tg-accent dark:text-tg-accent-soft" />
+            <span className="text-[13.5px] font-semibold truncate text-[#1d1d1f] dark:text-tg-text">
+              {title}
+            </span>
+          </div>
+
+          <span
+            className={`${
+              ch.status === 'error' && ch.last_error ? '' : 'tg-chat-row-time'
+            } shrink-0 text-[11px] tabular-nums ${
+              ch.unread_count > 0
+                ? 'text-tg-accent dark:text-tg-accent-soft font-semibold'
+                : 'text-[#86868b] dark:text-tg-subtle'
+            }`}
+          >
+            {formatTGChatListTime(ch.last_received_at)}
+          </span>
+
+          {!(ch.status === 'error' && ch.last_error) && (
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="tg-chat-row-actions flex items-center gap-0.5 pl-4 absolute right-0 top-1/2 -translate-y-1/2 z-10"
+            >
+              {onFullSyncAccount && rawAccount && rawAccount.enabled && !rawAccount.syncing_full && !rawAccount.sync_queued && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onFullSyncAccount(ch.account_id);
+                  }}
+                  title={
+                    rawAccount.full_sync_done
+                      ? tr('重新扫描并补齐全部历史邮件', 'Re-scan & backfill all historical emails')
+                      : tr('一键拉取此频道全部历史邮件', 'Pull all historical emails for this channel')
+                  }
+                  className="p-1 rounded hover:bg-black/[0.08] dark:hover:bg-white/[0.12] text-[#6e6e73] hover:text-tg-accent dark:text-tg-muted dark:hover:text-tg-accent-soft cursor-pointer"
+                >
+                  <Download className="w-3 h-3" />
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onSyncAccount(ch.account_id);
+                }}
+                title={tr('同步此邮箱频道', 'Sync this mailbox channel')}
+                className="p-1 rounded hover:bg-black/[0.08] dark:hover:bg-white/[0.12] text-[#6e6e73] dark:text-tg-muted cursor-pointer"
+              >
+                <RefreshCw className={`w-3 h-3 ${ch.status === 'syncing' ? 'animate-spin text-tg-accent' : ''}`} />
+              </button>
+              {rawAccount && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onEditAccount(rawAccount);
+                  }}
+                  title={tr('查看邮箱详情与配置', 'View mailbox details & settings')}
+                  className="p-1 rounded hover:bg-black/[0.08] dark:hover:bg-white/[0.12] text-[#6e6e73] dark:text-tg-muted cursor-pointer"
+                >
+                  <SlidersHorizontal className="w-3 h-3" />
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+
+        <div className="mt-0.5 flex items-center justify-between gap-2">
+          {rawAccount?.syncing_full ? (
+            <div className="min-w-0 flex-1 space-y-1 py-0.5">
+              <div className="text-xs truncate font-medium text-tg-accent dark:text-tg-accent-soft">
+                {tr(
+                  `正在按批回填历史邮件 · ${rawAccount.sync_synced || 0} / ${rawAccount.sync_total || '?'}`,
+                  `Backfilling history · ${rawAccount.sync_synced || 0} / ${rawAccount.sync_total || '?'}`
+                )}
+              </div>
+              <div className="w-full h-1 rounded-full overflow-hidden bg-black/[0.08] dark:bg-white/[0.12]">
+                <div
+                  className="h-full rounded-full transition-all duration-300 bg-tg-accent dark:bg-tg-accent-soft"
+                  style={{ width: `${progressPct}%` }}
+                />
+              </div>
+            </div>
+          ) : rawAccount?.sync_queued ? (
+            <div className="text-xs truncate font-medium text-[#6e6e73] dark:text-tg-muted">
+              {tr('排队等待全量回填 · 实时收信正常', 'Queued for history backfill · Live sync active')}
+            </div>
+          ) : ch.status === 'error' && ch.last_error ? (() => {
+            const parsedErr = parseAccountConnectionError(ch.last_error);
+            return (
+              <div className="min-w-0 flex-1 space-y-1.5 py-0.5">
+                <div
+                  title={ch.last_error}
+                  className="text-xs leading-snug flex items-start gap-1 text-rose-500 dark:text-rose-400"
+                >
+                  <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                  <span className={selected ? 'whitespace-normal break-words' : 'line-clamp-2 break-words'}>
+                    {parsedErr.summary}
+                  </span>
+                </div>
+                {rawAccount && (
+                  <div className="flex flex-wrap items-center gap-1.5 pl-4.5">
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onEditAccount(rawAccount);
+                      }}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-rose-600 hover:bg-rose-500 text-white text-[10.5px] font-semibold whitespace-nowrap shrink-0 shadow-2xs cursor-pointer transition-colors"
+                    >
+                      {parsedErr.kind === 'auth' ? (
+                        <KeyRound className="w-2.5 h-2.5 shrink-0" />
+                      ) : (
+                        <SlidersHorizontal className="w-2.5 h-2.5 shrink-0" />
+                      )}
+                      <span>
+                        {parsedErr.kind === 'auth'
+                          ? tr('重新认证', 'Re-auth')
+                          : tr('查看并修复', 'Fix')}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onSyncAccount(ch.account_id);
+                      }}
+                      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-black/[0.06] hover:bg-black/[0.1] dark:bg-white/[0.09] dark:hover:bg-white/[0.16] text-[#3a3a3c] dark:text-tg-text text-[10.5px] font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                    >
+                      <RefreshCw className="w-2.5 h-2.5 shrink-0" />
+                      <span>{tr('重试', 'Retry')}</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            );
+          })() : ch.last_message_id > 0 ? (
+            <div className="text-[12.5px] truncate text-[#86868b] dark:text-tg-subtle">
+              {ch.last_otp_code && (
+                <span className="font-mono font-semibold mr-1 tabular-nums text-emerald-600 dark:text-emerald-400">
+                  [{ch.last_otp_code}]
+                </span>
+              )}
+              <span className="text-[#3a3a3c] dark:text-[#d1d1d6] font-medium">
+                {ch.last_direction === 'outbound' ? tr('↑ ', '↑ ') : `${ch.last_from_name || ch.last_from_address}: `}
+              </span>
+              <span>{cleanPreviewText(ch.last_subject) || cleanPreviewText(ch.last_snippet)}</span>
+            </div>
+          ) : (
+            <div className="text-xs truncate text-[#8e8e93] dark:text-tg-faint">
+              {ch.status === 'listening' ? tr('频道监听就绪 · 暂无邮件', 'Listening · No messages yet') : tr('暂无收件记录', 'No messages yet')}
+            </div>
+          )}
+
+          {ch.unread_count > 0 && (
+            <span className="shrink-0 min-w-[18px] h-[18px] px-1.5 rounded-full bg-tg-accent text-white text-[11px] font-semibold flex items-center justify-center tabular-nums">
+              {ch.unread_count > 99 ? '99+' : ch.unread_count}
+            </span>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};
+
+interface TelegramChatContextMenuProps {
+  ctxMenu: ContextMenuState;
+  customFolders: TGCustomFolder[];
+  onClose: () => void;
+  onPrefAction: (senderKey: string, action: TGPrefAction) => void;
+  onEditFolder: (folder: TGCustomFolder) => void;
+  onToggleFolderMembership: (folderId: number, senderKey: string) => void;
+  onOpenCreateFolder: (initialSenderKey?: string) => void;
+  onMarkSenderRead: (senderKey: string) => void;
+  onEditSenderAlias?: (thread: SenderThread) => void;
+}
+
+export const TelegramChatContextMenu: React.FC<TelegramChatContextMenuProps> = ({
+  ctxMenu, customFolders, onClose, onPrefAction, onEditFolder,
+  onToggleFolderMembership, onOpenCreateFolder, onMarkSenderRead,
+  onEditSenderAlias,
+}) => {
+  const { tr } = useI18n();
+  const thread = ctxMenu.thread;
+
+  const ctxResolvedScene = useMemo<TGSceneKey>(() => resolveThreadScene(thread), [thread]);
+  const menuItemCls =
+    'w-full px-3 py-1.5 rounded-xl flex items-center gap-2.5 hover:bg-black/[0.06] dark:hover:bg-white/[0.09] cursor-pointer';
+
+  return (
+    <div
+      style={{ left: ctxMenu.x, top: ctxMenu.y }}
+      onClick={(e) => e.stopPropagation()}
+      className="fixed z-50 w-58 max-h-[82vh] overflow-y-auto p-1.5 rounded-2xl tg-mac-menu text-xs text-[#1d1d1f] dark:text-tg-text tg-pop-in"
+    >
+      <button
+        type="button"
+        onClick={() => {
+          onPrefAction(thread.sender_key, thread.is_pinned ? 'unpin' : 'pin');
+          onClose();
+        }}
+        className={menuItemCls}
+      >
+        {thread.is_pinned ? (
+          <>
+            <PinOff className="w-3.5 h-3.5 text-[#6e6e73] dark:text-tg-muted" />
+            <span>{tr('取消置顶', 'Unpin chat')}</span>
+          </>
+        ) : (
+          <>
+            <Pin className="w-3.5 h-3.5 text-tg-accent" />
+            <span>{tr('置顶此对话', 'Pin chat')}</span>
+          </>
+        )}
+      </button>
+
+      <button
+        type="button"
+        onClick={() => {
+          onPrefAction(thread.sender_key, thread.is_muted ? 'unmute' : 'mute');
+          onClose();
+        }}
+        className={menuItemCls}
+      >
+        {thread.is_muted ? (
+          <>
+            <Bell className="w-3.5 h-3.5 text-emerald-500" />
+            <span>{tr('开启新信通知', 'Unmute notifications')}</span>
+          </>
+        ) : (
+          <>
+            <BellOff className="w-3.5 h-3.5 text-amber-500" />
+            <span>{tr('静音免打扰', 'Mute notifications')}</span>
+          </>
+        )}
+      </button>
+
+      <button
+        type="button"
+        onClick={() => {
+          onPrefAction(thread.sender_key, thread.is_archived ? 'unarchive' : 'archive');
+          onClose();
+        }}
+        className={menuItemCls}
+      >
+        {thread.is_archived ? (
+          <>
+            <ArchiveRestore className="w-3.5 h-3.5 text-tg-accent" />
+            <span>{tr('移出归档夹', 'Unarchive chat')}</span>
+          </>
+        ) : (
+          <>
+            <Archive className="w-3.5 h-3.5 text-[#6e6e73] dark:text-tg-muted" />
+            <span>{tr('归档折叠会话', 'Archive chat')}</span>
+          </>
+        )}
+      </button>
+
+      {onEditSenderAlias &&
+        !isOfficialFeedbackEmail(thread.sender_address || thread.sender_key) && (
+          <button
+            type="button"
+            onClick={() => {
+              onEditSenderAlias(thread);
+              onClose();
+            }}
+            className={menuItemCls}
+          >
+            <Pencil className="w-3.5 h-3.5 text-tg-accent" />
+            <span>
+              {thread.custom_name
+                ? tr('修改备注名', 'Edit Alias')
+                : tr('设置备注名', 'Set Alias')}
+            </span>
+          </button>
+        )}
+
+      <div className="my-1 border-t border-black/[0.07] dark:border-white/[0.09]" />
+      <div className="px-2.5 py-1 text-[10.5px] font-semibold text-[#8e8e93]">
+        {tr('会话文件夹归属', 'Chat Folders')}
+      </div>
+
+      {customFolders.map((cf) => {
+        const skNorm = thread.sender_key.trim().toLowerCase();
+        const explicitMember = (cf.sender_keys || []).includes(skNorm);
+        const viaAutoRule = !explicitMember && (thread.folder_ids || []).includes(cf.id);
+        const active = explicitMember || viaAutoRule;
+        const st = getFolderColorStyles(cf.color);
+        return (
+          <button
+            key={cf.id}
+            type="button"
+            onClick={() => {
+              if (viaAutoRule) onEditFolder(cf);
+              else onToggleFolderMembership(cf.id, thread.sender_key);
+              onClose();
+            }}
+            className="w-full px-3 py-1.5 rounded-xl flex items-center justify-between gap-2 hover:bg-black/[0.06] dark:hover:bg-white/[0.09] cursor-pointer"
+          >
+            <span className="inline-flex items-center gap-2 min-w-0">
+              {renderTGFolderIcon(cf.icon, `w-3.5 h-3.5 ${st.idleIcon}`)}
+              <span className="truncate">{cf.name}</span>
+            </span>
+            {viaAutoRule ? (
+              <span className="text-[10px] text-tg-accent-ink dark:text-tg-accent-soft font-medium shrink-0">
+                {tr('规则命中', 'Auto')}
+              </span>
+            ) : (
+              active && <Check className="w-3.5 h-3.5 text-tg-accent shrink-0" />
+            )}
+          </button>
+        );
+      })}
+
+      <button
+        type="button"
+        onClick={() => {
+          const sk = thread.sender_key;
+          onClose();
+          onOpenCreateFolder(sk);
+        }}
+        className="w-full px-3 py-1.5 rounded-xl flex items-center gap-2 text-tg-accent-ink dark:text-tg-accent-soft hover:bg-black/[0.06] dark:hover:bg-white/[0.09] cursor-pointer"
+      >
+        <FolderPlus className="w-3.5 h-3.5 shrink-0" />
+        <span>{tr('+ 新建文件夹并归入', '+ New folder with contact')}</span>
+      </button>
+
+      <div className="my-1 border-t border-black/[0.07] dark:border-white/[0.09]" />
+      <div className="px-2.5 pt-1 pb-1.5">
+        <div className="flex items-center justify-between mb-1">
+          <span className="text-[10.5px] font-semibold text-[#8e8e93]">
+            {tr('智能场景分类', 'Smart Scene')}
+          </span>
+          {(thread.scene_override || thread.category_override) && (
+            <button
+              type="button"
+              onClick={() => {
+                onPrefAction(thread.sender_key, 'clear_category');
+                onClose();
+              }}
+              className="inline-flex items-center gap-0.5 text-[10px] text-[#8e8e93] hover:text-tg-accent cursor-pointer"
+            >
+              <RotateCcw className="w-2.5 h-2.5" />
+              <span>{tr('自动', 'Auto')}</span>
+            </button>
+          )}
+        </div>
+        <div className="flex flex-wrap gap-1">
+          {TG_SCENE_ORDER.map((sc) => {
+            const active = ctxResolvedScene === sc;
+            return (
+              <button
+                key={sc}
+                type="button"
+                onClick={() => {
+                  onPrefAction(thread.sender_key, `set_scene:${sc}` as TGPrefAction);
+                  onClose();
+                }}
+                className={`px-2 py-0.5 rounded-full text-[10.5px] font-medium transition-colors cursor-pointer ${
+                  active
+                    ? 'bg-tg-accent text-white'
+                    : 'bg-black/[0.06] hover:bg-black/[0.1] dark:bg-white/[0.08] dark:hover:bg-white/[0.14] text-[#6e6e73] dark:text-tg-muted'
+                }`}
+              >
+                {formatSceneShortLabel(sc, tr)}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {thread.unread_count > 0 && (
+        <>
+          <div className="my-1 border-t border-black/[0.07] dark:border-white/[0.09]" />
+          <button
+            type="button"
+            onClick={() => {
+              onMarkSenderRead(thread.sender_key);
+              onClose();
+            }}
+            className={menuItemCls}
+          >
+            <CheckCheck className="w-3.5 h-3.5 text-tg-accent" />
+            <span>{tr('标为全部已读', 'Mark all as read')}</span>
+          </button>
+        </>
+      )}
+    </div>
+  );
+};

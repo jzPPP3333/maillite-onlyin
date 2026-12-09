@@ -1,0 +1,1933 @@
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { RotateCcw, X } from 'lucide-react';
+import {
+  api, type Account, type ArchivedSummary, type Attachment, type ChannelThread,
+  type ChatBubbleMessage, type MessageSummary, type OTPBotSummary,
+  type OverviewCounts, type ProviderPreset, type SenderThread,
+  type TGCategoryCounts, type TGCustomFolder, type TGCustomFolderInput,
+  type TGListGroupSortMode, type TGPrefAction,
+} from '../api/client';
+import { AccountModal } from '../components/AccountModal';
+import { SettingsModal } from '../components/SettingsModal';
+import { UpdateModal } from '../components/UpdateModal';
+import { IS_LITE_EDITION } from '../edition';
+import {
+  applyAccountOrder,
+  clearFocusMessageFromLocation,
+  peekFocusMessageFromLocation,
+  upsertAccountInList,
+  useMailboxSSE,
+  useWakeAutoSync,
+} from '../hooks/useMailboxSSE';
+import { useI18n } from '../i18n';
+import { onHostNavigate } from '../platform/bridge';
+import { useTheme } from '../theme';
+import {
+  computeSilentRefreshLimit,
+  mergeSilentRefreshSnapshot,
+  mergeUniquePage,
+} from '../utils/pagination';
+import {
+  TelegramBubbleStream,
+  type ComposeDraftOptions,
+  type FocusedMessageTarget,
+  type UnreadBannerSnapshot,
+} from './TelegramBubbleStream';
+type ComposeMode = 'compose' | 'reply' | 'reply_all' | 'forward';
+import type { OTPBotSubFilter } from './stream/TelegramBotComposer';
+import {
+  TelegramChatList, type ActiveChatTarget, type TGFolderFilter, type TGViewMode,
+} from './TelegramChatList';
+import { TelegramCommandPalette } from './TelegramCommandPalette';
+import { TelegramContactInspector } from './TelegramContactInspector';
+import { TelegramFolderModal } from './TelegramFolderModal';
+import { TelegramHTMLModal } from './TelegramHTMLModal';
+import { TelegramTriageModal, type TriageExecutionResult } from './TelegramTriageModal';
+import { computeConversationKey } from './tgUtils';
+import {
+  doesMessageMatchActiveRoom, getChatIdentity, parseInitialChatFromLocation,
+  useDebouncedTrimmed, usePersistedState,
+  useTelegramShortcuts, useTelegramUndoToast,
+} from './useTelegramShortcuts';
+import {
+  buildTGStreamKey,
+  createTGStreamSnapshotCache,
+  type SnapBottomRequest,
+} from '../utils/tgScrollState';
+import {
+  collectThreadAccountIds,
+  resolveInitialTGViewMode,
+  resolveRoomAccountScopeOnSidebarChange,
+  resolveRoomAndSidebarScopeChange,
+  resolveViewModeForSelectedChat,
+  resolveViewModeTransition,
+  shouldFallbackEmptyScopedRoom,
+} from '../utils/tgViewSwitchState';
+import {
+  TG_PINNED_STRIP_COLLAPSED_KEY,
+  parsePinnedStripCollapsed,
+  serializePinnedStripCollapsed,
+} from '../utils/tgPinnedStripState';
+
+const LazyTelegramComposeModal = null as React.FC<Record<string, unknown>> | null;
+
+const THREADS_PAGE_SIZE = 160;
+const MAX_THREADS_SILENT_REFRESH_LIMIT = 300;
+const CHAT_PAGE_SIZE = 40;
+const MAX_CHAT_SILENT_REFRESH_LIMIT = 150;
+const INITIAL_COUNTS: OverviewCounts = { total: 0, unread: 0, otp: 0, starred: 0 };
+const INITIAL_CAT_COUNTS: TGCategoryCounts = { all: 0, people: 0, feeds: 0 };
+const INITIAL_OTP_BOT: OTPBotSummary = {
+  total_count: 0, unread_count: 0, last_message_id: 0,
+  last_sender_name: '', last_account: '', last_subject: '', last_otp_code: '',
+};
+
+export const TelegramApp: React.FC<{ onNavigateClassic: () => void }> = ({ onNavigateClassic }) => {
+  const { themeMode, resolvedTheme, toggleQuickTheme } = useTheme();
+  const { tr } = useI18n();
+
+  const [counts, setCounts] = useState<OverviewCounts>(INITIAL_COUNTS);
+  const [accounts, setAccounts] = useState<Account[]>([]);
+  const [presets, setPresets] = useState<ProviderPreset[]>([]);
+
+  const initialRoute = useMemo(() => parseInitialChatFromLocation(), []);
+  const [viewMode, setViewModePersisted] = usePersistedState<TGViewMode>(
+    'mh_tg_view_mode',
+    (raw) =>
+      resolveInitialTGViewMode(
+        raw === 'channel' ? 'channel' : 'sender',
+        initialRoute.activeChat
+      )
+  );
+  const [categoryCounts, setCategoryCounts] = useState<TGCategoryCounts>(INITIAL_CAT_COUNTS);
+  const [folder, setFolder] = useState<TGFolderFilter>('all');
+  const [customFolders, setCustomFolders] = useState<TGCustomFolder[]>([]);
+  const [activeFolderId, setActiveFolderId] = useState<number>(0);
+  const [groupSortMode, setGroupSortMode] = usePersistedState<TGListGroupSortMode>(
+    'mh_tg_group_sort',
+    (raw) => (raw === 'scene' || raw === 'unread_first' || raw === 'volume' || raw === 'time' ? raw : 'time')
+  );
+  const [viewingArchived, setViewingArchived] = useState(false);
+  const [accountScopeId, setAccountScopeId] = useState<number>(0);
+  const [roomAccountScopeId, setRoomAccountScopeId] = useState<number>(0);
+  const [chatDisplayMode, setChatDisplayMode] = usePersistedState<'bubble' | 'card'>(
+    'mh_tg_display_mode',
+    (raw) => (raw === 'card' ? 'card' : 'bubble')
+  );
+  const [inspectorOpen, setInspectorOpen] = usePersistedState<boolean>(
+    'mh_tg_inspector_open',
+    (raw) => raw === '1',
+    (val) => (val ? '1' : '0')
+  );
+  const [sidebarCollapsed, setSidebarCollapsed] = usePersistedState<boolean>(
+    'mh_tg_sidebar_collapsed',
+    (raw) => raw === '1',
+    (val) => (val ? '1' : '0')
+  );
+  const [pinnedStripCollapsed, setPinnedStripCollapsed] =
+    usePersistedState<boolean>(
+      TG_PINNED_STRIP_COLLAPSED_KEY,
+      parsePinnedStripCollapsed,
+      serializePinnedStripCollapsed
+    );
+
+  const [searchInput, setSearchInput] = useState('');
+  const [debouncedSearch] = useDebouncedTrimmed(searchInput, 200);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+
+  const [senders, setSenders] = useState<SenderThread[]>([]);
+  const sendersRef = useRef(senders);
+  sendersRef.current = senders;
+  const [totalSenders, setTotalSenders] = useState(0);
+  const [loadingMoreThreads, setLoadingMoreThreads] = useState(false);
+  const [loadMoreThreadsFailed, setLoadMoreThreadsFailed] = useState(false);
+  const [threadsExhausted, setThreadsExhausted] = useState(false);
+  const loadingMoreThreadsRef = useRef(false);
+  const threadsNextOffsetRef = useRef(0);
+  const [pinnedSenders, setPinnedSenders] = useState<SenderThread[]>([]);
+  const [channels, setChannels] = useState<ChannelThread[]>([]);
+  const [otpBot, setOtpBot] = useState<OTPBotSummary>(INITIAL_OTP_BOT);
+  const [archivedSummary, setArchivedSummary] = useState<ArchivedSummary>({ thread_count: 0, unread_count: 0 });
+  const [triageBadgeCount, setTriageBadgeCount] = useState(0);
+  const [loadingThreads, setLoadingThreads] = useState(true);
+  const [syncingAll, setSyncingAll] = useState(false);
+
+  const [activeChat, setActiveChat] = useState<ActiveChatTarget | null>(initialRoute.activeChat);
+  const activeChatRef = useRef<ActiveChatTarget | null>(activeChat);
+  activeChatRef.current = activeChat;
+  const [mobileInRoom, setMobileInRoom] = useState<boolean>(initialRoute.mobileInRoom);
+  const mobileInRoomRef = useRef<boolean>(mobileInRoom);
+  mobileInRoomRef.current = mobileInRoom;
+
+  const [chatSearchInput, setChatSearchInput] = useState('');
+  const [debouncedChatSearch, setDebouncedChatSearch] = useDebouncedTrimmed(chatSearchInput, 200);
+  const [otpBotSubFilter, setOtpBotSubFilter] = useState<OTPBotSubFilter>('all');
+  const [botsRefreshTick, setBotsRefreshTick] = useState(0);
+
+  const [messagesDesc, setMessagesDesc] = useState<ChatBubbleMessage[]>([]);
+  const [messagesChatIdentity, setMessagesChatIdentity] = useState('');
+  const [totalChatMessages, setTotalChatMessages] = useState(0);
+  const [loadedStreamKey, setLoadedStreamKey] = useState<string>('');
+  const loadedStreamKeyRef = useRef<string>('');
+  loadedStreamKeyRef.current = loadedStreamKey;
+  const isLiveStreamSyncedRef = useRef(false);
+  const [snapBottomRequest, setSnapBottomRequest] = useState<SnapBottomRequest | null>(null);
+  const streamCacheRef = useRef(createTGStreamSnapshotCache<ChatBubbleMessage>(24));
+  const [unreadBanner, setUnreadBanner] = useState<UnreadBannerSnapshot | null>(null);
+  const [loadingChat, setLoadingChat] = useState(false);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const [loadOlderFailed, setLoadOlderFailed] = useState(false);
+  const [chatOlderExhausted, setChatOlderExhausted] = useState(false);
+  const loadingOlderRef = useRef(false);
+  const chatNextOffsetRef = useRef(0);
+
+  const [htmlModalMessage, setHtmlModalMessage] = useState<ChatBubbleMessage | null>(null);
+  const [composeOpen, setComposeOpen] = useState(false);
+  const [composeMode, setComposeMode] = useState<ComposeMode>('compose');
+  const [composeDefaultTo, setComposeDefaultTo] = useState('');
+  const [composeDefaultAccountId, setComposeDefaultAccountId] = useState<number | undefined>(undefined);
+  const [composeInitialCc, setComposeInitialCc] = useState('');
+  const [composeInitialSubject, setComposeInitialSubject] = useState('');
+  const [composeFallbackSubject, setComposeFallbackSubject] = useState('');
+  const [composeInitialBody, setComposeInitialBody] = useState('');
+  const [composeInitialFiles, setComposeInitialFiles] = useState<File[]>([]);
+  const [composeReplyToMsgId, setComposeReplyToMsgId] = useState<number | undefined>(undefined);
+  const [composeForwardFromMsgId, setComposeForwardFromMsgId] = useState<number | undefined>(undefined);
+  const [composeForwardedAttachmentsHint, setComposeForwardedAttachmentsHint] = useState<
+    Attachment[] | undefined
+  >(undefined);
+  const [composeInitialFeedbackVersion, setComposeInitialFeedbackVersion] =
+    useState<import('../utils/officialFeedback').FeedbackVersionSelection | null>(
+      null
+    );
+
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [triageOpen, setTriageOpen] = useState(false);
+  const [folderModalOpen, setFolderModalOpen] = useState(false);
+  const [editingFolder, setEditingFolder] = useState<TGCustomFolder | null>(null);
+  const [initialFolderSenderKey, setInitialFolderSenderKey] = useState('');
+  const [allKnownSenders, setAllKnownSenders] = useState<SenderThread[]>([]);
+  const { undoToast, showUndoToast, dismissUndoToast } = useTelegramUndoToast();
+  const undoToastRef = useRef(undoToast);
+  undoToastRef.current = undoToast;
+  const pendingDeletesRef = useRef<Map<number, Promise<unknown>>>(new Map());
+  const historyRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const [accountModalOpen, setAccountModalOpen] = useState(false);
+  const [editingAccount, setEditingAccount] = useState<Account | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [focusAliasNonce, setFocusAliasNonce] = useState(0);
+  const [sseConnected, setSseConnected] = useState(false);
+  const [focusedMessageTarget, setFocusedMessageTarget] = useState<FocusedMessageTarget | null>(null);
+  const pendingFocusBubbleRef = useRef<{ chatKey: string; bubble: ChatBubbleMessage } | null>(null);
+  const focusReqSeqRef = useRef(0);
+
+  useEffect(() => {
+    return () => {
+      if (historyRefreshTimerRef.current) clearTimeout(historyRefreshTimerRef.current);
+    };
+  }, []);
+
+  const setViewMode = useCallback(
+    (next: TGViewMode) => {
+      const transition = resolveViewModeTransition({
+        prevMode: viewMode,
+        nextMode: next,
+        activeChat: activeChatRef.current,
+        folder,
+        accountScopeId,
+      });
+      setViewModePersisted(next);
+      setViewingArchived(transition.nextViewingArchived);
+      if (transition.nextFolder !== folder) {
+        setFolder(transition.nextFolder);
+      }
+      if (transition.nextAccountScopeId !== accountScopeId) {
+        setAccountScopeId(transition.nextAccountScopeId);
+      }
+    },
+    [viewMode, folder, accountScopeId, setViewModePersisted]
+  );
+
+  const loadOverview = useCallback(async () => {
+    try {
+      const data = await api.getOverview();
+      if (data?.counts) setCounts(data.counts);
+      if (Array.isArray(data?.accounts)) setAccounts(data.accounts);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const refreshTriageBadge = useCallback(async () => {
+    try {
+      const plan = await api.getTGTriage(accountScopeId);
+      setTriageBadgeCount(plan.total_cleanable || 0);
+    } catch {
+      // ignore
+    }
+  }, [accountScopeId]);
+
+  const threadsReqSeqRef = useRef(0);
+  const mergeKnownSenders = useCallback((incoming: SenderThread[]) => {
+    if (incoming.length === 0) return;
+    setAllKnownSenders((prev) => {
+      const map = new Map<string, SenderThread>();
+      for (const p of prev) map.set(p.sender_key, p);
+      for (const s of incoming) {
+        const existing = map.get(s.sender_key);
+        if (existing) {
+          const hasAuthoritativeIds = Boolean(s.account_ids && s.account_ids.length > 0);
+          const nextAccountIds = hasAuthoritativeIds
+            ? collectThreadAccountIds(s.account_ids)
+            : collectThreadAccountIds(existing.account_ids);
+          const nextAccountCount = hasAuthoritativeIds
+            ? Math.max(s.account_count || 0, nextAccountIds.length)
+            : Math.max(
+                s.account_count || 0,
+                existing.account_count || 0,
+                nextAccountIds.length
+              );
+          map.set(s.sender_key, {
+            ...s,
+            account_ids: nextAccountIds.length > 0 ? nextAccountIds : s.account_ids,
+            account_count: nextAccountCount > 0 ? nextAccountCount : s.account_count,
+          });
+        } else {
+          map.set(s.sender_key, s);
+        }
+      }
+      return Array.from(map.values());
+    });
+  }, []);
+
+  const loadThreads = useCallback(
+    async (
+      silent = false,
+      overrideFolderId?: number,
+      resetOffset = true,
+      excludeSenderKeys?: ReadonlySet<string>
+    ) => {
+      if (!resetOffset && (viewMode !== 'sender' || loadingMoreThreadsRef.current)) {
+        return;
+      }
+      const seq = ++threadsReqSeqRef.current;
+      const targetFolderId = overrideFolderId !== undefined ? overrideFolderId : activeFolderId;
+      if (resetOffset) {
+        loadingMoreThreadsRef.current = false;
+        setLoadingMoreThreads(false);
+        setLoadMoreThreadsFailed(false);
+        if (!silent) {
+          setLoadingThreads(true);
+          setThreadsExhausted(false);
+          threadsNextOffsetRef.current = 0;
+        }
+      } else {
+        loadingMoreThreadsRef.current = true;
+        setLoadingMoreThreads(true);
+        setLoadMoreThreadsFailed(false);
+      }
+
+      try {
+        const effectiveSort =
+          groupSortMode === 'unread_first' || groupSortMode === 'volume' ? groupSortMode : 'time';
+        const offset = resetOffset
+          ? 0
+          : Math.max(threadsNextOffsetRef.current, sendersRef.current.length);
+        const requestLimit =
+          viewMode === 'sender' && resetOffset && silent
+            ? computeSilentRefreshLimit(
+                sendersRef.current.length,
+                THREADS_PAGE_SIZE,
+                MAX_THREADS_SILENT_REFRESH_LIMIT
+              )
+            : THREADS_PAGE_SIZE;
+
+        const res = await api.listTGThreads({
+          mode: viewMode,
+          account_id: viewMode === 'sender' ? accountScopeId : 0,
+          folder_id: viewMode === 'sender' && !viewingArchived ? targetFolderId : 0,
+          category: 'all',
+          filter: folder,
+          sort: viewMode === 'sender' ? effectiveSort : 'time',
+          archived: viewMode === 'sender' && viewingArchived,
+          search: debouncedSearch,
+          limit: requestLimit,
+          offset,
+        });
+        if (seq !== threadsReqSeqRef.current) return;
+        setOtpBot(res.otp_bot || INITIAL_OTP_BOT);
+        if (res.archived) setArchivedSummary(res.archived);
+        if (res.mode === 'sender' && res.category_counts) setCategoryCounts(res.category_counts);
+        if (res.custom_folders) {
+          setCustomFolders(res.custom_folders);
+          if (targetFolderId > 0 && !res.custom_folders.some((f) => f.id === targetFolderId)) {
+            setActiveFolderId(0);
+          }
+        }
+        if (res.mode === 'channel') {
+          setChannels(res.channels || []);
+          setTotalSenders(0);
+          setThreadsExhausted(true);
+          threadsNextOffsetRef.current = 0;
+        } else {
+          const list = res.senders || [];
+          setTotalSenders(res.total);
+          mergeKnownSenders(list);
+
+          if (resetOffset) {
+            if (silent) {
+              const mergedSnap = mergeSilentRefreshSnapshot({
+                prev: sendersRef.current,
+                freshHead: list,
+                total: res.total,
+                pageSize: THREADS_PAGE_SIZE,
+                requestedLimit: requestLimit,
+                maxBackendLimit: MAX_THREADS_SILENT_REFRESH_LIMIT,
+                getKey: (s) => s.sender_key,
+                excludeKeys: excludeSenderKeys,
+              });
+              threadsNextOffsetRef.current = mergedSnap.nextOffset;
+              setThreadsExhausted(mergedSnap.exhausted);
+              setSenders(mergedSnap.items);
+            } else {
+              threadsNextOffsetRef.current = list.length;
+              setThreadsExhausted(
+                list.length < THREADS_PAGE_SIZE || list.length >= res.total
+              );
+              setSenders(list);
+            }
+
+            const firstPageCoversAllPinned =
+              !viewingArchived &&
+              targetFolderId === 0 &&
+              folder === 'all' &&
+              !debouncedSearch &&
+              (effectiveSort === 'time' || list.length >= res.total);
+            if (firstPageCoversAllPinned) {
+              setPinnedSenders(list.filter((s) => s.is_pinned));
+            } else if (!viewingArchived) {
+              api
+                .listTGThreads({
+                  mode: 'sender',
+                  account_id: accountScopeId,
+                  category: 'all',
+                  filter: 'all',
+                  archived: false,
+                  limit: 80,
+                  offset: 0,
+                })
+                .then((allRes) => {
+                  if (seq !== threadsReqSeqRef.current) return;
+                  const fullList = allRes.senders || [];
+                  setPinnedSenders(fullList.filter((s) => s.is_pinned));
+                  mergeKnownSenders(fullList);
+                })
+                .catch(() => null);
+            }
+          } else {
+            const merged = mergeUniquePage({
+              prev: sendersRef.current,
+              incoming: list,
+              requestOffset: offset,
+              total: res.total,
+              pageSize: THREADS_PAGE_SIZE,
+              getKey: (s) => s.sender_key,
+            });
+            threadsNextOffsetRef.current = merged.nextOffset;
+            setThreadsExhausted(merged.exhausted);
+            setSenders(merged.items);
+          }
+        }
+      } catch {
+        if (seq === threadsReqSeqRef.current && !resetOffset) {
+          setLoadMoreThreadsFailed(true);
+        }
+      } finally {
+        if (seq === threadsReqSeqRef.current) {
+          setLoadingThreads(false);
+          if (!resetOffset) {
+            loadingMoreThreadsRef.current = false;
+            setLoadingMoreThreads(false);
+          }
+        }
+      }
+    },
+    [viewMode, accountScopeId, activeFolderId, folder, groupSortMode, viewingArchived, debouncedSearch, mergeKnownSenders]
+  );
+
+  const handleLoadMoreThreads = useCallback(
+    (manual = false) => {
+      if (viewMode !== 'sender') return;
+      if (!manual && loadMoreThreadsFailed) return;
+      if (loadingThreads || loadingMoreThreadsRef.current || threadsExhausted) return;
+      if (sendersRef.current.length >= totalSenders) return;
+      void loadThreads(false, undefined, false);
+    },
+    [viewMode, loadMoreThreadsFailed, loadingThreads, threadsExhausted, totalSenders, loadThreads]
+  );
+
+  const chatReqSeqRef = useRef(0);
+  const messagesDescRef = useRef(messagesDesc);
+  messagesDescRef.current = messagesDesc;
+  const messagesChatIdentityRef = useRef(messagesChatIdentity);
+  messagesChatIdentityRef.current = messagesChatIdentity;
+  const loadThreadsRef = useRef(loadThreads);
+  loadThreadsRef.current = loadThreads;
+
+  const channelFilter =
+    activeChat?.kind === 'channel' && (folder === 'otp' || folder === 'starred')
+      ? folder
+      : 'all';
+
+  const loadChatMessages = useCallback(
+    async (
+      target: ActiveChatTarget | null,
+      resetOffset = true,
+      currentLen = 0,
+      silent = false
+    ) => {
+      if (!target) {
+        ++chatReqSeqRef.current;
+        loadingOlderRef.current = false;
+        chatNextOffsetRef.current = 0;
+        setMessagesDesc([]);
+        setMessagesChatIdentity('');
+        setTotalChatMessages(0);
+        setLoadedStreamKey('');
+        setUnreadBanner(null);
+        setLoadingChat(false);
+        setLoadingOlder(false);
+        setLoadOlderFailed(false);
+        setChatOlderExhausted(false);
+        return;
+      }
+
+      const targetIdentity = getChatIdentity(target);
+      const reqStreamKey = buildTGStreamKey({
+        target,
+        viewMode,
+        accountScopeId: roomAccountScopeId,
+        folder:
+          target.kind === 'channel'
+            ? channelFilter
+            : target.kind === 'otp_bot'
+            ? (otpBotSubFilter as unknown as TGFolderFilter)
+            : 'all',
+        search: debouncedChatSearch,
+      });
+
+      if (!resetOffset) {
+        if (loadingOlderRef.current || loadedStreamKeyRef.current !== reqStreamKey) {
+          return;
+        }
+      }
+
+      const seq = ++chatReqSeqRef.current;
+      if (resetOffset) {
+        loadingOlderRef.current = false;
+        setLoadingOlder(false);
+        setLoadOlderFailed(false);
+        if (!silent) {
+          setLoadingChat(true);
+          setChatOlderExhausted(false);
+          chatNextOffsetRef.current = 0;
+        }
+      } else {
+        loadingOlderRef.current = true;
+        setLoadingOlder(true);
+        setLoadOlderFailed(false);
+      }
+
+      try {
+        const isSameStreamSilent =
+          resetOffset && silent && loadedStreamKeyRef.current === reqStreamKey;
+        const offset = resetOffset
+          ? 0
+          : Math.max(chatNextOffsetRef.current, currentLen);
+        const requestLimit = isSameStreamSilent
+          ? computeSilentRefreshLimit(
+              messagesDescRef.current.length,
+              CHAT_PAGE_SIZE,
+              MAX_CHAT_SILENT_REFRESH_LIMIT
+            )
+          : CHAT_PAGE_SIZE;
+
+        const params: {
+          sender_key?: string;
+          account_id?: number;
+          filter?: string;
+          search?: string;
+          limit: number;
+          offset: number;
+        } = {
+          limit: requestLimit,
+          offset,
+          search: debouncedChatSearch,
+        };
+
+        if (target.kind === 'otp_bot') {
+          params.filter =
+            otpBotSubFilter === 'fresh'
+              ? 'otp_fresh'
+              : otpBotSubFilter === 'unconsumed'
+              ? 'otp_unconsumed'
+              : otpBotSubFilter === 'magic'
+              ? 'otp_all'
+              : 'otp';
+          if (roomAccountScopeId > 0) params.account_id = roomAccountScopeId;
+        } else if (target.kind === 'channel') {
+          params.account_id = target.accountId;
+          if (channelFilter === 'otp' || channelFilter === 'starred') {
+            params.filter = channelFilter;
+          }
+        } else {
+          params.sender_key = target.senderKey;
+          if (roomAccountScopeId > 0) params.account_id = roomAccountScopeId;
+        }
+
+        const res = await api.listTGMessages(params);
+        if (seq !== chatReqSeqRef.current) return;
+        if (
+          resetOffset &&
+          shouldFallbackEmptyScopedRoom({
+            activeChat: target,
+            roomAccountScopeId,
+            chatSearch: debouncedChatSearch,
+            fetchedTotal: res.total,
+          })
+        ) {
+          setRoomAccountScopeId(0);
+          return;
+        }
+        setTotalChatMessages(res.total);
+
+        const unreadIds = res.items.filter((m) => !m.is_read).map((m) => m.id);
+        let normalizedItems = res.items;
+
+        if (resetOffset) {
+          if (unreadIds.length > 0) {
+            if (!silent) {
+              setUnreadBanner({
+                chatKey: targetIdentity,
+                firstUnreadId: unreadIds[unreadIds.length - 1],
+                count: unreadIds.length,
+              });
+            }
+            normalizedItems = res.items.map((m) => (unreadIds.includes(m.id) ? { ...m, is_read: true } : m));
+            api
+              .messageAction('mark_read', unreadIds)
+              .then(() => {
+                loadThreadsRef.current(true);
+              })
+              .catch(() => null);
+          } else if (!silent) {
+            setUnreadBanner((prev) => (prev && prev.chatKey === targetIdentity ? prev : null));
+          }
+          const pendingFocus = pendingFocusBubbleRef.current;
+          if (pendingFocus && pendingFocus.chatKey === targetIdentity) {
+            if (!normalizedItems.some((m) => m.id === pendingFocus.bubble.id)) {
+              normalizedItems = [pendingFocus.bubble, ...normalizedItems].sort((a, b) => {
+                const diff =
+                  (new Date(b.received_at).getTime() || 0) -
+                  (new Date(a.received_at).getTime() || 0);
+                return diff !== 0 ? diff : b.id - a.id;
+              });
+            }
+            pendingFocusBubbleRef.current = null;
+          }
+
+          setMessagesChatIdentity(targetIdentity);
+          if (isSameStreamSilent) {
+            const deletingIds =
+              pendingDeletesRef.current.size > 0
+                ? new Set<number>(pendingDeletesRef.current.keys())
+                : undefined;
+            const mergedSnap = mergeSilentRefreshSnapshot({
+              prev: messagesDescRef.current,
+              freshHead: normalizedItems,
+              total: res.total,
+              pageSize: CHAT_PAGE_SIZE,
+              requestedLimit: requestLimit,
+              maxBackendLimit: MAX_CHAT_SILENT_REFRESH_LIMIT,
+              getKey: (m) => m.id,
+              excludeKeys: deletingIds,
+            });
+            chatNextOffsetRef.current = mergedSnap.nextOffset;
+            setChatOlderExhausted(mergedSnap.exhausted);
+            setMessagesDesc(mergedSnap.items);
+            setLoadedStreamKey(reqStreamKey);
+            streamCacheRef.current.set(reqStreamKey, {
+              items: mergedSnap.items,
+              total: res.total,
+            });
+          } else {
+            chatNextOffsetRef.current = normalizedItems.length;
+            setChatOlderExhausted(
+              res.items.length < requestLimit || normalizedItems.length >= res.total
+            );
+            setMessagesDesc(normalizedItems);
+            setLoadedStreamKey(reqStreamKey);
+            streamCacheRef.current.set(reqStreamKey, {
+              items: normalizedItems,
+              total: res.total,
+            });
+          }
+        } else {
+          const merged = mergeUniquePage({
+            prev: messagesDescRef.current,
+            incoming: normalizedItems,
+            requestOffset: offset,
+            total: res.total,
+            pageSize: CHAT_PAGE_SIZE,
+            getKey: (m) => m.id,
+          });
+          chatNextOffsetRef.current = merged.nextOffset;
+          setChatOlderExhausted(merged.exhausted);
+          setMessagesDesc(merged.items);
+          streamCacheRef.current.set(reqStreamKey, {
+            items: merged.items,
+            total: res.total,
+          });
+        }
+      } catch {
+        if (seq === chatReqSeqRef.current) {
+          if (!resetOffset) {
+            setLoadOlderFailed(true);
+          } else if (!silent) {
+            setMessagesChatIdentity(targetIdentity);
+            setMessagesDesc([]);
+            setTotalChatMessages(0);
+            setLoadedStreamKey(reqStreamKey);
+          }
+        }
+      } finally {
+        if (seq === chatReqSeqRef.current) {
+          if (resetOffset) {
+            setLoadingChat(false);
+          } else {
+            loadingOlderRef.current = false;
+            setLoadingOlder(false);
+          }
+        }
+      }
+    },
+    [debouncedChatSearch, viewMode, roomAccountScopeId, channelFilter, otpBotSubFilter]
+  );
+
+  useEffect(() => {
+    api.getPresets().then(setPresets).catch(() => null);
+    loadOverview();
+  }, [loadOverview]);
+
+  useEffect(() => {
+    loadThreads(false);
+  }, [loadThreads]);
+
+  useEffect(() => {
+    refreshTriageBadge();
+  }, [refreshTriageBadge]);
+
+  const activeChatIdentity = useMemo(() => getChatIdentity(activeChat), [activeChat]);
+
+  useEffect(() => {
+    loadChatMessages(activeChat, true, 0);
+  }, [activeChat, debouncedChatSearch, roomAccountScopeId, channelFilter, otpBotSubFilter, loadChatMessages]);
+
+  const handleSelectChat = useCallback(
+    (target: ActiveChatTarget) => {
+      const prevIdentity = getChatIdentity(activeChatRef.current);
+      const nextIdentity = getChatIdentity(target);
+      const wasHiddenMobileRoom =
+        typeof window !== 'undefined' && window.innerWidth < 768 && !mobileInRoomRef.current;
+
+      setFocusedMessageTarget(null);
+      pendingFocusBubbleRef.current = null;
+      const alignedMode = resolveViewModeForSelectedChat(viewMode, target);
+      if (alignedMode !== viewMode) {
+        setViewModePersisted(alignedMode);
+        setViewingArchived(false);
+        if (alignedMode === 'channel' && folder !== 'all') {
+          setFolder('all');
+        }
+      }
+      const nextRoomScope =
+        target.kind === 'channel' || alignedMode === 'channel'
+          ? 0
+          : accountScopeId;
+      setRoomAccountScopeId(nextRoomScope);
+      setChatSearchInput('');
+      setDebouncedChatSearch('');
+      setUnreadBanner(null);
+      setActiveChat(target);
+      if (prevIdentity && prevIdentity === nextIdentity) {
+        setSnapBottomRequest({
+          nonce: Date.now(),
+          smooth: !wasHiddenMobileRoom,
+        });
+      }
+      if (typeof window !== 'undefined' && window.innerWidth < 768 && window.history.state?.mhSubView !== 'tg_room') {
+        window.history.pushState({ mhSubView: 'tg_room' }, '', window.location.href);
+      }
+      setMobileInRoom(true);
+    },
+    [viewMode, folder, accountScopeId, setViewModePersisted, setDebouncedChatSearch]
+  );
+
+  const handleOpenComposeModal = useCallback(
+    (
+      toEmail = '',
+      accId?: number,
+      draftBody = '',
+      draftSubject = '',
+      draftFiles: File[] = [],
+      options?: ComposeDraftOptions
+    ) => {
+      setComposeMode(options?.mode ?? 'compose');
+      setComposeDefaultTo(toEmail);
+      setComposeDefaultAccountId(
+        accId ||
+          (activeChat?.kind === 'channel'
+            ? activeChat.accountId
+            : accountScopeId || roomAccountScopeId || undefined)
+      );
+      setComposeInitialCc(options?.initialCc ?? '');
+      setComposeInitialBody(draftBody);
+      setComposeInitialSubject(draftSubject);
+      setComposeFallbackSubject(options?.fallbackSubject ?? '');
+      setComposeInitialFiles(draftFiles);
+      setComposeReplyToMsgId(options?.replyToMsgId);
+      setComposeForwardFromMsgId(options?.forwardFromMsgId);
+      setComposeForwardedAttachmentsHint(options?.forwardedAttachmentsHint);
+      setComposeInitialFeedbackVersion(options?.feedbackVersion ?? null);
+      setComposeOpen(true);
+    },
+    [activeChat, accountScopeId, roomAccountScopeId]
+  );
+
+  const { handleOpenHTMLModal, handleCloseHTMLModal, handleBackMobileRoom } = useTelegramShortcuts({
+    viewMode, senders, channels, activeChat, paletteOpen, triageOpen,
+    htmlModalMessage, composeOpen, accountModalOpen, settingsOpen,
+    folderModalOpen, chatSearchInput, inspectorOpen, sidebarCollapsed,
+    setPaletteOpen, setTriageOpen, setHtmlModalMessage, setComposeOpen,
+    setChatSearchInput, setInspectorOpen, setSidebarCollapsed, setActiveChat,
+    setMobileInRoom, onSelectChat: handleSelectChat,
+    onOpenCompose: !IS_LITE_EDITION ? () => handleOpenComposeModal('', undefined) : undefined,
+  });
+
+  const runtimeRef = useRef({ activeChat, roomAccountScopeId, debouncedChatSearch, loadThreads, loadChatMessages });
+  runtimeRef.current = { activeChat, roomAccountScopeId, debouncedChatSearch, loadThreads, loadChatMessages };
+
+  useMailboxSSE({
+    onConnectionChange: setSseConnected,
+    onOverviewCounts: setCounts,
+    onAccountUpdated: (updated) => {
+      setAccounts((prev) => upsertAccountInList(prev, updated));
+      setChannels((prev) =>
+        prev.map((ch) =>
+          ch.account_id === updated.id
+            ? { ...ch, status: updated.status, last_error: updated.last_error, enabled: updated.enabled, unread_count: updated.unread_count, total_count: updated.total_count }
+            : ch
+        )
+      );
+    },
+    onAccountDeleted: (delId) => {
+      setAccounts((prev) => prev.filter((a) => a.id !== delId));
+      setChannels((prev) => prev.filter((c) => c.account_id !== delId));
+      setAccountScopeId((prev) => (prev === delId ? 0 : prev));
+      setRoomAccountScopeId((prev) => (prev === delId ? 0 : prev));
+      setActiveChat((prev) => (prev?.kind === 'channel' && prev.accountId === delId ? null : prev));
+    },
+    onAccountsReordered: (orderedIds) => setAccounts((prev) => applyAccountOrder(prev, orderedIds)),
+    onHistorySyncProgress: (payload) => {
+      const cur = runtimeRef.current;
+      const accId = Number(payload.account_id || 0);
+      if (payload.done) {
+        if (historyRefreshTimerRef.current) {
+          clearTimeout(historyRefreshTimerRef.current);
+          historyRefreshTimerRef.current = null;
+        }
+        streamCacheRef.current.clear();
+        cur.loadThreads(true);
+        const inRoom =
+          cur.activeChat &&
+          !cur.debouncedChatSearch &&
+          (cur.activeChat.kind === 'channel' ? cur.activeChat.accountId === accId : cur.roomAccountScopeId === 0 || cur.roomAccountScopeId === accId);
+        if (inRoom) cur.loadChatMessages(cur.activeChat, true, 0, true).catch(() => null);
+      } else if (!historyRefreshTimerRef.current) {
+        historyRefreshTimerRef.current = setTimeout(() => {
+          historyRefreshTimerRef.current = null;
+          runtimeRef.current.loadThreads(true);
+        }, 2500);
+      }
+    },
+    onNewMessage: (incoming) => {
+      streamCacheRef.current.clear();
+      const cur = runtimeRef.current;
+      cur.loadThreads(true);
+      const target = cur.activeChat;
+      if (!target || cur.debouncedChatSearch) return;
+
+      const incomingConvKey = computeConversationKey(incoming.direction, incoming.from_address, incoming.from_name, incoming.to_address);
+      if (!doesMessageMatchActiveRoom(target, cur.roomAccountScopeId, incoming, incomingConvKey)) return;
+
+      const targetIdentityAtFetch = getChatIdentity(target);
+      const scopeAtFetch = cur.roomAccountScopeId;
+      api
+        .getMessage(incoming.id, incoming.direction !== 'outbound')
+        .then((detail) => {
+          const latest = runtimeRef.current;
+          if (
+            getChatIdentity(latest.activeChat) !== targetIdentityAtFetch ||
+            messagesChatIdentityRef.current !== targetIdentityAtFetch ||
+            latest.roomAccountScopeId !== scopeAtFetch ||
+            latest.debouncedChatSearch ||
+            !isLiveStreamSyncedRef.current
+          ) {
+            return;
+          }
+          const bubble: ChatBubbleMessage = {
+            ...detail,
+            sender_key: incomingConvKey,
+            text_truncated: false,
+            has_html: Boolean(detail.html_body?.trim()),
+            attachments: (detail.attachments || []).filter((a) => !a.is_inline),
+          };
+          if (!messagesDescRef.current.some((m) => m.id === bubble.id)) {
+            chatNextOffsetRef.current += 1;
+            setTotalChatMessages((t) => t + 1);
+            setMessagesDesc((prev) => {
+              if (prev.some((m) => m.id === bubble.id)) return prev;
+              return [bubble, ...prev].sort((a, b) => {
+                const diff = (new Date(b.received_at).getTime() || 0) - (new Date(a.received_at).getTime() || 0);
+                return diff !== 0 ? diff : b.id - a.id;
+              });
+            });
+          }
+          latest.loadThreads(true);
+        })
+        .catch(() => null);
+    },
+    onFocusMessage: ({ message_id }) => {
+      focusMessageByIdRef.current(message_id);
+    },
+  });
+
+  const focusMessageById = useCallback(
+    async (target: number | 'latest') => {
+      setSettingsOpen(false);
+      setPaletteOpen(false);
+      setTriageOpen(false);
+      setFolderModalOpen(false);
+      setAccountModalOpen(false);
+      setHtmlModalMessage(null);
+
+      let msgId = typeof target === 'number' ? target : 0;
+      if (target === 'latest') {
+        try {
+          const latestRes = await api.listMessages({ limit: 1, offset: 0 });
+          msgId = latestRes.items[0]?.id || 0;
+        } catch {
+          msgId = 0;
+        }
+      }
+      if (msgId <= 0) {
+        clearFocusMessageFromLocation();
+        return;
+      }
+
+      const fSeq = ++focusReqSeqRef.current;
+      try {
+        const detail = await api.getMessage(msgId, false);
+        if (fSeq !== focusReqSeqRef.current) return;
+
+        if (!detail.is_read && detail.direction !== 'outbound') {
+          detail.is_read = true;
+          api.messageAction('mark_read', [detail.id]).catch(() => null);
+        }
+
+        const convKey = computeConversationKey(
+          detail.direction,
+          detail.from_address,
+          detail.from_name,
+          detail.to_address
+        );
+        const bubble: ChatBubbleMessage = {
+          ...detail,
+          sender_key: convKey,
+          text_truncated: false,
+          has_html: Boolean(detail.html_body?.trim()),
+          attachments: (detail.attachments || []).filter((a) => !a.is_inline),
+        };
+
+        setChatSearchInput('');
+        setDebouncedChatSearch('');
+        if (accountScopeId !== 0 && accountScopeId !== detail.account_id) {
+          setAccountScopeId(0);
+        }
+        if (roomAccountScopeId !== 0 && roomAccountScopeId !== detail.account_id) {
+          setRoomAccountScopeId(0);
+        }
+        if (folder !== 'all') setFolder('all');
+        if (activeFolderId !== 0) setActiveFolderId(0);
+
+        const peerName =
+          detail.direction === 'outbound'
+            ? detail.to_address
+            : detail.from_name || detail.from_address;
+        const peerAddr =
+          detail.direction === 'outbound' ? detail.to_address : detail.from_address;
+
+        const nextChat: ActiveChatTarget =
+          viewMode === 'channel'
+            ? { kind: 'channel', accountId: detail.account_id }
+            : {
+                kind: 'sender',
+                senderKey: convKey,
+                senderName: peerName,
+                senderAddress: peerAddr,
+              };
+
+        const nextChatKey = getChatIdentity(nextChat);
+        pendingFocusBubbleRef.current = { chatKey: nextChatKey, bubble };
+
+        if (
+          getChatIdentity(activeChatRef.current) === nextChatKey &&
+          messagesChatIdentityRef.current === nextChatKey
+        ) {
+          setMessagesDesc((prev) => {
+            if (prev.some((m) => m.id === bubble.id)) {
+              return prev.map((m) => (m.id === bubble.id ? { ...m, is_read: bubble.is_read } : m));
+            }
+            return [bubble, ...prev].sort((a, b) => {
+              const diff =
+                (new Date(b.received_at).getTime() || 0) -
+                (new Date(a.received_at).getTime() || 0);
+              return diff !== 0 ? diff : b.id - a.id;
+            });
+          });
+        } else {
+          setUnreadBanner(null);
+        }
+
+        setActiveChat(nextChat);
+        setMobileInRoom(true);
+        setFocusedMessageTarget({ id: detail.id, nonce: Date.now() + fSeq });
+        clearFocusMessageFromLocation();
+        loadOverview();
+        loadThreads(true);
+      } catch {
+        clearFocusMessageFromLocation();
+      }
+    },
+    [
+      accountScopeId,
+      roomAccountScopeId,
+      activeFolderId,
+      folder,
+      loadOverview,
+      loadThreads,
+      setDebouncedChatSearch,
+      viewMode,
+    ]
+  );
+
+  const focusMessageByIdRef = useRef(focusMessageById);
+  focusMessageByIdRef.current = focusMessageById;
+
+  useEffect(() => {
+    const initialTarget = peekFocusMessageFromLocation();
+    if (initialTarget !== null) {
+      focusMessageByIdRef.current(initialTarget);
+    }
+    const onPopState = () => {
+      const popTarget = peekFocusMessageFromLocation();
+      if (popTarget !== null) {
+        focusMessageByIdRef.current(popTarget);
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  useWakeAutoSync(() => {
+    loadOverview();
+    loadThreads(true);
+    const cur = runtimeRef.current;
+    if (cur.activeChat && !cur.debouncedChatSearch) {
+      cur.loadChatMessages(cur.activeChat, true, 0, true).catch(() => null);
+    }
+  });
+
+  const currentSenderThread = useMemo(() => {
+    if (activeChat?.kind !== 'sender') return null;
+    const live =
+      senders.find((s) => s.sender_key === activeChat.senderKey) ||
+      pinnedSenders.find((s) => s.sender_key === activeChat.senderKey) ||
+      null;
+    const known =
+      allKnownSenders.find((s) => s.sender_key === activeChat.senderKey) || null;
+    if (!live) return known;
+    if (!known) return live;
+    const hasAuthoritativeLiveIds = Boolean(live.account_ids && live.account_ids.length > 0);
+    const nextAccountIds = hasAuthoritativeLiveIds
+      ? collectThreadAccountIds(live.account_ids)
+      : collectThreadAccountIds(known.account_ids);
+    const nextAccountCount = hasAuthoritativeLiveIds
+      ? Math.max(live.account_count || 0, nextAccountIds.length)
+      : Math.max(live.account_count || 0, known.account_count || 0, nextAccountIds.length);
+    return {
+      ...live,
+      account_ids: nextAccountIds.length > 0 ? nextAccountIds : live.account_ids,
+      account_count: nextAccountCount > 0 ? nextAccountCount : live.account_count,
+    };
+  }, [activeChat, senders, pinnedSenders, allKnownSenders]);
+  const currentSenderThreadRef = useRef<SenderThread | null>(currentSenderThread);
+  currentSenderThreadRef.current = currentSenderThread;
+
+  const activeCustomFolder = useMemo(
+    () =>
+      activeFolderId > 0
+        ? customFolders.find((f) => f.id === activeFolderId) || null
+        : null,
+    [activeFolderId, customFolders]
+  );
+
+  const handleChangeSidebarAccountScope = useCallback(
+    (nextAccountId: number) => {
+      setAccountScopeId(nextAccountId);
+      const curChat = activeChatRef.current;
+      const nextRoomScope = resolveRoomAccountScopeOnSidebarChange({
+        nextSidebarAccountScopeId: nextAccountId,
+        currentRoomAccountScopeId: roomAccountScopeId,
+        activeChat: curChat,
+        loadedChatIdentity: messagesChatIdentityRef.current,
+        activeChatIdentity: getChatIdentity(curChat),
+        loadedMessagesAccountIds: messagesDescRef.current.map((m) => m.account_id),
+        loadedMessagesCount: messagesDescRef.current.length,
+        totalChatMessages,
+        chatSearch: debouncedChatSearch,
+        isLiveStreamSynced: isLiveStreamSyncedRef.current,
+        threadAccountIds: currentSenderThreadRef.current?.account_ids,
+      });
+      if (nextRoomScope !== roomAccountScopeId) {
+        setRoomAccountScopeId(nextRoomScope);
+      }
+    },
+    [roomAccountScopeId, totalChatMessages, debouncedChatSearch]
+  );
+
+  const handleChangeAccountScopeFromRoom = useCallback(
+    (nextAccountId: number) => {
+      if (nextAccountId > 0 && viewMode !== 'sender') {
+        setViewModePersisted('sender');
+        setViewingArchived(false);
+      }
+      const next = resolveRoomAndSidebarScopeChange({
+        nextAccountId,
+        currentSidebarAccountScopeId: accountScopeId,
+        currentRoomAccountScopeId: roomAccountScopeId,
+      });
+      if (next.nextSidebarAccountScopeId !== accountScopeId) {
+        setAccountScopeId(next.nextSidebarAccountScopeId);
+      }
+      if (next.nextRoomAccountScopeId !== roomAccountScopeId) {
+        setRoomAccountScopeId(next.nextRoomAccountScopeId);
+      }
+    },
+    [viewMode, accountScopeId, roomAccountScopeId, setViewModePersisted]
+  );
+
+  const handleUpdateSenderAlias = useCallback(
+    async (senderKey: string, customName: string) => {
+      const res = await api.updateTGAlias(senderKey, customName);
+      const savedAlias = (res.custom_name || '').trim();
+      const serverSenderName = (res.sender_name || '').trim();
+      const fallbackInboundName =
+        !savedAlias && !serverSenderName
+          ? messagesDescRef.current
+              .find(
+                (m) =>
+                  m.sender_key === senderKey &&
+                  m.direction !== 'outbound' &&
+                  Boolean(m.from_name?.trim())
+              )
+              ?.from_name?.trim() || ''
+          : '';
+      const resolvedBaseName = savedAlias || serverSenderName || fallbackInboundName;
+      const patchList = (list: SenderThread[]) =>
+        list.map((s) =>
+          s.sender_key === senderKey
+            ? {
+                ...s,
+                custom_name: savedAlias || undefined,
+                sender_name: resolvedBaseName || s.sender_address || s.sender_key,
+              }
+            : s
+        );
+      setSenders(patchList);
+      setPinnedSenders(patchList);
+      setAllKnownSenders(patchList);
+      setActiveChat((prev) =>
+        prev?.kind === 'sender' && prev.senderKey === senderKey
+          ? {
+              ...prev,
+              senderName: resolvedBaseName || prev.senderAddress || prev.senderKey,
+            }
+          : prev
+      );
+      await loadThreads(true);
+    },
+    [loadThreads]
+  );
+
+  const handleRequestEditSenderAlias = useCallback(
+    (thread: SenderThread) => {
+      handleSelectChat({
+        kind: 'sender',
+        senderKey: thread.sender_key,
+        senderName: thread.sender_name,
+        senderAddress: thread.sender_address,
+      });
+      setInspectorOpen(true);
+      setFocusAliasNonce((n) => n + 1);
+    },
+    [handleSelectChat, setInspectorOpen]
+  );
+
+  const handlePrefAction = async (senderKey: string, action: TGPrefAction) => {
+    await api.updateTGPref(senderKey, action);
+    if (action === 'archive') {
+      if (activeChat?.kind === 'sender' && activeChat.senderKey === senderKey && !viewingArchived) {
+        setActiveChat(null);
+        setMobileInRoom(false);
+      }
+      showUndoToast({
+        message: tr('已将该会话折叠至归档夹', 'Conversation archived'),
+        markedReadOTPIDs: [],
+        archivedSenderKeys: [senderKey],
+      });
+    }
+    const removedFromCurrentView =
+      (!debouncedSearch && !viewingArchived && action === 'archive') ||
+      (!debouncedSearch && viewingArchived && (action === 'unarchive' || action === 'pin'));
+    loadThreads(
+      true,
+      undefined,
+      true,
+      removedFromCurrentView ? new Set([senderKey]) : undefined
+    );
+  };
+
+  const handleOpenCreateFolder = useCallback((senderKey = '') => {
+    setEditingFolder(null);
+    setInitialFolderSenderKey(senderKey);
+    setFolderModalOpen(true);
+  }, []);
+
+  const handleOpenEditFolder = useCallback((target: TGCustomFolder) => {
+    setEditingFolder(target);
+    setInitialFolderSenderKey('');
+    setFolderModalOpen(true);
+  }, []);
+
+  const handleSaveCustomFolder = async (input: TGCustomFolderInput, editingId?: number) => {
+    if (editingId && editingId > 0) {
+      await api.updateTGFolder(editingId, input);
+      await loadThreads(true, activeFolderId);
+    } else {
+      const created = await api.createTGFolder(input);
+      setViewMode('sender');
+      setActiveFolderId(created.id);
+      await loadThreads(true, created.id);
+    }
+  };
+
+  const handleDeleteCustomFolder = async (folderId: number) => {
+    await api.deleteTGFolder(folderId);
+    const nextFolder = activeFolderId === folderId ? 0 : activeFolderId;
+    if (activeFolderId === folderId) setActiveFolderId(0);
+    await loadThreads(true, nextFolder);
+  };
+
+  const handleToggleFolderMembership = async (folderId: number, senderKey: string) => {
+    await api.updateTGFolderMembership(folderId, senderKey, 'toggle');
+    await loadThreads(true);
+  };
+
+  const handleReorderCustomFolders = useCallback(
+    async (orderedIds: number[]) => {
+      const prevFolders = customFolders;
+      const byId = new Map(prevFolders.map((f) => [f.id, f]));
+      const optimistic = [
+        ...orderedIds.map((id) => byId.get(id)).filter((f): f is TGCustomFolder => Boolean(f)),
+        ...prevFolders.filter((f) => !orderedIds.includes(f.id)),
+      ];
+      setCustomFolders(optimistic);
+      try {
+        const res = await api.reorderTGFolders(orderedIds);
+        if (res.folders) setCustomFolders(res.folders);
+        await loadThreads(true);
+      } catch {
+        setCustomFolders(prevFolders);
+      }
+    },
+    [customFolders, loadThreads]
+  );
+
+  const handleTriageApplied = (res: TriageExecutionResult) => {
+    if (activeChat?.kind === 'sender' && res.archivedSenderKeys.includes(activeChat.senderKey) && !viewingArchived) {
+      setActiveChat(null);
+      setMobileInRoom(false);
+    }
+    streamCacheRef.current.clear();
+    loadOverview();
+    loadThreads(
+      true,
+      undefined,
+      true,
+      !viewingArchived && !debouncedSearch && res.archivedSenderKeys.length > 0
+        ? new Set(res.archivedSenderKeys)
+        : undefined
+    );
+    refreshTriageBadge();
+    if (activeChat) loadChatMessages(activeChat, true, 0);
+
+    const parts: string[] = [];
+    if (res.markedReadOTPIDs.length > 0) {
+      parts.push(tr(`${res.markedReadOTPIDs.length} 封验证码标已读`, `${res.markedReadOTPIDs.length} OTPs read`));
+    }
+    if (res.archivedSenderKeys.length > 0) {
+      parts.push(tr(`折叠 ${res.archivedSenderKeys.length} 个通知会话`, `${res.archivedSenderKeys.length} feeds archived`));
+    }
+    if (parts.length > 0) {
+      showUndoToast({
+        message: `${tr('已完成分拣：', 'Triage applied: ')}${parts.join(' · ')}`,
+        markedReadOTPIDs: res.markedReadOTPIDs,
+        archivedSenderKeys: res.archivedSenderKeys,
+      });
+    }
+  };
+
+  const handleUndoTriage = async () => {
+    if (!undoToast) return;
+    const snap = undoToast;
+    dismissUndoToast();
+    try {
+      if (snap.deletedMessageIds && snap.deletedMessageIds.length > 0) {
+        const inflight = snap.deletedMessageIds
+          .map((id) => pendingDeletesRef.current.get(id))
+          .filter((p): p is Promise<unknown> => Boolean(p));
+        if (inflight.length > 0) {
+          await Promise.allSettled(inflight);
+        }
+        await api.messageAction('restore', snap.deletedMessageIds);
+      }
+      if (snap.markedReadOTPIDs.length > 0) await api.messageAction('mark_unread', snap.markedReadOTPIDs);
+      if (snap.archivedSenderKeys.length > 0) await api.updateTGPrefsBatch(snap.archivedSenderKeys, 'unarchive');
+      streamCacheRef.current.clear();
+      loadOverview();
+      loadThreads(true);
+      refreshTriageBadge();
+      if (activeChatRef.current) loadChatMessages(activeChatRef.current, true, 0);
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleMarkSenderReadInList = async (senderKey: string) => {
+    await api.messageAction('mark_sender_read', [], accountScopeId, senderKey);
+    streamCacheRef.current.patchAllMessages((m) =>
+      m.sender_key === senderKey && (accountScopeId === 0 || m.account_id === accountScopeId)
+        ? { ...m, is_read: true }
+        : m
+    );
+    if (activeChat?.kind === 'sender' && activeChat.senderKey === senderKey) {
+      setMessagesDesc((prev) =>
+        prev.map((m) =>
+          accountScopeId === 0 || m.account_id === accountScopeId
+            ? { ...m, is_read: true }
+            : m
+        )
+      );
+    }
+    loadOverview();
+    loadThreads(true);
+  };
+
+  const handleSearchEnterFirst = () => {
+    if (viewMode === 'sender' && senders.length > 0) {
+      const first = senders[0];
+      handleSelectChat({
+        kind: 'sender',
+        senderKey: first.sender_key,
+        senderName: first.sender_name,
+        senderAddress: first.sender_address,
+      });
+      searchInputRef.current?.blur();
+    } else if (viewMode === 'channel' && channels.length > 0) {
+      handleSelectChat({ kind: 'channel', accountId: channels[0].account_id });
+      searchInputRef.current?.blur();
+    }
+  };
+
+  const handleSentMessage = async (
+    sent: MessageSummary,
+    context?: { stillInOriginChat?: boolean }
+  ) => {
+    streamCacheRef.current.clear();
+    const originIdentityAtCall = getChatIdentity(activeChatRef.current);
+    const convKey = computeConversationKey('outbound', sent.from_address, sent.from_name, sent.to_address);
+    await loadThreads(true);
+    const currentChat = activeChatRef.current;
+    // 若来自底部异步回信船坞且用户在发信期间（或刷新列表期间）已切去别的会话，仅静默刷新后台列表，绝不强拽回旧会话
+    if (
+      context?.stillInOriginChat === false ||
+      (context !== undefined && getChatIdentity(currentChat) !== originIdentityAtCall)
+    ) {
+      if (currentChat && doesMessageMatchActiveRoom(currentChat, roomAccountScopeId, sent, convKey)) {
+        await loadChatMessages(currentChat, true, 0);
+      }
+      return;
+    }
+
+    if (viewMode === 'sender' && (currentChat?.kind !== 'sender' || currentChat.senderKey !== convKey)) {
+      setFocusedMessageTarget(null);
+      pendingFocusBubbleRef.current = null;
+      if (roomAccountScopeId > 0 && roomAccountScopeId !== sent.account_id) {
+        setRoomAccountScopeId(0);
+      }
+      setActiveChat({
+        kind: 'sender',
+        senderKey: convKey,
+        senderName: sent.to_address,
+        senderAddress: sent.to_address,
+      });
+      setMobileInRoom(true);
+    } else {
+      await loadChatMessages(currentChat, true, 0);
+      setSnapBottomRequest({ nonce: Date.now(), smooth: true });
+    }
+  };
+
+  const refreshAfterSync = useCallback(
+    () => {
+      streamCacheRef.current.clear();
+      return Promise.all([
+        loadOverview(),
+        loadThreads(true),
+        activeChat ? loadChatMessages(activeChat, true, 0) : Promise.resolve(),
+      ]);
+    },
+    [loadOverview, loadThreads, activeChat, loadChatMessages]
+  );
+
+  useEffect(() => {
+    return onHostNavigate((payload) => {
+      if (payload.open_settings) {
+        setSettingsOpen(true);
+      }
+      if (payload.open_updates) {
+        setUpdateModalOpen(true);
+      }
+      if (payload.open_palette) {
+        setPaletteOpen(true);
+      }
+      if (payload.compose && !IS_LITE_EDITION) {
+        setComposeDefaultTo('');
+        setComposeDefaultAccountId(accountScopeId > 0 ? accountScopeId : undefined);
+        setComposeInitialBody('');
+        setComposeInitialSubject('');
+        setComposeInitialFiles([]);
+        setComposeOpen(true);
+      }
+      if (payload.chat === 'otp_bot') {
+        setRoomAccountScopeId(viewMode === 'channel' ? 0 : accountScopeId);
+        setActiveChat({ kind: 'otp_bot' });
+        setMobileInRoom(true);
+        if (payload.message_id && payload.message_id > 0) {
+          setFocusedMessageTarget({ id: payload.message_id, nonce: Date.now() });
+        }
+      } else if (payload.message_id && payload.message_id > 0) {
+        void focusMessageByIdRef.current(payload.message_id);
+      } else if (payload.sender_key) {
+        const hit =
+          senders.find((s) => s.sender_key === payload.sender_key) ||
+          pinnedSenders.find((s) => s.sender_key === payload.sender_key) ||
+          allKnownSenders.find((s) => s.sender_key === payload.sender_key);
+        setRoomAccountScopeId(0);
+        setActiveChat({
+          kind: 'sender',
+          senderKey: payload.sender_key,
+          senderName: hit?.sender_name || payload.sender_key,
+          senderAddress: hit?.sender_address || payload.sender_key,
+        });
+        setMobileInRoom(true);
+      }
+    });
+  }, [viewMode, accountScopeId, senders, pinnedSenders, allKnownSenders]);
+
+  const handleSyncAll = useCallback(async () => {
+    setSyncingAll(true);
+    try {
+      await api.syncAll();
+      await refreshAfterSync();
+    } finally {
+      setTimeout(() => setSyncingAll(false), 500);
+    }
+  }, [refreshAfterSync]);
+
+  const handleSyncSingleAccount = useCallback(
+    async (id: number) => {
+      await api.syncAccount(id);
+      await refreshAfterSync();
+    },
+    [refreshAfterSync]
+  );
+
+  const handleFullSyncSingleAccount = useCallback(
+    async (id: number) => {
+      await api.syncAccountFull(id);
+      await Promise.all([loadOverview(), loadThreads(true)]);
+    },
+    [loadOverview, loadThreads]
+  );
+
+  const liveEditingAccount = useMemo(
+    () => (editingAccount ? accounts.find((a) => a.id === editingAccount.id) || editingAccount : null),
+    [editingAccount, accounts]
+  );
+
+  const handleToggleStar = async (msg: ChatBubbleMessage) => {
+    const nextStar = !msg.is_starred;
+    setMessagesDesc((prev) => prev.map((m) => (m.id === msg.id ? { ...m, is_starred: nextStar } : m)));
+    streamCacheRef.current.patchMessage(msg.id, (m) => ({ ...m, is_starred: nextStar }));
+    await api.messageAction(nextStar ? 'star' : 'unstar', [msg.id]);
+    loadThreads(true);
+  };
+
+  const handleToggleRead = async (msg: ChatBubbleMessage) => {
+    const nextRead = !msg.is_read;
+    setMessagesDesc((prev) => prev.map((m) => (m.id === msg.id ? { ...m, is_read: nextRead } : m)));
+    streamCacheRef.current.patchMessage(msg.id, (m) => ({ ...m, is_read: nextRead }));
+    await api.messageAction(nextRead ? 'mark_read' : 'mark_unread', [msg.id]);
+    loadOverview();
+    loadThreads(true);
+  };
+
+  const handleDeleteMessage = async (msg: ChatBubbleMessage) => {
+    if (messagesDescRef.current.some((m) => m.id === msg.id)) {
+      chatNextOffsetRef.current = Math.max(0, chatNextOffsetRef.current - 1);
+    }
+    setMessagesDesc((prev) => prev.filter((m) => m.id !== msg.id));
+    setTotalChatMessages((t) => Math.max(0, t - 1));
+    streamCacheRef.current.removeMessage(msg.id);
+    if (htmlModalMessage?.id === msg.id) handleCloseHTMLModal();
+    showUndoToast(
+      {
+        message: tr('已移至删除', 'Moved to Trash'),
+        markedReadOTPIDs: [],
+        archivedSenderKeys: [],
+        deletedMessageIds: [msg.id],
+      },
+      5000
+    );
+    const delPromise = api.messageAction('delete', [msg.id]);
+    pendingDeletesRef.current.set(msg.id, delPromise);
+    try {
+      await delPromise;
+      loadOverview();
+      loadThreads(true);
+    } catch {
+      streamCacheRef.current.clear();
+      if (undoToastRef.current?.deletedMessageIds?.includes(msg.id)) {
+        dismissUndoToast();
+      }
+      loadOverview();
+      loadThreads(true);
+      if (activeChatRef.current) {
+        loadChatMessages(activeChatRef.current, true, 0).catch(() => null);
+      }
+    } finally {
+      if (pendingDeletesRef.current.get(msg.id) === delPromise) {
+        pendingDeletesRef.current.delete(msg.id);
+      }
+    }
+  };
+
+  const handleMarkChatAllRead = async () => {
+    if (!activeChat) return;
+    if (activeChat.kind === 'otp_bot') {
+      await api.messageAction('mark_otp_read', [], roomAccountScopeId);
+      streamCacheRef.current.patchAllMessages((m) =>
+        m.otp_code && (roomAccountScopeId === 0 || m.account_id === roomAccountScopeId)
+          ? { ...m, is_read: true }
+          : m
+      );
+    } else if (activeChat.kind === 'channel') {
+      await api.messageAction('mark_all_read', [], activeChat.accountId);
+      streamCacheRef.current.patchAllMessages((m) =>
+        m.account_id === activeChat.accountId ? { ...m, is_read: true } : m
+      );
+    } else {
+      await api.messageAction('mark_sender_read', [], roomAccountScopeId, activeChat.senderKey);
+      streamCacheRef.current.patchAllMessages((m) =>
+        m.sender_key === activeChat.senderKey && (roomAccountScopeId === 0 || m.account_id === roomAccountScopeId)
+          ? { ...m, is_read: true }
+          : m
+      );
+    }
+    setMessagesDesc((prev) => prev.map((m) => ({ ...m, is_read: true })));
+    setUnreadBanner(null);
+    loadOverview();
+    loadThreads(true);
+  };
+
+  const handleUpdateCachedTranslation = useCallback(
+    (msgId: number, subject: string, body: string, hasHTML: boolean, translatedHTML?: string) => {
+      const patch = <T extends ChatBubbleMessage>(m: T): T =>
+        m.id === msgId
+          ? {
+              ...m,
+              translated_subject: subject,
+              translated_body: body,
+              translated_html: translatedHTML || m.translated_html,
+              has_translated_html: hasHTML,
+            }
+          : m;
+      setMessagesDesc((prev) => prev.map(patch));
+      streamCacheRef.current.patchMessage(msgId, patch);
+      setHtmlModalMessage((prev) => (prev ? patch(prev) : null));
+    },
+    []
+  );
+
+  const openAddAccountModal = useCallback(() => {
+    setEditingAccount(null);
+    setAccountModalOpen(true);
+  }, []);
+
+  const openEditAccountModal = useCallback((acc: Account) => {
+    setEditingAccount(acc);
+    setAccountModalOpen(true);
+  }, []);
+
+  const handleSwitchClassicLink = useCallback(
+    (e: React.MouseEvent<HTMLAnchorElement>) => {
+      if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+      e.preventDefault();
+      onNavigateClassic();
+    },
+    [onNavigateClassic]
+  );
+
+  const targetStreamKey = useMemo(
+    () =>
+      buildTGStreamKey({
+        target: activeChat,
+        viewMode,
+        accountScopeId: roomAccountScopeId,
+        folder:
+          activeChat?.kind === 'channel'
+            ? channelFilter
+            : activeChat?.kind === 'otp_bot'
+            ? (otpBotSubFilter as unknown as TGFolderFilter)
+            : 'all',
+        search: debouncedChatSearch,
+      }),
+    [activeChat, viewMode, roomAccountScopeId, channelFilter, otpBotSubFilter, debouncedChatSearch]
+  );
+
+  const isLiveStreamSynced = Boolean(targetStreamKey && loadedStreamKey === targetStreamKey);
+  isLiveStreamSyncedRef.current = isLiveStreamSynced;
+  const cachedStreamSnap =
+    !isLiveStreamSynced && targetStreamKey
+      ? streamCacheRef.current.get(targetStreamKey)
+      : undefined;
+  const isSameChatScopePending = Boolean(
+    !isLiveStreamSynced &&
+      !cachedStreamSnap &&
+      activeChatIdentity &&
+      messagesChatIdentity === activeChatIdentity
+  );
+  const effectiveMessagesDesc = isLiveStreamSynced
+    ? messagesDesc
+    : cachedStreamSnap
+    ? cachedStreamSnap.items
+    : isSameChatScopePending
+    ? messagesDesc
+    : [];
+  const effectiveTotalMessages = isLiveStreamSynced
+    ? totalChatMessages
+    : cachedStreamSnap
+    ? cachedStreamSnap.total
+    : isSameChatScopePending
+    ? totalChatMessages
+    : activeChat?.kind === 'sender'
+    ? currentSenderThread?.total_count || 0
+    : activeChat?.kind === 'otp_bot'
+    ? otpBot.total_count
+    : 0;
+  const effectiveStreamReady = Boolean(
+    targetStreamKey && (isLiveStreamSynced || cachedStreamSnap !== undefined)
+  );
+  const effectiveLoadingChat = Boolean(
+    activeChat && !effectiveStreamReady && (loadingChat || loadedStreamKey !== targetStreamKey)
+  );
+  const hasMoreThreads =
+    viewMode === 'sender' && !threadsExhausted && senders.length < totalSenders;
+  const hasMoreOlder = isLiveStreamSynced
+    ? !chatOlderExhausted && effectiveMessagesDesc.length < effectiveTotalMessages
+    : effectiveMessagesDesc.length < effectiveTotalMessages;
+
+  const handleLoadOlderMessages = useCallback(
+    (manual = false) => {
+      if (!activeChat || !isLiveStreamSynced) return;
+      if (!manual && loadOlderFailed) return;
+      if (loadingChat || loadingOlderRef.current || chatOlderExhausted) return;
+      if (messagesDescRef.current.length >= totalChatMessages) return;
+      void loadChatMessages(activeChat, false, messagesDescRef.current.length);
+    },
+    [
+      activeChat,
+      isLiveStreamSynced,
+      loadOlderFailed,
+      loadingChat,
+      chatOlderExhausted,
+      totalChatMessages,
+      loadChatMessages,
+    ]
+  );
+
+  return (
+    <div className="h-dvh w-screen flex overflow-hidden bg-white dark:bg-tg-canvas text-[#1d1d1f] dark:text-tg-text relative">
+      <div
+        className={`${mobileInRoom && activeChat ? 'hidden' : 'flex'} ${
+          sidebarCollapsed ? 'md:hidden' : 'md:flex'
+        } w-full md:w-auto h-full shrink-0`}
+      >
+        <TelegramChatList
+          viewMode={viewMode} categoryCounts={categoryCounts}
+          folder={folder} customFolders={customFolders} activeFolderId={activeFolderId}
+          groupSortMode={groupSortMode} viewingArchived={viewingArchived} archived={archivedSummary}
+          accountScopeId={accountScopeId} accounts={accounts} counts={counts}
+          senders={senders} totalSenders={totalSenders} hasMoreThreads={hasMoreThreads}
+          loadingMoreThreads={loadingMoreThreads} loadMoreThreadsFailed={loadMoreThreadsFailed}
+          pinnedSenders={pinnedSenders} channels={channels}
+          otpBot={otpBot} triageBadgeCount={triageBadgeCount} activeChat={activeChat}
+          searchQuery={searchInput} searchInputRef={searchInputRef} loading={loadingThreads}
+          syncingAll={syncingAll} sseConnected={sseConnected}
+          themeMode={themeMode} resolvedTheme={resolvedTheme}
+          pinnedStripCollapsed={pinnedStripCollapsed}
+          onTogglePinnedStrip={() =>
+            setPinnedStripCollapsed(!pinnedStripCollapsed)
+          }
+          onToggleSidebar={() => setSidebarCollapsed(true)}
+          onChangeViewMode={(m) => { setViewMode(m); setMobileInRoom(false); }}
+          onChangeFolder={setFolder}
+          onChangeActiveFolder={setActiveFolderId} onChangeGroupSortMode={setGroupSortMode}
+          onOpenCreateFolder={handleOpenCreateFolder} onEditFolder={handleOpenEditFolder}
+          onReorderFolders={handleReorderCustomFolders} onToggleFolderMembership={handleToggleFolderMembership}
+          onToggleArchivedView={(open) => { setViewingArchived(open); setMobileInRoom(false); }}
+          onChangeAccountScope={handleChangeSidebarAccountScope} onSearchChange={setSearchInput}
+          onSearchEnterFirst={handleSearchEnterFirst} onOpenPalette={() => setPaletteOpen(true)}
+          onOpenTriage={() => setTriageOpen(true)} onRefreshTriage={refreshTriageBadge} onSelectChat={handleSelectChat}
+          onLoadMoreThreads={handleLoadMoreThreads}
+          onPrefAction={handlePrefAction} onMarkSenderRead={handleMarkSenderReadInList}
+          onEditSenderAlias={handleRequestEditSenderAlias}
+          onOpenCompose={() => handleOpenComposeModal('', undefined)}
+          onSyncAll={handleSyncAll} onSyncAccount={handleSyncSingleAccount}
+          onFullSyncAccount={handleFullSyncSingleAccount} onOpenAddAccount={openAddAccountModal}
+          onEditAccount={openEditAccountModal} onOpenSettings={() => setSettingsOpen(true)}
+          onOpenUpdates={() => setUpdateModalOpen(true)}
+          onToggleTheme={toggleQuickTheme}
+          onSwitchClassic={handleSwitchClassicLink}
+        />
+      </div>
+
+      <div className={`${mobileInRoom && activeChat ? 'flex' : 'hidden md:flex'} flex-1 min-w-0 h-full`}>
+        <TelegramBubbleStream
+          activeChat={activeChat}
+          otpBotSummary={otpBot}
+          otpBotSubFilter={otpBotSubFilter}
+          onChangeOTPBotSubFilter={setOtpBotSubFilter}
+          onBotsChanged={() => {
+            setBotsRefreshTick((t) => t + 1);
+            void loadThreads(true);
+          }}
+          viewMode={viewMode} viewingArchived={viewingArchived}
+          activeCustomFolderName={activeCustomFolder?.name}
+          currentSenderThread={currentSenderThread}
+          accounts={accounts} accountScopeId={roomAccountScopeId} sidebarAccountScopeId={accountScopeId}
+          onChangeAccountScope={handleChangeAccountScopeFromRoom}
+          streamKey={targetStreamKey} streamReady={effectiveStreamReady}
+          snapBottomRequest={snapBottomRequest}
+          messagesDesc={effectiveMessagesDesc} total={effectiveTotalMessages}
+          hasMoreOlder={hasMoreOlder}
+          loading={effectiveLoadingChat} loadingOlder={loadingOlder}
+          loadOlderFailed={loadOlderFailed} unreadBanner={unreadBanner}
+          focusedMessageTarget={focusedMessageTarget}
+          chatDisplayMode={chatDisplayMode} onChangeChatDisplayMode={setChatDisplayMode}
+          inspectorOpen={Boolean(activeChat && inspectorOpen)}
+          sidebarCollapsed={sidebarCollapsed}
+          onExpandSidebar={() => setSidebarCollapsed(false)}
+          onOpenPalette={() => setPaletteOpen(true)}
+          onToggleInspector={() => setInspectorOpen(!inspectorOpen)}
+          resolvedTheme={resolvedTheme} chatSearch={chatSearchInput} onChatSearchChange={setChatSearchInput}
+          onBackMobile={handleBackMobileRoom}
+          onLoadOlder={handleLoadOlderMessages}
+          onFocusMessage={(mid) => void focusMessageById(mid)}
+          onOpenHTMLModal={handleOpenHTMLModal}
+          onOpenComposeWithDraft={!IS_LITE_EDITION ? handleOpenComposeModal : undefined}
+          onToggleStar={handleToggleStar} onToggleRead={handleToggleRead}
+          onDeleteMessage={handleDeleteMessage} onMarkChatAllRead={handleMarkChatAllRead}
+          onPrefAction={handlePrefAction} onSentMessage={handleSentMessage}
+          onSyncAccount={handleSyncSingleAccount} onEditAccount={openEditAccountModal}
+          onUpdateCachedTranslation={handleUpdateCachedTranslation}
+        />
+
+        <TelegramContactInspector
+          open={Boolean(activeChat && inspectorOpen)} activeChat={activeChat}
+          currentSenderThread={currentSenderThread} customFolders={customFolders}
+          accounts={accounts} accountScopeId={roomAccountScopeId}
+          streamReady={isLiveStreamSynced} hasChatSearch={Boolean(debouncedChatSearch)}
+          messagesDesc={effectiveMessagesDesc} total={effectiveTotalMessages}
+          onClose={() => setInspectorOpen(false)}
+          onChangeAccountScope={handleChangeAccountScopeFromRoom}
+          onPrefAction={handlePrefAction} onToggleFolderMembership={handleToggleFolderMembership}
+          onOpenCreateFolderForSender={handleOpenCreateFolder} onEditFolder={handleOpenEditFolder}
+          onMarkChatAllRead={handleMarkChatAllRead}
+          onOpenComposeTo={!IS_LITE_EDITION ? handleOpenComposeModal : undefined}
+          onSyncAccount={handleSyncSingleAccount} onEditAccount={openEditAccountModal}
+          onUpdateSenderAlias={handleUpdateSenderAlias}
+          focusAliasNonce={focusAliasNonce}
+          botsRefreshTick={botsRefreshTick}
+          onBotsChanged={() => void loadThreads(true)}
+        />
+      </div>
+
+      {undoToast && (
+        <div className="fixed left-1/2 bottom-5 z-50 px-4 py-2.5 rounded-full bg-slate-900/92 dark:bg-tg-elevated/96 backdrop-blur-xl border border-white/12 text-white text-xs shadow-2xl flex items-center gap-3 tg-toast-up max-w-[92vw]">
+          <span className="truncate">{undoToast.message}</span>
+          <button
+            type="button"
+            onClick={handleUndoTriage}
+            className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-tg-accent hover:bg-tg-accent-hover text-white font-semibold cursor-pointer transition-colors"
+          >
+            <RotateCcw className="w-3 h-3" />
+            <span>{tr('撤销', 'Undo')}</span>
+          </button>
+          <button
+            type="button"
+            onClick={dismissUndoToast}
+            className="p-0.5 rounded-full text-white/60 hover:text-white cursor-pointer shrink-0"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      <TelegramCommandPalette
+        open={paletteOpen} senders={senders} channels={channels}
+        customFolders={customFolders} groupSortMode={groupSortMode}
+        accounts={accounts} otpBot={otpBot} accountScopeId={accountScopeId}
+        resolvedTheme={resolvedTheme} chatDisplayMode={chatDisplayMode}
+        pinnedStripCollapsed={pinnedStripCollapsed}
+        onClose={() => setPaletteOpen(false)} onSelectChat={handleSelectChat}
+        onFocusMessage={(mid) => focusMessageById(mid)}
+        onSelectCustomFolder={(fid) => { setViewMode('sender'); setActiveFolderId(fid); setMobileInRoom(false); }}
+        onOpenCreateFolder={() => handleOpenCreateFolder('')}
+        onChangeGroupSortMode={setGroupSortMode} onOpenTriage={() => setTriageOpen(true)}
+        onSyncAll={handleSyncAll}
+        onToggleChatDisplayMode={() => setChatDisplayMode(chatDisplayMode === 'bubble' ? 'card' : 'bubble')}
+        onTogglePinnedStrip={() =>
+          setPinnedStripCollapsed(!pinnedStripCollapsed)
+        }
+        onToggleTheme={toggleQuickTheme}
+        onOpenCompose={!IS_LITE_EDITION ? () => handleOpenComposeModal('', undefined) : undefined}
+        onOpenAddAccount={openAddAccountModal}
+        onEditAccount={openEditAccountModal}
+        onOpenSettings={() => setSettingsOpen(true)}
+        onOpenUpdates={() => setUpdateModalOpen(true)}
+        onSwitchClassic={onNavigateClassic}
+      />
+
+      <TelegramTriageModal
+        open={triageOpen} accountScopeId={accountScopeId}
+        onClose={() => setTriageOpen(false)} onApplied={handleTriageApplied}
+      />
+
+      <TelegramFolderModal
+        open={folderModalOpen} editingFolder={editingFolder} allFolders={customFolders}
+        initialSenderKey={initialFolderSenderKey} accounts={accounts}
+        knownSenders={allKnownSenders.length > 0 ? allKnownSenders : senders}
+        onClose={() => setFolderModalOpen(false)} onSave={handleSaveCustomFolder}
+        onReorderFolders={handleReorderCustomFolders} onDelete={handleDeleteCustomFolder}
+      />
+
+      <TelegramHTMLModal
+        message={htmlModalMessage} resolvedTheme={resolvedTheme}
+        onClose={handleCloseHTMLModal} onTranslationCached={handleUpdateCachedTranslation}
+      />
+
+      {!IS_LITE_EDITION && LazyTelegramComposeModal && composeOpen && (
+        <Suspense fallback={null}>
+          <LazyTelegramComposeModal
+            open={composeOpen}
+            accounts={accounts}
+            mode={composeMode}
+            defaultAccountId={composeDefaultAccountId}
+            defaultTo={composeDefaultTo}
+            initialCc={composeInitialCc}
+            initialSubject={composeInitialSubject}
+            fallbackSubject={composeFallbackSubject}
+            initialBody={composeInitialBody}
+            initialFiles={composeInitialFiles}
+            replyToMsgId={composeReplyToMsgId}
+            forwardFromMsgId={composeForwardFromMsgId}
+            forwardedAttachmentsHint={composeForwardedAttachmentsHint}
+            initialFeedbackVersion={composeInitialFeedbackVersion}
+            onClose={() => {
+              setComposeOpen(false);
+              setComposeMode('compose');
+              setComposeInitialCc('');
+              setComposeInitialSubject('');
+              setComposeFallbackSubject('');
+              setComposeInitialBody('');
+              setComposeInitialFiles([]);
+              setComposeReplyToMsgId(undefined);
+              setComposeForwardFromMsgId(undefined);
+              setComposeForwardedAttachmentsHint(undefined);
+              setComposeInitialFeedbackVersion(null);
+            }}
+            onSent={handleSentMessage}
+          />
+        </Suspense>
+      )}
+
+      <AccountModal
+        open={accountModalOpen} editingAccount={liveEditingAccount}
+        accounts={accounts} onSelectAccount={setEditingAccount}
+        onSyncAccount={handleSyncSingleAccount} presets={presets}
+        onClose={() => setAccountModalOpen(false)}
+        onSaved={() => {
+          loadOverview();
+          loadThreads(true);
+          refreshTriageBadge();
+          if (activeChat) loadChatMessages(activeChat, true, 0);
+        }}
+      />
+
+      <SettingsModal
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+      />
+
+      <UpdateModal
+        open={updateModalOpen}
+        onClose={() => setUpdateModalOpen(false)}
+      />
+    </div>
+  );
+};

@@ -1,0 +1,314 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import ReactDOM from 'react-dom/client';
+import { App } from './App';
+import { IS_LITE_EDITION } from './edition';
+import { getCurrentLocale, I18nProvider, useI18n } from './i18n';
+import { initPlatformBridge, onHostNavigate, syncHostRoute } from './platform/bridge';
+import { TelegramApp } from './tg/TelegramApp';
+import './index.css';
+
+void initPlatformBridge();
+
+const PREFERRED_UI_KEY = 'mh_preferred_ui';
+const CHUNK_RELOAD_GUARD_KEY = 'mh_chunk_reload_ts';
+const CHUNK_RELOAD_COOLDOWN_MS = 15_000;
+
+function isDynamicChunkLoadError(err: unknown): boolean {
+  const msg =
+    err instanceof Error
+      ? `${err.name} ${err.message}`
+      : typeof err === 'string'
+      ? err
+      : '';
+  return /Failed to fetch dynamically imported module|Importing a module script failed|error loading dynamically imported module|ChunkLoadError|Unable to preload CSS/i.test(
+    msg
+  );
+}
+
+function tryAutoReloadOnChunkSkew(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    const now = Date.now();
+    const last = Number(sessionStorage.getItem(CHUNK_RELOAD_GUARD_KEY) || '0');
+    if (last > 0 && now - last < CHUNK_RELOAD_COOLDOWN_MS) {
+      return false;
+    }
+    sessionStorage.setItem(CHUNK_RELOAD_GUARD_KEY, String(now));
+  } catch {
+    // sessionStorage 受限时仅放弃防抖记录，不自动循环刷新
+    return false;
+  }
+  window.location.reload();
+  return true;
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('vite:preloadError', (ev) => {
+    if (tryAutoReloadOnChunkSkew()) {
+      ev.preventDefault();
+    }
+  });
+}
+
+function readPreferredUI(): 'tg' | 'classic' | null {
+  try {
+    const v = localStorage.getItem(PREFERRED_UI_KEY);
+    if (v === 'tg' || v === 'classic') return v;
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+function savePreferredUI(ui: 'tg' | 'classic'): void {
+  try {
+    localStorage.setItem(PREFERRED_UI_KEY, ui);
+  } catch {
+    // ignore
+  }
+}
+
+function detectIsTelegramRoute(): boolean {
+  if (typeof window === 'undefined') return false;
+  const p = window.location.pathname.toLowerCase();
+  if (p === '/tg' || p.startsWith('/tg/')) return true;
+
+  const q = new URLSearchParams(window.location.search);
+  const uiParam = (q.get('ui') || '').toLowerCase();
+  if (uiParam === 'tg') return true;
+  if (uiParam === 'classic') return false;
+
+  // 访问根路径 '/' 时：优先尊重浏览器当前历史帧记录（支持前进/后退精确还原），其次恢复上次停留视图
+  if (p === '/' || p === '') {
+    const histUi = (window.history?.state as { mhUi?: string } | null)?.mhUi;
+    if (histUi === 'tg') return true;
+    if (histUi === 'classic') return false;
+
+    const pref = readPreferredUI();
+    if (pref === 'tg') return true;
+    if (pref === 'classic') return false;
+    return IS_LITE_EDITION;
+  }
+  return false;
+}
+
+function syncRouteHeadBranding(
+  isTG: boolean,
+  tr: (zh: string, en: string) => string
+): void {
+  const mf = document.getElementById('mh-manifest');
+  const at = document.getElementById('mh-apple-title');
+  const fSvg = document.getElementById('mh-favicon-svg');
+  const fPng = document.getElementById('mh-favicon-png');
+  const aIcon = document.getElementById('mh-apple-icon');
+
+  if (fSvg) fSvg.setAttribute('href', '/icon.svg?v=3');
+  if (fPng) fPng.setAttribute('href', '/icon-192.png?v=3');
+  if (aIcon) aIcon.setAttribute('href', '/icon-180.png?v=3');
+
+  if (isTG) {
+    document.title = IS_LITE_EDITION
+      ? tr('TeleMail · 多邮箱对话看信台', 'TeleMail · Chat-Style Multi-Mailbox Inbox')
+      : tr('TeleMail · Telegram 对话看信台', 'TeleMail · Chat-Style Multi-Mailbox Inbox');
+    if (mf) mf.setAttribute('href', '/tg-manifest.webmanifest?v=3');
+    if (at) at.setAttribute('content', IS_LITE_EDITION ? 'TeleMail Lite' : 'TeleMail');
+  } else {
+    document.title = tr(
+      'MailLite · 多邮箱聚合收件台',
+      'MailLite · Multi-Mailbox Real-Time Inbox'
+    );
+    if (mf) mf.setAttribute('href', '/manifest.webmanifest?v=3');
+    if (at) at.setAttribute('content', 'MailLite');
+  }
+}
+
+const RootRouter: React.FC = () => {
+  const [isTG, setIsTG] = useState<boolean>(() => detectIsTelegramRoute());
+  const { tr } = useI18n();
+
+  useEffect(() => {
+    const p = window.location.pathname.toLowerCase();
+    const uiParam = (
+      new URLSearchParams(window.location.search).get('ui') || ''
+    ).toLowerCase();
+    if (p === '/tg' || p.startsWith('/tg/') || uiParam === 'tg') {
+      savePreferredUI('tg');
+    } else if (uiParam === 'classic') {
+      savePreferredUI('classic');
+    }
+
+    syncRouteHeadBranding(isTG, tr);
+    syncHostRoute(isTG ? '/tg' : '/');
+    const prevState =
+      window.history.state && typeof window.history.state === 'object'
+        ? (window.history.state as Record<string, unknown>)
+        : {};
+    if (isTG) {
+      savePreferredUI('tg');
+      if (p === '/' || p === '') {
+        window.history.replaceState(
+          { ...prevState, mhUi: 'tg' },
+          '',
+          `/tg${window.location.search}`
+        );
+      } else if (prevState.mhUi !== 'tg') {
+        window.history.replaceState(
+          { ...prevState, mhUi: 'tg' },
+          '',
+          `${window.location.pathname}${window.location.search}`
+        );
+      }
+    } else {
+      savePreferredUI('classic');
+      if (prevState.mhUi !== 'classic') {
+        window.history.replaceState(
+          { ...prevState, mhUi: 'classic' },
+          '',
+          `${window.location.pathname}${window.location.search}`
+        );
+      }
+    }
+
+    const onPopState = () => {
+      setIsTG(detectIsTelegramRoute());
+    };
+    // 兼容 Safari / Safari Web App (Add to Dock)：当阅读器不可用并透传 ⌘⇧R 时，按用户直觉执行刷新
+    const onCaptureKeyDown = (ev: KeyboardEvent) => {
+      if (
+        ev.metaKey &&
+        ev.shiftKey &&
+        !ev.ctrlKey &&
+        !ev.altKey &&
+        !ev.isComposing &&
+        ev.key.toLowerCase() === 'r'
+      ) {
+        ev.preventDefault();
+        window.location.reload();
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    window.addEventListener('keydown', onCaptureKeyDown, { capture: true });
+    return () => {
+      window.removeEventListener('popstate', onPopState);
+      window.removeEventListener('keydown', onCaptureKeyDown, { capture: true });
+    };
+  }, [isTG, tr]);
+
+  const navigateTo = useCallback((targetPath: '/' | '/tg') => {
+    const targetUi = targetPath === '/tg' ? 'tg' : 'classic';
+    savePreferredUI(targetUi);
+    if (window.location.pathname !== targetPath) {
+      window.history.pushState({ mhUi: targetUi }, '', targetPath);
+    } else {
+      window.history.replaceState({ mhUi: targetUi }, '', targetPath);
+    }
+    setIsTG(targetPath === '/tg');
+  }, []);
+
+  useEffect(() => {
+    return onHostNavigate((payload) => {
+      if (payload.route === '/tg' || payload.route === '/') {
+        navigateTo(payload.route);
+      }
+    });
+  }, [navigateTo]);
+
+  if (isTG) {
+    return <TelegramApp onNavigateClassic={() => navigateTo('/')} />;
+  }
+  return <App onNavigateTelegram={() => navigateTo('/tg')} />;
+};
+
+interface ErrorBoundaryState {
+  error: Error | null;
+}
+
+class AppErrorBoundary extends React.Component<
+  { children: React.ReactNode },
+  ErrorBoundaryState
+> {
+  state: ErrorBoundaryState = { error: null };
+
+  static getDerivedStateFromError(error: Error): ErrorBoundaryState {
+    return { error };
+  }
+
+  componentDidCatch(error: Error, info: React.ErrorInfo): void {
+    if (isDynamicChunkLoadError(error) && tryAutoReloadOnChunkSkew()) {
+      return;
+    }
+    console.error('[MailLite] Uncaught UI render error:', error, info.componentStack);
+  }
+
+  render() {
+    const { error } = this.state;
+    if (!error) {
+      return this.props.children;
+    }
+    const isEn = getCurrentLocale() === 'en';
+    const onTGRoute = detectIsTelegramRoute();
+    const detail = `${error.name || 'Error'}: ${error.message || 'Unknown error'}`;
+
+    const handleSwitchAlternateView = () => {
+      if (onTGRoute) {
+        savePreferredUI('classic');
+        window.location.assign('/?ui=classic');
+      } else {
+        savePreferredUI('tg');
+        window.location.assign('/tg');
+      }
+    };
+
+    return (
+      <div className="h-dvh w-screen flex items-center justify-center p-6 bg-slate-50 text-slate-900 dark:bg-tg-canvas dark:text-tg-text desktop-drag-region">
+        <div className="w-full max-w-md rounded-2xl bg-white dark:bg-tg-panel border border-slate-200 dark:border-tg-border-strong shadow-2xl p-6 space-y-4 desktop-no-drag">
+          <div className="space-y-1">
+            <h2 className="text-base font-semibold">
+              {isEn ? 'Interface Rendering Error' : '界面加载或渲染发生异常'}
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-tg-muted leading-relaxed">
+              {isEn
+                ? 'Backend assets may have been updated or a view encountered an unexpected state. Your mailbox data is safe — reload to recover immediately.'
+                : '后台服务可能刚完成版本更新，或当前视图遇到异常状态。您的本地邮件数据安全无损，点击下方按钮即可立即恢复。'}
+            </p>
+          </div>
+          <pre className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200/80 dark:border-rose-800/60 text-[11px] font-mono text-rose-700 dark:text-rose-300 whitespace-pre-wrap break-all max-h-40 overflow-y-auto select-text">
+            {detail}
+          </pre>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="flex-1 py-2 px-4 rounded-xl bg-tg-accent hover:bg-tg-accent-hover text-white text-xs font-semibold cursor-pointer"
+            >
+              {isEn ? 'Reload Interface' : '重新加载界面'}
+            </button>
+            <button
+              type="button"
+              onClick={handleSwitchAlternateView}
+              className="py-2 px-3.5 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-tg-surface dark:hover:bg-tg-elevated text-slate-700 dark:text-tg-text text-xs font-medium cursor-pointer"
+            >
+              {onTGRoute
+                ? isEn
+                  ? 'Classic View'
+                  : '切回三栏视图'
+                : isEn
+                ? 'TG View'
+                : '切换 TG 视图'}
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+}
+
+ReactDOM.createRoot(document.getElementById('root')!).render(
+  <React.StrictMode>
+    <AppErrorBoundary>
+      <I18nProvider>
+        <RootRouter />
+      </I18nProvider>
+    </AppErrorBoundary>
+  </React.StrictMode>
+);

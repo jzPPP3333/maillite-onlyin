@@ -1,0 +1,375 @@
+package otp
+
+import (
+	"strings"
+	"testing"
+	"unicode/utf8"
+)
+
+func TestExtractOTP(t *testing.T) {
+	cases := []struct {
+		name    string
+		subject string
+		text    string
+		html    string
+		hints   []string
+		want    string
+	}{
+		{
+			name:    "Google G-前缀验证码自动剥离前缀",
+			subject: "Google 验证码",
+			text:    "G-739104 是您的 Google 验证码。© 2026 Google LLC",
+			want:    "739104",
+		},
+		{
+			name:    "英文标题前置验证码",
+			subject: "481920 is your GitHub authentication code",
+			text:    "Open GitHub and enter the code.",
+			want:    "481920",
+		},
+		{
+			name:    "示例服务站：10位QQ号称呼与CSS污染绝不截断误判为12345678",
+			subject: "[示例服务站] 邮箱验证码",
+			text:    `body { margin: 0; padding: 24px; background: #f4f4f5; } .container { max-width: 640px; } 邮箱验证码 1234567890，您好： 您的验证码是： 271099 验证码将在 15 分钟后失效。`,
+			html: `<!DOCTYPE html><html><head><style>body { margin: 0; padding: 24px; background: #f4f4f5; }</style></head><body>
+				<div class="container">
+					<div class="header"><h1>邮箱验证码</h1></div>
+					<div class="content">
+						<p>1234567890，您好：</p>
+						<p>您的验证码是：</p>
+						<p style="font-size: 32px; font-weight: 700; letter-spacing: 8px;">271099</p>
+						<p>验证码将在 <strong>15</strong> 分钟后失效。</p>
+					</div>
+				</div></body></html>`,
+			hints: []string{"1234567890@qq.com"},
+			want:  "271099",
+		},
+		{
+			name:    "6至8位短QQ号收件人称呼绝不误判为验证码",
+			subject: "邮箱验证码",
+			html:    `<div><h1>邮箱验证码</h1><p>88481234，您好：</p><p>您的验证码是：</p><p>639105</p><p>15 分钟内有效。</p></div>`,
+			hints:   []string{"88481234@qq.com"},
+			want:    "639105",
+		},
+		{
+			name:    "逐位空格分隔验证码自动归一化提取",
+			subject: "登录验证码",
+			text:    "尊敬的会员，您的验证码是：2 7 1 0 9 9，请在 10 分钟内完成验证。",
+			want:    "271099",
+		},
+		{
+			name:    "中文 163/QQ 服务验证码与色值年份抗干扰",
+			subject: "【网易帐号中心】安全验证",
+			html:    `<html><head><style>.box{color:#163888;padding:20px;}</style></head><body><div>亲爱的 user123456@163.com，您的安全码为：</div><div style="font-size:28px;color:#336699"><b>904217</b></div><footer>网易公司版权所有 1997-2026</footer></body></html>`,
+			want:    "904217",
+		},
+		{
+			name:    "字母数字混合验证码（兼容分号冒号连写）",
+			subject: "Your Steam Guard confirmation",
+			text:    "Here is the Steam Guard login code you need to login: 8K4M9",
+			want:    "8K4M9",
+		},
+		{
+			name:    "中文混合字母数字验证码与手机号抗干扰",
+			subject: "改绑手机验证码",
+			text:    "亲爱的用户：该操作正在更换绑定手机，新手机为17796201526，本次操作的验证码为；：ERXMX2，5分钟内有效。",
+			want:    "ERXMX2",
+		},
+		{
+			name:    "普通订单账单邮件不误报",
+			subject: "您的 Apple 收据 #294810",
+			text:    "订单总计 128.00 元，交易流水号 84920192，日期 2026-12-05。",
+			want:    "",
+		},
+		{
+			name:    "Google 安全提醒提及备用验证码但仅有山景城邮编 CA 94043 绝不误判",
+			subject: "安全提醒",
+			text:    "生成了两步验证备用验证码\n已创建用于登录您的 Google 账号的新的备用验证码。\n© 2026 Google LLC, 1600 Amphitheatre Parkway, Mountain View, CA 94043, USA",
+			want:    "",
+		},
+		{
+			name:    "英文句末紧跟英文句号不误杀且小数金额不误提",
+			subject: "Verify your email",
+			text:    "Order amount $1280.50. Your verification code is 582910. Please enter it within 10 minutes.",
+			want:    "582910",
+		},
+		{
+			name:    "UTF-8末字节0xA5汉字不误杀：请输入123456",
+			subject: "登录验证码通知",
+			text:    "您的登录验证码，请输入123456完成验证，5分钟内有效。",
+			want:    "123456",
+		},
+		{
+			name:    "UTF-8末字节0xA5汉字不误杀：今日验证码849201",
+			subject: "安全验证提醒",
+			text:    "今日验证码849201，请妥善保管。",
+			want:    "849201",
+		},
+		{
+			name:    "UTF-8末字节0xA5汉字不误杀：今日849201紧邻日字",
+			subject: "登录验证码",
+			text:    "验证码提醒：今日849201用于登录确认，请勿泄露。",
+			want:    "849201",
+		},
+		{
+			name:    "UTF-8末字节0xA5汉字不误杀：严禁泄露518042与严字紧邻",
+			subject: "安全验证码",
+			text:    "您的安全验证码，严禁泄露518042，请立即使用。",
+			want:    "518042",
+		},
+		{
+			name:    "UTF-8末字节0xA5汉字紧邻数字：严518042",
+			subject: "安全验证码",
+			text:    "安全验证码通知：严518042请勿转发他人。",
+			want:    "518042",
+		},
+		{
+			name:    "半角人民币符号金额¥123456必须被拒绝",
+			subject: "交易验证码提醒",
+			text:    "本次消费提醒（无需验证码）：消费金额¥123456，如非本人操作请联系客服。",
+			want:    "",
+		},
+		{
+			name:    "全角人民币符号价格￥123456必须被拒绝",
+			subject: "交易验证码提醒",
+			text:    "订单验证码核对提示：商品价格￥123456，请核实账单明细。",
+			want:    "",
+		},
+		{
+			name:    "同时出现价格￥与请输入验证码时拒绝金额并准确提取验证码",
+			subject: "支付验证码",
+			text:    "本次支付验证码提醒：商品价格￥998877，消费¥665544。为确认本人操作，请输入123456完成验证。",
+			want:    "123456",
+		},
+		{
+			name:    "Spaceship 新设备登录警报：段落换行后的6位小写十六进制验证码提取且不被用户名User3333干扰",
+			subject: "安全警报：检测到新设备或新位置登录尝试",
+			text: "检测到来自新设备或新位置的登录尝试\r\n\r\n你好，Shan，\r\n\r\n请确认该登录请求是由您发起的，以保护您的 Spaceship 账户免遭未经授权的访问。\r\n\r\n只需将临时验证码复制并粘贴到 Spaceship 网站上的验证表单中。\r\n\r\n6634f0\r\n\r\n该代码将在发出请求后三十分钟失效。\r\n\u200a \r\n账户登录请求\r\n\r\n用户名：\r\n\r\nUser3333\r\n\r\n时间：\r\n\r\n2026年12月8日 18:43 CST",
+			html: `<table><tr><td><p>只需将临时验证码复制并粘贴到 Spaceship 网站上的验证表单中。</p></td></tr><tr><td><p style="font-size: 28px; color: #394eff;" class="txt-3" id="auth-code">6634f0</p><p style="color: #2b2b2d;">该代码将在发出请求后三十分钟失效。</p></td></tr><tr><td><p>用户名：</p><p>User3333</p></td></tr></table>`,
+			hints: []string{"user@example.com"},
+			want:  "6634f0",
+		},
+		{
+			name:    "长中文引导句跨度与临时代码/该代码锚点提取小写字母结尾hex码",
+			subject: "账户安全验证通知",
+			text:    "我们收到了您的跨设备登录请求，请将下方的临时代码复制并粘贴到您当前正在访问的网站或桌面端安全校验输入框内以完成身份确认：\n\n83942b\n\n该代码将在三十分钟后失效。",
+			want:    "83942b",
+		},
+		{
+			name:    "大小写混合验证码保留原始大小写不强转大写",
+			subject: "Temporary verification code",
+			text:    "Copy and paste your temporary verification code:\n\naB3k9M\n\nThis code expires in 30mins.",
+			want:    "aB3k9M",
+		},
+		{
+			name:    "HTML逐格拆分的字母数字混合验证码自动合并提取",
+			subject: "登录验证码",
+			html:    `<div><p>请在验证框中输入以下验证码：</p><table><tr><td>6</td><td>6</td><td>3</td><td>4</td><td>f</td><td>0</td></tr></table></div>`,
+			want:    "6634f0",
+		},
+		{
+			name:    "纯安全提醒邮件含用户名User3333与OAuth2/2FA/30mins等技术词绝不误报为验证码",
+			subject: "安全提醒：您的两步验证设置已更新",
+			text:    "你好，User3333，\n\n您的账户已启用 OAuth2 与 2FA 安全验证码保护。设备：Iphone16 (Win64 / Base64 / SHA256)。如非本人操作，请在 30mins 内检查活动。用户名：\n\nUser3333",
+			want:    "",
+		},
+		{
+			name:    "Microsoft 繁体中文一次性验证码与无空格冒号及华盛顿邮编抗干扰",
+			subject: "您的一次性驗證碼",
+			text:    "demo.user@example.com 您好，\n\n我們收到您要申請一次性驗證碼來與 Microsoft 帳戶搭配使用。\n\n您的一次性驗證碼為:555318\n\n僅在官方網站或應用程式上輸入此代碼。不要與任何人分享。我們絕不會在官方平台外詢問。\n\n謝謝您!\nMicrosoft 帳戶小組\n隱私權聲明: https://go.microsoft.com/fwlink/?LinkId=521839\nMicrosoft Corporation, One Microsoft Way, Redmond, WA 98052",
+			html:    `<div><p>demo.user@example.com 您好，</p><p>我們收到您要申請一次性驗證碼來與 Microsoft 帳戶搭配使用。</p><p>您的一次性驗證碼為:555318</p><p>僅在官方網站或應用程式上輸入此代碼。</p><p>隱私權聲明: <a href="https://go.microsoft.com/fwlink/?LinkId=521839">https://go.microsoft.com/fwlink/?LinkId=521839</a></p><p>Microsoft Corporation, One Microsoft Way, Redmond, WA 98052</p></div>`,
+			hints:   []string{"demo.user@example.com"},
+			want:    "555318",
+		},
+		{
+			name:    "繁体中文直角引号与跨行排版验证码提取及繁体非码字段抗干扰",
+			subject: "登入安全驗證碼",
+			text:    "親愛的用戶，訂單號：889900。\n您的登入驗證碼為「409821」，請於 15 分鐘內輸入此代碼完成驗證。",
+			want:    "409821",
+		},
+		{
+			name:    "繁体中文前置验证码句式",
+			subject: "Microsoft 帳戶安全驗證",
+			text:    "761204 為您的一次性驗證碼，請勿與任何人分享。",
+			want:    "761204",
+		},
+		{
+			name:    "日文認証コード与直角引号提取",
+			subject: "認証コードのお知らせ",
+			text:    "注文番号：889900\nお客様の認証コードは「778899」です（10分間有効）。",
+			want:    "778899",
+		},
+		{
+			name:    "日文纯订单与时长通知不误报为验证码",
+			subject: "認証コードのご案内",
+			text:    "注文番号：889900。有効期限は 1000分間、再送まで 1200秒間 お待ちください。",
+			want:    "",
+		},
+		{
+			name:    "韩文인증번호提取",
+			subject: "로그인 인증번호 안내",
+			text:    "주문번호: 889900\n요청하신 인증번호: 482910 입니다. 5분 이내에 입력해 주세요.",
+			want:    "482910",
+		},
+		{
+			name:    "韩文纯订单与时长通知不误报为验证码",
+			subject: "인증번호 안내",
+			text:    "주문번호: 889900 입니다. 1000분 및 1200초 이내에 처리됩니다.",
+			want:    "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ExtractWithHints(tc.subject, tc.text, tc.html, tc.hints...)
+			if got != tc.want {
+				t.Fatalf("ExtractWithHints() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestHTMLToPlainTextStripsStyleAndComments(t *testing.T) {
+	rawHTML := `<!DOCTYPE html><html><head><title>Coursera</title><style>
+		body { -webkit-text-size-adjust: 100%; -ms-text-size-adjust: 100%; }
+		#backgroundTable { width: 100% !important; }
+		.ExternalClass { line-height: 100%; }
+	</style></head><body>
+		<!--[if mso]><style>.mso-only { display: block; }</style><![endif]-->
+		<div style="display:none;max-height:0px;overflow:hidden;">Hidden preheader&#847;&zwnj;</div>
+		<div><h1>Get 25% off Coursera Plus</h1><p>Start learning today.</p></div>
+	</body></html>`
+
+	plain := HTMLToPlainText(rawHTML)
+	if strings.Contains(plain, "-webkit-text-size-adjust") || strings.Contains(plain, "ExternalClass") || strings.Contains(plain, "Hidden preheader") {
+		t.Fatalf("HTMLToPlainText leaked CSS or hidden preheader: %q", plain)
+	}
+	if !strings.Contains(plain, "Get 25% off Coursera Plus") || !strings.Contains(plain, "Start learning today.") {
+		t.Fatalf("HTMLToPlainText lost body text: %q", plain)
+	}
+	if !IsCSSPollutedText(`body { -webkit-text-size-adjust: 100%; -ms-text-size-adjust: 100%; } #backgroundTable { width: 100% !important; }`) {
+		t.Fatalf("expected IsCSSPollutedText to detect CSS-polluted text")
+	}
+}
+
+func TestExtractVerifyURL(t *testing.T) {
+	cases := []struct {
+		name    string
+		subject string
+		text    string
+		html    string
+		want    string
+	}{
+		{
+			name:    "HTML 确认按钮提取并忽略底部退订与隐私政策",
+			subject: "Verify your email address",
+			html: `<div>
+				<p>Welcome! Click below to confirm your account:</p>
+				<a href="https://auth.example.com/verify?token=abc123xyz&amp;uid=9">Verify Email Address</a>
+				<footer>
+					<a href="https://example.com/privacy">Privacy Policy</a>
+					<a href="https://example.com/unsubscribe?id=9">Unsubscribe</a>
+				</footer>
+			</div>`,
+			want: "https://auth.example.com/verify?token=abc123xyz&uid=9",
+		},
+		{
+			name:    "中文纯文本绑定激活链接提取",
+			subject: "[开发者社区]--绑定邮箱激活",
+			text:    "欢迎加入，请点击链接激活： https://passport.example.org/BindUserEmail.aspx?LinkID=160206111238417x9b&AppID=14 。（3天内有效）",
+			want:    "https://passport.example.org/BindUserEmail.aspx?LinkID=160206111238417x9b&AppID=14",
+		},
+		{
+			name:    "纯官网首页或支持页不误判为验证链接",
+			subject: "云服务订阅到期提醒",
+			text:    "您的账户已到期。登录续费：https://portal.example.com 隐私政策 https://www.apple.com/legal/privacy",
+			want:    "",
+		},
+		{
+			name:    "账号安全告警邮件中的恢复账号与检查活动按钮提取",
+			subject: "安全提醒",
+			html: `<div>
+				<p>我们检测到您的 Google 账号有新的登录活动。</p>
+				<a href="https://accounts.google.com/RecoverAccount?fpOnly=1&amp;continue=https://myaccount.google.com">恢复账号</a>
+				<a href="https://myaccount.google.com/privacy">隐私权</a>
+			</div>`,
+			want: "https://accounts.google.com/RecoverAccount?fpOnly=1&continue=https://myaccount.google.com",
+		},
+		{
+			name:    "Microsoft 繁体中文验证码邮件中的隱私權聲明 fwlink 绝不误判为确认链接",
+			subject: "您的一次性驗證碼",
+			text:    "您的一次性驗證碼為:555318\n\n謝謝您!\nMicrosoft 帳戶小組\n隱私權聲明: https://go.microsoft.com/fwlink/?LinkId=521839",
+			html:    `<div><p>您的一次性驗證碼為:555318</p><p>隱私權聲明: <a href="https://go.microsoft.com/fwlink/?LinkId=521839">https://go.microsoft.com/fwlink/?LinkId=521839</a></p></div>`,
+			want:    "",
+		},
+		{
+			name:    "HTML 同行前置隱私權聲明紧跟裸链接即使含token参数也不误判为确认链接",
+			subject: "您的一次性驗證碼",
+			html:    `<div><p>您的一次性驗證碼為:555318</p><p>隱私權聲明: <a href="https://example.com/r?token=public_doc_token_12345">https://example.com/r?token=public_doc_token_12345</a></p></div>`,
+			want:    "",
+		},
+		{
+			name:    "繁体中文确认邮件按钮正常提取",
+			subject: "請驗證您的電子郵件地址",
+			html: `<div>
+				<p>請點擊下方按鈕以驗證您的帳戶：</p>
+				<a href="https://auth.example.tw/verify?token=tw9876543210abcdef">立即驗證帳戶</a>
+				<p>隱私權聲明: <a href="https://go.microsoft.com/fwlink/?LinkId=521839">隱私權聲明</a></p>
+			</div>`,
+			want: "https://auth.example.tw/verify?token=tw9876543210abcdef",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ExtractVerifyURL(tc.subject, tc.text, tc.html)
+			if got != tc.want {
+				t.Fatalf("ExtractVerifyURL() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestIsTokenIsolatedUTF8AndSliceAround(t *testing.T) {
+	isoCases := []struct {
+		text  string
+		token string
+		want  bool
+	}{
+		{"请输入123456", "123456", true},
+		{"今日849201", "849201", true},
+		{"严518042", "518042", true},
+		{"金额¥123456", "123456", false},
+		{"价格￥123456", "123456", false},
+		{"total $123456", "123456", false},
+		{"code is 582910.", "582910", true},
+		{"version 1280.50", "1280", false},
+	}
+	for _, tc := range isoCases {
+		start := strings.Index(tc.text, tc.token)
+		if start < 0 {
+			t.Fatalf("token %q not found in %q", tc.token, tc.text)
+		}
+		got := isTokenIsolated(tc.text, start, start+len(tc.token))
+		if got != tc.want {
+			t.Fatalf("isTokenIsolated(%q, %q) = %v, want %v", tc.text, tc.token, got, tc.want)
+		}
+	}
+
+	// 验证 sliceAroundUTF8 在任意字节预算下都不会在多字节中文或四字节表情符号中间截断
+	sample := "尊敬的中文用户您好，您的安全验证码是123456，请在十分钟内输入🎉完成登录验证。"
+	start := strings.Index(sample, "123456")
+	end := start + len("123456")
+	for budget := 1; budget <= 40; budget++ {
+		before, after := sliceAroundUTF8(sample, start, end, budget, budget)
+		if !utf8.ValidString(before) {
+			t.Fatalf("budget=%d: invalid UTF-8 in before slice: %x", budget, before)
+		}
+		if !utf8.ValidString(after) {
+			t.Fatalf("budget=%d: invalid UTF-8 in after slice: %x", budget, after)
+		}
+		if len(before) > budget || len(after) > budget {
+			t.Fatalf("budget=%d: slice exceeded byte budget: len(before)=%d len(after)=%d", budget, len(before), len(after))
+		}
+	}
+}

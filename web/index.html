@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, viewport-fit=cover"
+    />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="referrer" content="same-origin" />
+    <meta name="theme-color" id="mh-theme-color" content="#f8fafc" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <meta name="apple-mobile-web-app-title" id="mh-apple-title" content="MailLite" />
+    <link rel="icon" id="mh-favicon-svg" type="image/svg+xml" href="/icon.svg?v=3" />
+    <link rel="icon" id="mh-favicon-png" type="image/png" sizes="192x192" href="/icon-192.png?v=3" />
+    <link rel="apple-touch-icon" id="mh-apple-icon" sizes="180x180" href="/icon-180.png?v=3" />
+    <link rel="manifest" id="mh-manifest" href="/manifest.webmanifest?v=3" />
+    <title>MailLite · 轻量多邮箱实时收件台</title>
+    <script>
+      (function () {
+        try {
+          var qUi = (new URLSearchParams(location.search).get('ui') || '').toLowerCase();
+          var prefUi = localStorage.getItem('mh_preferred_ui');
+          var isRoot = location.pathname === '/' || location.pathname === '';
+          var isLiteBuild = true;
+          var isTG =
+            location.pathname.toLowerCase().indexOf('/tg') === 0 ||
+            qUi === 'tg' ||
+            (isRoot && qUi !== 'classic' && (prefUi === 'tg' || (!prefUi && isLiteBuild)));
+          if (isTG) {
+            var mf = document.getElementById('mh-manifest');
+            if (mf) mf.setAttribute('href', '/tg-manifest.webmanifest?v=3');
+            var at = document.getElementById('mh-apple-title');
+            if (at) at.setAttribute('content', isLiteBuild ? 'TeleMail Lite' : 'TeleMail');
+            document.title = 'TeleMail · Telegram 对话看信台';
+          }
+          var qTheme = (new URLSearchParams(location.search).get('theme') || '').toLowerCase();
+          var mode =
+            qTheme === 'light' || qTheme === 'dark' || qTheme === 'system'
+              ? qTheme
+              : localStorage.getItem('mh_theme_mode') || 'system';
+          var sysDark =
+            window.matchMedia &&
+            window.matchMedia('(prefers-color-scheme: dark)').matches;
+          var isDark = mode === 'dark' || (mode === 'system' && sysDark);
+          var root = document.documentElement;
+          root.classList.toggle('dark', Boolean(isDark));
+          root.style.colorScheme = isDark ? 'dark' : 'light';
+          var meta = document.getElementById('mh-theme-color');
+          if (meta) {
+            meta.setAttribute('content', isDark ? '#1e1e20' : '#f8fafc');
+          }
+        } catch (e) {}
+      })();
+    </script>
+  </head>
+  <body class="bg-slate-50 text-[#1d1d1f] dark:bg-[#1e1e20] dark:text-[#f2f2f7] antialiased selection:bg-blue-100 selection:text-blue-900 dark:selection:bg-[#4da3ff]/32 dark:selection:text-white">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

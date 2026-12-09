@@ -1,0 +1,1633 @@
+import React, { useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { ChevronDown, ChevronUp, Loader2 } from 'lucide-react';
+import type { Attachment } from '../api/client';
+import { installHostLinkInterceptor } from '../platform/bridge';
+import type { ResolvedTheme } from '../theme';
+import {
+  adaptCssDeclarationsForDark,
+  isOwnInlineAttachmentUrl,
+  parseSimpleCssColor,
+  remapColorForDark,
+  sanitizeCssValueUrls,
+  sanitizeMailStyleSheet,
+  sanitizeSrcset,
+  splitCssDeclarations,
+  stripCssAtImports,
+} from './mailCssSanitizer';
+import {
+  ORIG_PAPER_BASE_FONT_PX,
+  RICH_BODY_BASE_FONT_PX,
+  clampOversizedHorizontalPadding,
+  computeBoostedRichFontSizePx,
+  isFinePrintOrCodeContext,
+  isMultiColumnRowMetrics,
+  shouldRelaxTightLineHeight,
+  type SubstantiveColumnMetric,
+} from './mailTypography';
+
+export {
+  sanitizeSrcset,
+  stripCssAtImports,
+  sanitizeCssValueUrls,
+  sanitizeMailStyleSheet,
+};
+
+const BLANK_PIXEL_URI =
+  'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+
+const ALLOWED_TAGS = new Set([
+  'div',
+  'span',
+  'p',
+  'br',
+  'hr',
+  'a',
+  'b',
+  'strong',
+  'i',
+  'em',
+  'u',
+  's',
+  'strike',
+  'del',
+  'ins',
+  'sub',
+  'sup',
+  'small',
+  'big',
+  'mark',
+  'code',
+  'pre',
+  'blockquote',
+  'h1',
+  'h2',
+  'h3',
+  'h4',
+  'h5',
+  'h6',
+  'ul',
+  'ol',
+  'li',
+  'dl',
+  'dt',
+  'dd',
+  'table',
+  'thead',
+  'tbody',
+  'tfoot',
+  'tr',
+  'th',
+  'td',
+  'caption',
+  'colgroup',
+  'col',
+  'img',
+  'picture',
+  'source',
+  'figure',
+  'figcaption',
+  'section',
+  'article',
+  'header',
+  'footer',
+  'main',
+  'aside',
+  'nav',
+  'center',
+  'font',
+  'abbr',
+  'time',
+  'address',
+  'label',
+  'details',
+  'summary',
+]);
+
+// 彻底跳过不渲染其内部文本的非正文元数据/脚本节点
+const DROP_SUBTREE_TAGS = new Set([
+  'script',
+  'style',
+  'head',
+  'title',
+  'meta',
+  'link',
+  'base',
+  'noscript',
+  'template',
+  'iframe',
+  'frame',
+  'frameset',
+  'object',
+  'embed',
+  'applet',
+  'svg',
+  'math',
+  'audio',
+  'video',
+  'canvas',
+  'select',
+  'option',
+  'textarea',
+]);
+
+const ALLOWED_COMMON_ATTRS = new Set([
+  'class',
+  'style',
+  'title',
+  'alt',
+  'align',
+  'valign',
+  'width',
+  'height',
+  'bgcolor',
+  'color',
+  'face',
+  'size',
+  'border',
+  'cellpadding',
+  'cellspacing',
+  'colspan',
+  'rowspan',
+  'dir',
+  'lang',
+  'role',
+  'open',
+  'dm',
+]);
+
+function isAllowedSafeAttribute(name: string): boolean {
+  if (ALLOWED_COMMON_ATTRS.has(name)) return true;
+  if (/^aria-[a-z0-9_-]+$/i.test(name)) return true;
+  if (/^data-[a-z0-9_:-]+$/i.test(name) && !name.startsWith('data-allhub-')) {
+    return true;
+  }
+  return false;
+}
+
+function isSafeLinkHref(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith('#')) return true;
+  return /^(?:https?:\/\/|mailto:|tel:)/i.test(trimmed);
+}
+
+function resolveSafeImgSrc(
+  raw: string,
+  messageId: number,
+  cidMap: Map<string, number>,
+  allowRemoteImages: boolean
+): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+
+  if (/^cid:/i.test(trimmed)) {
+    const cidKey = trimmed
+      .slice(4)
+      .trim()
+      .replace(/^[<\s]+|[>\s]+$/g, '')
+      .toLowerCase();
+    const attId = cidMap.get(cidKey);
+    if (attId && messageId > 0) {
+      return `/api/messages/${messageId}/attachments/${attId}?inline=1`;
+    }
+    return BLANK_PIXEL_URI;
+  }
+
+  if (isOwnInlineAttachmentUrl(trimmed, messageId)) {
+    return trimmed;
+  }
+
+  if (
+    /^data:image\/(?:png|jpe?g|gif|webp|bmp|x-icon|vnd\.microsoft\.icon);/i.test(
+      trimmed
+    )
+  ) {
+    return trimmed;
+  }
+
+  if (/^https?:\/\//i.test(trimmed) || trimmed.startsWith('//')) {
+    const normalized = trimmed.startsWith('//') ? `https:${trimmed}` : trimmed;
+    return allowRemoteImages ? normalized : BLANK_PIXEL_URI;
+  }
+
+  return '';
+}
+
+function isOpaqueComputedBg(bgColor: string): boolean {
+  const v = (bgColor || '').trim().toLowerCase();
+  if (!v || v === 'transparent') return false;
+  const rgbaZero = /^rgba\(\s*\d+\s*,\s*\d+\s*,\s*\d+\s*,\s*0(?:\.0+)?\s*\)$/;
+  return !rgbaZero.test(v);
+}
+
+function hasZeroBoxPadding(cs: CSSStyleDeclaration): boolean {
+  return (
+    (parseFloat(cs.paddingTop) || 0) === 0 &&
+    (parseFloat(cs.paddingRight) || 0) === 0 &&
+    (parseFloat(cs.paddingBottom) || 0) === 0 &&
+    (parseFloat(cs.paddingLeft) || 0) === 0
+  );
+}
+
+function firstChildHasOwnContainerPadding(container: HTMLElement): boolean {
+  const firstEl = container.firstElementChild as HTMLElement | null;
+  if (!firstEl || typeof window === 'undefined' || !window.getComputedStyle) {
+    return false;
+  }
+  const tag = firstEl.tagName.toLowerCase();
+  const cs = window.getComputedStyle(firstEl);
+  const padL = parseFloat(cs.paddingLeft) || 0;
+  const padR = parseFloat(cs.paddingRight) || 0;
+  if (padL >= 10 && padR >= 10) {
+    return true;
+  }
+  if (tag === 'table' || tag === 'center') {
+    const cellPad = parseFloat(firstEl.getAttribute('cellpadding') || '0') || 0;
+    if (cellPad >= 8) return true;
+    const firstTd = firstEl.querySelector('td');
+    if (firstTd) {
+      const tdCS = window.getComputedStyle(firstTd);
+      if (
+        (parseFloat(tdCS.paddingLeft) || 0) >= 10 &&
+        (parseFloat(tdCS.paddingRight) || 0) >= 10
+      ) {
+        return true;
+      }
+    }
+    if (tag === 'center') return true;
+  }
+  return false;
+}
+
+function computeLuminance(r: number, g: number, b: number): number {
+  return (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+}
+
+function hasDirectReadableText(el: Element): boolean {
+  for (let i = 0; i < el.childNodes.length; i++) {
+    const child = el.childNodes[i];
+    if (
+      child.nodeType === Node.TEXT_NODE &&
+      child.textContent &&
+      child.textContent.replace(/\u00a0/g, ' ').trim().length > 0
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const DARK_LOGO_SVG_FILTER_ID = 'mh-dark-logo-lift';
+const GLOBAL_DARK_LOGO_SVG_HOST_ID = 'mh-global-dark-logo-svg-defs';
+
+function buildDarkLogoSvgDefsElement(id?: string): SVGSVGElement {
+  const svgNS = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(svgNS, 'svg');
+  if (id) svg.setAttribute('id', id);
+  svg.setAttribute('aria-hidden', 'true');
+  svg.setAttribute('width', '0');
+  svg.setAttribute('height', '0');
+  svg.setAttribute(
+    'style',
+    'position:absolute;width:0;height:0;overflow:hidden;pointer-events:none'
+  );
+  svg.innerHTML = `<defs><filter id="${DARK_LOGO_SVG_FILTER_ID}" color-interpolation-filters="sRGB"><feColorMatrix in="SourceGraphic" type="matrix" values="1 -1 0 0 0 0 1 -1 0 0 -1 0 1 0 0 0 0 0 0 1" result="chromaParts"/><feColorMatrix in="chromaParts" type="matrix" values="5.5 5.5 5.5 0 -0.66 5.5 5.5 5.5 0 -0.66 5.5 5.5 5.5 0 -0.66 0 0 0 0 1" result="chromaGate"/><feColorMatrix in="SourceGraphic" type="matrix" values="-0.42 -0.42 -0.42 0 0.95 -0.42 -0.42 -0.42 0 0.96 -0.42 -0.42 -0.42 0 0.98 0 0 0 0 1" result="baseLift"/><feComposite in="baseLift" in2="chromaGate" operator="arithmetic" k1="0" k2="1" k3="-1" k4="0" result="darkLift"/><feComponentTransfer in="SourceGraphic" result="opaqueSrc"><feFuncA type="discrete" tableValues="1"/></feComponentTransfer><feComposite in="opaqueSrc" in2="darkLift" operator="arithmetic" k1="0" k2="1" k3="1" k4="0" result="liftedRgb"/><feComposite in="liftedRgb" in2="SourceGraphic" operator="in"/></filter></defs>`;
+  return svg;
+}
+
+function ensureGlobalDarkLogoFilterMounted(): void {
+  if (typeof document === 'undefined' || !document.body) return;
+  if (document.getElementById(GLOBAL_DARK_LOGO_SVG_HOST_ID)) return;
+  document.body.appendChild(
+    buildDarkLogoSvgDefsElement(GLOBAL_DARK_LOGO_SVG_HOST_ID)
+  );
+}
+
+// 精准识别暗色背景上易隐形的透明底深色文字品牌 Logo / Wordmark，仅提亮纯黑/深炭黑笔画，100% 保留彩色品牌图标与透明通道
+function applyDarkLogoFilterIfNeeded(
+  img: HTMLImageElement,
+  bgLum: number,
+  adaptDarkColors: boolean
+): void {
+  if (!adaptDarkColors || typeof window === 'undefined' || !window.getComputedStyle) {
+    return;
+  }
+  if (bgLum >= 0.35) {
+    if (img.dataset.mhLogoFiltered === '1') {
+      img.style.removeProperty('filter');
+      delete img.dataset.mhLogoFiltered;
+    }
+    return;
+  }
+
+  const src = (img.getAttribute('src') || '').trim();
+  if (!src || src === BLANK_PIXEL_URI) return;
+  const cleanPath = src.split(/[?#]/)[0].toLowerCase();
+  if (/\.(?:jpe?g|bmp)$/i.test(cleanPath)) return;
+
+  const alt = img.getAttribute('alt') || '';
+  const cls = img.getAttribute('class') || '';
+  const metaText = `${cleanPath} ${alt} ${cls}`;
+  if (/\b(?:avatar|user_avatar|portrait|headshot)\b/i.test(metaText)) return;
+
+  const cs = window.getComputedStyle(img);
+  const ownBg = parseSimpleCssColor(cs.backgroundColor);
+  if (ownBg && ownBg[3] >= 0.2 && computeLuminance(ownBg[0], ownBg[1], ownBg[2]) >= 0.45) {
+    return;
+  }
+  const brRaw = (cs.borderRadius || '').trim();
+  if (brRaw.includes('50%') || (parseFloat(brRaw) || 0) >= 10) {
+    return;
+  }
+
+  const rect = img.getBoundingClientRect();
+  let w =
+    rect.width ||
+    parseFloat(cs.width) ||
+    parseFloat(img.getAttribute('width') || '0') ||
+    img.naturalWidth ||
+    0;
+  let h =
+    rect.height ||
+    parseFloat(cs.height) ||
+    parseFloat(img.getAttribute('height') || '0') ||
+    img.naturalHeight ||
+    0;
+
+  if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+    if (w > 0 && h <= 0) {
+      h = (w * img.naturalHeight) / img.naturalWidth;
+    } else if (h > 0 && w <= 0) {
+      w = (h * img.naturalWidth) / img.naturalHeight;
+    }
+  }
+
+  if (w < 16 || h < 12 || h > 56 || w > 340) return;
+
+  const aspect = w / h;
+  const hasLogoHint = /(?:logo|brand|wordmark|lockup)/i.test(metaText);
+  if (aspect >= 1.55 || (hasLogoHint && aspect >= 0.85)) {
+    const existingFilter = (img.style.filter || '').trim();
+    if (!existingFilter || img.dataset.mhLogoFiltered === '1') {
+      img.style.filter = `url(#${DARK_LOGO_SVG_FILTER_ID})`;
+      img.dataset.mhLogoFiltered = '1';
+    }
+  }
+}
+
+function inspectInlineBgAndAdaptStyle(
+  safeStyle: string,
+  inheritedBgLum: number,
+  isImgTag: boolean,
+  hasRemappedLightBgAttr = false
+): { style: string; nextBgLum: number; hasExplicitColor: boolean } {
+  let nextBgLum = inheritedBgLum;
+  let hasExplicitColor = false;
+  const segments = splitCssDeclarations(safeStyle);
+
+  // 先扫描背景声明，计算当前元素适配后的真实背景亮度
+  for (const seg of segments) {
+    const colon = seg.indexOf(':');
+    if (colon <= 0) continue;
+    const prop = seg.slice(0, colon).trim().toLowerCase();
+    const rawVal = seg
+      .slice(colon + 1)
+      .replace(/!important/gi, '')
+      .trim();
+    if (!rawVal) continue;
+    const hasUrl = rawVal.toLowerCase().includes('url(');
+    if (hasUrl && prop !== 'background') continue;
+
+    if (prop === 'background-color' || prop === 'background') {
+      const direct = !hasUrl ? parseSimpleCssColor(rawVal) : null;
+      if (direct && direct[3] >= 0.05) {
+        if (!isImgTag && remapColorForDark(rawVal, true, false)) {
+          nextBgLum = 0.13;
+        } else {
+          const lum = computeLuminance(direct[0], direct[1], direct[2]);
+          nextBgLum = lum * direct[3] + nextBgLum * (1 - direct[3]);
+        }
+      } else if (prop === 'background') {
+        const withoutUrls = rawVal.replace(/\burl\s*\([^)]*\)/gi, ' ');
+        const tokens =
+          withoutUrls.match(
+            /#[0-9a-f]{3,8}\b|(?:rgba?|hsla?)\([^)]+\)|\b[a-z]{3,20}\b/gi
+          ) || [];
+        for (const tok of tokens) {
+          const p = parseSimpleCssColor(tok);
+          if (p && p[3] >= 0.05) {
+            if (!isImgTag && remapColorForDark(tok, true, false)) {
+              nextBgLum = 0.13;
+            } else {
+              const lum = computeLuminance(p[0], p[1], p[2]);
+              nextBgLum = lum * p[3] + nextBgLum * (1 - p[3]);
+            }
+          }
+        }
+      }
+    } else if (prop === 'color') {
+      if (
+        parseSimpleCssColor(rawVal) ||
+        /^(?:inherit|currentcolor)$/i.test(rawVal)
+      ) {
+        hasExplicitColor = true;
+      }
+    }
+  }
+
+  // <img> 标签若显式设置了浅白衬底（如 ChatGPT 官方黑色透明 Logo），保留其自备白底不压暗
+  if (isImgTag) {
+    if (nextBgLum >= 0.72 && !/\bborder-radius\s*:/i.test(safeStyle)) {
+      return {
+        style: `${safeStyle.replace(/;\s*$/, '')}; border-radius: 6px`,
+        nextBgLum,
+        hasExplicitColor,
+      };
+    }
+    return { style: safeStyle, nextBgLum, hasExplicitColor };
+  }
+
+  // 若当前元素处于高亮度未压暗的彩色表面（如 #c6ff00 荧光绿按钮），保留深色文字不翻白
+  if (nextBgLum >= 0.55) {
+    return { style: safeStyle, nextBgLum, hasExplicitColor };
+  }
+
+  return {
+    style: adaptCssDeclarationsForDark(safeStyle, {
+      hasLightBgContext: hasRemappedLightBgAttr,
+    }),
+    nextBgLum,
+    hasExplicitColor,
+  };
+}
+
+// 同帧计算样式对比度兜底护栏：杜绝复杂渐变/局部亮暗卡片或继承异常导致的“黑底黑字”与“白底白字”（自动跳过隐藏的 Preheader 摘要节点）
+function enforceComputedContrastGuard(
+  rootEl: HTMLElement,
+  baseBgLum: number,
+  adaptDarkColors: boolean
+): void {
+  if (typeof window === 'undefined' || !window.getComputedStyle) return;
+  let visited = 0;
+  const MAX_VISITED = 3000;
+
+  const walk = (el: HTMLElement, inheritedBgLum: number) => {
+    if (visited >= MAX_VISITED) return;
+    visited++;
+
+    const cs = window.getComputedStyle(el);
+    if (cs.display === 'none' || cs.visibility === 'hidden') return;
+    const opacity = parseFloat(cs.opacity);
+    if (Number.isFinite(opacity) && opacity < 0.2) return;
+
+    if (el instanceof HTMLImageElement) {
+      el.dataset.mhBgLum = inheritedBgLum.toFixed(3);
+      applyDarkLogoFilterIfNeeded(el, inheritedBgLum, adaptDarkColors);
+      return;
+    }
+
+    const fontSize = parseFloat(cs.fontSize);
+    const maxH = parseFloat(cs.maxHeight);
+    if (
+      (Number.isFinite(fontSize) && fontSize <= 3) ||
+      (Number.isFinite(maxH) && maxH === 0 && cs.overflow === 'hidden')
+    ) {
+      return;
+    }
+
+    let currentBgLum = inheritedBgLum;
+    const bgParsed = parseSimpleCssColor(cs.backgroundColor);
+    if (bgParsed && bgParsed[3] > 0.05) {
+      const [r, g, b, a] = bgParsed;
+      const lum = computeLuminance(r, g, b);
+      currentBgLum = lum * a + inheritedBgLum * (1 - a);
+    }
+
+    const bgImg = cs.backgroundImage;
+    if (adaptDarkColors && bgImg && bgImg !== 'none' && bgImg.includes('url(')) {
+      const subtreeText = (el.textContent || '').replace(/\u00a0/g, ' ').trim();
+      if (el.children.length === 0 && subtreeText.length === 0) {
+        const rect = el.getBoundingClientRect();
+        const boxW = rect.width || parseFloat(cs.width) || 0;
+        const boxH = rect.height || parseFloat(cs.height) || 0;
+        // 识别无内容、无子节点的全宽细扁信纸阴影/封边空装饰条（如被邮件代理改写为哈希 URL 的 590x50 底部白条），保留 >80px 的真实 Hero 插画块
+        if (boxH > 0 && boxH <= 80 && boxW >= 240 && boxW / boxH >= 5.5) {
+          el.style.setProperty('background-image', 'none', 'important');
+          el.style.setProperty('height', '0px', 'important');
+          el.style.setProperty('min-height', '0px', 'important');
+          return;
+        }
+      } else if (subtreeText.length > 0 && cs.backgroundRepeat === 'repeat-y') {
+        const bgSize = (cs.backgroundSize || '').trim().toLowerCase();
+        const hasExplicitHeroHeight = /^\S+\s+\d+(?:\.\d+)?px$/.test(bgSize);
+        // 包裹可读正文的纵向无限平铺背景图（repeat-y 信纸中段切片）在暗色下会与翻白文字形成白底白字冲突
+        if (!hasExplicitHeroHeight) {
+          el.style.setProperty('background-image', 'none', 'important');
+        }
+      }
+    }
+    if (bgImg && bgImg !== 'none' && bgImg.includes('gradient(')) {
+      const rgbMatches = bgImg.match(/rgba?\([^)]+\)|#[0-9a-f]{3,8}\b/gi);
+      if (rgbMatches && rgbMatches.length > 0) {
+        let sum = 0;
+        let cnt = 0;
+        for (const token of rgbMatches) {
+          const p = parseSimpleCssColor(token);
+          if (p && p[3] >= 0.2) {
+            sum += computeLuminance(p[0], p[1], p[2]);
+            cnt++;
+          }
+        }
+        if (cnt > 0) {
+          currentBgLum = sum / cnt;
+        }
+      }
+    }
+
+    if (hasDirectReadableText(el)) {
+      const fgParsed = parseSimpleCssColor(cs.color);
+      if (fgParsed && fgParsed[3] >= 0.25) {
+        const fgLum = computeLuminance(fgParsed[0], fgParsed[1], fgParsed[2]);
+        if (currentBgLum <= 0.26 && fgLum <= 0.26) {
+          el.style.setProperty('color', '#f2f2f7', 'important');
+        } else if (adaptDarkColors && currentBgLum >= 0.55 && fgLum >= 0.62) {
+          el.style.setProperty('color', '#1d1d1f', 'important');
+        }
+      }
+    }
+
+    const children = el.children;
+    for (let i = 0; i < children.length; i++) {
+      const child = children[i];
+      if (child instanceof HTMLElement) {
+        walk(child, currentBgLum);
+      }
+    }
+  };
+
+  walk(rootEl, baseBgLum);
+}
+
+const PARAGRAPH_BLOCK_TAGS = new Set(['p', 'li', 'blockquote']);
+
+// 智能富文本字号可读性托底：将邮件硬编码的 12~14.9px 偏小正文温和提升至舒适阅读基准，同时原样保留页脚小字与各级标题层次
+function enforceReadableRichBodyTypography(rootEl: HTMLElement): void {
+  if (typeof window === 'undefined' || !window.getComputedStyle) return;
+  let visited = 0;
+  const MAX_VISITED = 2500;
+
+  const walk = (el: HTMLElement) => {
+    if (visited >= MAX_VISITED) return;
+    visited++;
+
+    const tag = el.tagName.toLowerCase();
+    const cls = typeof el.className === 'string' ? el.className : '';
+    const id = el.id || '';
+    if (isFinePrintOrCodeContext(tag, cls, id)) {
+      return;
+    }
+
+    const cs = window.getComputedStyle(el);
+    if (cs.display === 'none' || cs.visibility === 'hidden') return;
+    const opacity = parseFloat(cs.opacity);
+    if (Number.isFinite(opacity) && opacity < 0.2) return;
+
+    const fontSize = parseFloat(cs.fontSize);
+    if (Number.isFinite(fontSize) && fontSize <= 3) return;
+
+    const hasReadable =
+      hasDirectReadableText(el) ||
+      (PARAGRAPH_BLOCK_TAGS.has(tag) &&
+        Boolean((el.textContent || '').replace(/\u00a0/g, ' ').trim()));
+    if (hasReadable) {
+      const boostedPx = computeBoostedRichFontSizePx(fontSize);
+      if (boostedPx !== null) {
+        const lineHeightPx = parseFloat(cs.lineHeight);
+        el.style.setProperty('font-size', `${boostedPx}px`, 'important');
+        if (shouldRelaxTightLineHeight(lineHeightPx, boostedPx)) {
+          el.style.setProperty('line-height', '1.6', 'important');
+        }
+      }
+    }
+
+    const children = el.children;
+    for (let i = 0; i < children.length; i++) {
+      const child = children[i];
+      if (child instanceof HTMLElement) {
+        walk(child);
+      }
+    }
+  };
+
+  walk(rootEl);
+}
+
+function hasMultiColumnWideContent(
+  bodyEl: HTMLElement,
+  availWidth: number
+): boolean {
+  const tables = bodyEl.querySelectorAll('table');
+  for (let t = 0; t < tables.length; t++) {
+    const tbl = tables[t];
+    const tblCS = window.getComputedStyle(tbl);
+    if (tblCS.display === 'none' || tblCS.visibility === 'hidden') continue;
+    const tblWidth = Math.max(tbl.scrollWidth, tbl.getBoundingClientRect().width);
+    if (tblWidth <= availWidth + 3) continue;
+
+    const rows = tbl.querySelectorAll('tr');
+    for (let r = 0; r < rows.length; r++) {
+      const row = rows[r];
+      if (row.closest('table') !== tbl) continue;
+      const rowCS = window.getComputedStyle(row);
+      if (rowCS.display === 'none' || rowCS.visibility === 'hidden') continue;
+
+      const cellMetrics: SubstantiveColumnMetric[] = [];
+      for (let c = 0; c < row.children.length; c++) {
+        const cell = row.children[c];
+        if (!(cell instanceof HTMLElement)) continue;
+        const cellTag = cell.tagName.toLowerCase();
+        if (cellTag !== 'td' && cellTag !== 'th') continue;
+        const cellCS = window.getComputedStyle(cell);
+        if (cellCS.display === 'none' || cellCS.visibility === 'hidden') continue;
+
+        const text = (cell.textContent || '').replace(/\u00a0/g, ' ').trim();
+        const hasReadableText = text.length > 0;
+        let hasMeaningfulMedia = false;
+        const imgs = cell.querySelectorAll('img');
+        for (let m = 0; m < imgs.length; m++) {
+          const img = imgs[m];
+          const src = (img.getAttribute('src') || '').trim();
+          if (!src || src === BLANK_PIXEL_URI) continue;
+          const rect = img.getBoundingClientRect();
+          const iw =
+            rect.width ||
+            parseFloat(img.getAttribute('width') || '0') ||
+            img.naturalWidth ||
+            0;
+          const ih =
+            rect.height ||
+            parseFloat(img.getAttribute('height') || '0') ||
+            img.naturalHeight ||
+            0;
+          if (iw > 24 || ih > 24 || (iw === 0 && ih === 0)) {
+            hasMeaningfulMedia = true;
+            break;
+          }
+        }
+        cellMetrics.push({
+          hasReadableText,
+          hasMeaningfulMedia,
+          widthPx: cell.getBoundingClientRect().width || cell.offsetWidth || 0,
+        });
+      }
+      if (isMultiColumnRowMetrics(cellMetrics)) {
+        return true;
+      }
+    }
+  }
+
+  const allEls = bodyEl.querySelectorAll('*');
+  const maxCheck = Math.min(allEls.length, 1500);
+  for (let i = 0; i < maxCheck; i++) {
+    const el = allEls[i];
+    if (!(el instanceof HTMLElement)) continue;
+    const cs = window.getComputedStyle(el);
+    if (cs.display === 'none' || cs.visibility === 'hidden') continue;
+    const disp = cs.display;
+    const isRowFlex =
+      (disp === 'flex' || disp === 'inline-flex') &&
+      !cs.flexDirection.startsWith('column') &&
+      cs.flexWrap === 'nowrap';
+    const isMultiGrid = disp === 'grid' || disp === 'inline-grid';
+    if (!isRowFlex && !isMultiGrid) continue;
+
+    const elW = Math.max(el.scrollWidth, el.getBoundingClientRect().width);
+    if (elW <= availWidth + 3) continue;
+
+    const childMetrics: SubstantiveColumnMetric[] = [];
+    for (let c = 0; c < el.children.length; c++) {
+      const ch = el.children[c];
+      if (!(ch instanceof HTMLElement)) continue;
+      const chCS = window.getComputedStyle(ch);
+      if (chCS.display === 'none' || chCS.visibility === 'hidden') continue;
+      const text = (ch.textContent || '').replace(/\u00a0/g, ' ').trim();
+      const hasImg = ch.querySelector('img') !== null;
+      childMetrics.push({
+        hasReadableText: text.length > 0,
+        hasMeaningfulMedia: hasImg,
+        widthPx: ch.getBoundingClientRect().width || ch.offsetWidth || 0,
+      });
+    }
+    if (isMultiColumnRowMetrics(childMetrics)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function reflowSingleColumnContainers(
+  bodyEl: HTMLElement,
+  availWidth: number
+): Array<() => void> {
+  const restorers: Array<() => void> = [];
+  const candidates: HTMLElement[] = [bodyEl];
+  const descendants = bodyEl.querySelectorAll('*');
+  const limit = Math.min(descendants.length, 2000);
+  for (let i = 0; i < limit; i++) {
+    const node = descendants[i];
+    if (node instanceof HTMLElement) {
+      candidates.push(node);
+    }
+  }
+
+  for (const el of candidates) {
+    const cs = window.getComputedStyle(el);
+    if (cs.display === 'none' || cs.visibility === 'hidden') continue;
+    const tag = el.tagName.toLowerCase();
+
+    const rectW = el.getBoundingClientRect().width;
+    const scrollW = el.scrollWidth;
+    const attrW = parseFloat(el.getAttribute('width') || '0') || 0;
+    const minW = parseFloat(cs.minWidth) || 0;
+
+    const isOversized =
+      rectW > availWidth + 2 ||
+      scrollW > availWidth + 2 ||
+      attrW > availWidth ||
+      minW > availWidth;
+    if (!isOversized) continue;
+
+    const prevStyle = el.getAttribute('style');
+    const prevWidthAttr = el.getAttribute('width');
+    restorers.push(() => {
+      if (prevStyle === null) {
+        el.removeAttribute('style');
+      } else {
+        el.setAttribute('style', prevStyle);
+      }
+      if (prevWidthAttr !== null) {
+        el.setAttribute('width', prevWidthAttr);
+      }
+    });
+
+    if (tag === 'img') {
+      el.style.setProperty('max-width', '100%', 'important');
+      el.style.setProperty('height', 'auto', 'important');
+      continue;
+    }
+
+    el.style.setProperty('box-sizing', 'border-box', 'important');
+    el.style.setProperty('max-width', '100%', 'important');
+    if (minW > availWidth || el.style.minWidth) {
+      el.style.setProperty('min-width', '0px', 'important');
+    }
+
+    if (tag === 'td' || tag === 'th') {
+      if (attrW > availWidth || rectW > availWidth + 2) {
+        el.style.setProperty('width', 'auto', 'important');
+      }
+    } else if (
+      tag === 'table' ||
+      tag === 'div' ||
+      tag === 'section' ||
+      tag === 'article' ||
+      tag === 'main' ||
+      tag === 'header' ||
+      tag === 'footer' ||
+      tag === 'center'
+    ) {
+      if (attrW > availWidth || rectW > availWidth + 2) {
+        el.style.setProperty('width', '100%', 'important');
+      }
+    }
+
+    const padL = parseFloat(cs.paddingLeft) || 0;
+    const padR = parseFloat(cs.paddingRight) || 0;
+    const clampedL = clampOversizedHorizontalPadding(padL, availWidth);
+    const clampedR = clampOversizedHorizontalPadding(padR, availWidth);
+    if (clampedL !== null) {
+      el.style.setProperty('padding-left', `${clampedL}px`, 'important');
+    }
+    if (clampedR !== null) {
+      el.style.setProperty('padding-right', `${clampedR}px`, 'important');
+    }
+  }
+
+  return restorers;
+}
+
+function applyRootElementAttrs(
+  sourceEl: Element | null,
+  targetEl: HTMLElement,
+  messageId: number,
+  allowRemoteImages: boolean,
+  adaptDarkColors: boolean
+): boolean {
+  if (!sourceEl) return false;
+  let explicitZeroSpacing = false;
+
+  const idVal = sourceEl.getAttribute('id');
+  if (idVal && idVal.trim()) {
+    targetEl.setAttribute('id', `mh-m${messageId}-${idVal.trim()}`);
+  }
+
+  const bgAttr = sourceEl.getAttribute('bgcolor');
+  if (bgAttr && bgAttr.trim()) {
+    const mappedBg = adaptDarkColors
+      ? remapColorForDark(bgAttr, true, true)
+      : null;
+    targetEl.style.backgroundColor = mappedBg || bgAttr.trim();
+  }
+
+  const textAttr = sourceEl.getAttribute('text');
+  if (textAttr && textAttr.trim()) {
+    const mappedText = adaptDarkColors
+      ? remapColorForDark(textAttr, false, true)
+      : null;
+    targetEl.style.color = mappedText || textAttr.trim();
+  }
+
+  for (const attr of ['style', 'class', 'dir', 'lang']) {
+    const val = sourceEl.getAttribute(attr);
+    if (!val) continue;
+    if (attr === 'style') {
+      if (/(?:^|[;\s])(?:margin|padding)\s*:\s*0(?:\b|px)/i.test(val)) {
+        explicitZeroSpacing = true;
+      }
+      let safe = sanitizeCssValueUrls(val, messageId, allowRemoteImages);
+      if (adaptDarkColors && safe.trim()) {
+        safe = adaptCssDeclarationsForDark(safe);
+      }
+      if (safe.trim()) {
+        const prefixDecls: string[] = [];
+        if (targetEl.style.backgroundColor) {
+          prefixDecls.push(`background-color: ${targetEl.style.backgroundColor}`);
+        }
+        if (targetEl.style.color) {
+          prefixDecls.push(`color: ${targetEl.style.color}`);
+        }
+        targetEl.setAttribute(
+          'style',
+          prefixDecls.length > 0 ? `${prefixDecls.join('; ')}; ${safe}` : safe
+        );
+      }
+    } else if (attr === 'class') {
+      targetEl.className = `${targetEl.className} ${val}`;
+    } else {
+      targetEl.setAttribute(attr, val);
+    }
+  }
+
+  return explicitZeroSpacing;
+}
+
+export interface NativeRichMailBodyProps {
+  messageId: number;
+  html: string;
+  variant?: 'rich' | 'original';
+  attachments?: Attachment[];
+  resolvedTheme: ResolvedTheme;
+  allowRemoteImages: boolean;
+  collapsible?: boolean;
+  expanded?: boolean;
+  forceCollapsible?: boolean;
+  loadingFullContent?: boolean;
+  collapseMaxHeight?: number;
+  collapseTriggerHeight?: number;
+  onToggleExpand?: () => void;
+  onContentResize?: () => void;
+  expandLabel?: string;
+  collapseLabel?: string;
+  loadingLabel?: string;
+}
+
+export const NativeRichMailBody: React.FC<NativeRichMailBodyProps> = ({
+  messageId,
+  html,
+  variant = 'rich',
+  attachments,
+  resolvedTheme,
+  allowRemoteImages,
+  collapsible = true,
+  expanded = true,
+  forceCollapsible = false,
+  loadingFullContent = false,
+  collapseMaxHeight = 480,
+  collapseTriggerHeight = 620,
+  onToggleExpand,
+  onContentResize,
+  expandLabel = '',
+  collapseLabel = '',
+  loadingLabel,
+}) => {
+  const hostRef = useRef<HTMLDivElement | null>(null);
+  const measureTargetRef = useRef<HTMLDivElement | null>(null);
+  const onContentResizeRef = useRef(onContentResize);
+  onContentResizeRef.current = onContentResize;
+
+  const [contentHeight, setContentHeight] = useState(0);
+
+  const cidMap = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const att of attachments || []) {
+      if (att.content_id && att.id > 0) {
+        map.set(
+          att.content_id.replace(/^[<\s]+|[>\s]+$/g, '').toLowerCase(),
+          att.id
+        );
+      }
+    }
+    return map;
+  }, [attachments]);
+
+  const isOriginalPaper = variant === 'original';
+  const adaptDarkColors = !isOriginalPaper && resolvedTheme === 'dark';
+
+  // 构建安全隔离的 Shadow DOM 子树（同帧同步渲染，零 iframe、零全幅反色滤镜白光闪烁）
+  useLayoutEffect(() => {
+    const host = hostRef.current;
+    if (!host) return;
+
+    const shadow = host.shadowRoot || host.attachShadow({ mode: 'open' });
+    const parser = new DOMParser();
+    const parsedDoc = parser.parseFromString(html || '', 'text/html');
+
+    const collectedStyles: string[] = [];
+    parsedDoc.querySelectorAll('style').forEach((styleNode) => {
+      const safeCss = sanitizeMailStyleSheet(
+        styleNode.textContent || '',
+        messageId,
+        allowRemoteImages,
+        adaptDarkColors
+      );
+      if (safeCss.trim()) {
+        collectedStyles.push(safeCss);
+      }
+    });
+
+    const initialCanvasLum = adaptDarkColors ? 0.13 : 0.96;
+
+    const sanitizeNode = (
+      node: Node,
+      inheritedBgLum = initialCanvasLum
+    ): Node | null => {
+      if (node.nodeType === Node.TEXT_NODE) {
+        return document.createTextNode(node.textContent || '');
+      }
+      if (node.nodeType !== Node.ELEMENT_NODE) {
+        return null;
+      }
+
+      const el = node as Element;
+      const rawTag = el.tagName.toLowerCase();
+      if (DROP_SUBTREE_TAGS.has(rawTag)) {
+        return null;
+      }
+
+      const targetTag = rawTag === 'button' ? 'span' : rawTag;
+      if (!ALLOWED_TAGS.has(targetTag)) {
+        const frag = document.createDocumentFragment();
+        el.childNodes.forEach((child) => {
+          const cleanChild = sanitizeNode(child, inheritedBgLum);
+          if (cleanChild) frag.appendChild(cleanChild);
+        });
+        return frag;
+      }
+
+      const cleanEl = document.createElement(targetTag);
+      let currentBgLum = inheritedBgLum;
+      let hasExplicitColor = false;
+      let hasRemappedLightBgAttr = false;
+      let pendingColorAttr: string | null = null;
+
+      // 先处理 bgcolor 属性，确立元素基础背景亮度，供后续 style 与子节点继承使用
+      const rawBgAttr = el.getAttribute('bgcolor');
+      if (rawBgAttr && rawBgAttr.trim()) {
+        if (adaptDarkColors && targetTag !== 'img') {
+          const mappedBg = remapColorForDark(rawBgAttr, true, true);
+          if (mappedBg) {
+            currentBgLum = 0.13;
+            hasRemappedLightBgAttr = true;
+          } else {
+            const p = parseSimpleCssColor(rawBgAttr, true);
+            if (p && p[3] >= 0.05) {
+              const lum = computeLuminance(p[0], p[1], p[2]);
+              currentBgLum = lum * p[3] + currentBgLum * (1 - p[3]);
+            }
+          }
+        } else {
+          const p = parseSimpleCssColor(rawBgAttr, true);
+          if (p && p[3] >= 0.05) {
+            const lum = computeLuminance(p[0], p[1], p[2]);
+            currentBgLum = lum * p[3] + currentBgLum * (1 - p[3]);
+          }
+        }
+      }
+
+      for (const attr of Array.from(el.attributes)) {
+        const name = attr.name.toLowerCase();
+        const val = attr.value;
+
+        if (name.startsWith('on')) continue;
+
+        if (name === 'id' && val.trim()) {
+          cleanEl.setAttribute('id', `mh-m${messageId}-${val.trim()}`);
+          continue;
+        }
+
+        if (name === 'style') {
+          let safeStyle = sanitizeCssValueUrls(
+            val,
+            messageId,
+            allowRemoteImages
+          );
+          if (adaptDarkColors && safeStyle.trim()) {
+            const inspected = inspectInlineBgAndAdaptStyle(
+              safeStyle,
+              currentBgLum,
+              targetTag === 'img',
+              hasRemappedLightBgAttr
+            );
+            safeStyle = inspected.style;
+            currentBgLum = inspected.nextBgLum;
+            hasExplicitColor = inspected.hasExplicitColor;
+          }
+          if (safeStyle.trim()) {
+            cleanEl.setAttribute('style', safeStyle);
+          }
+          continue;
+        }
+
+        if (targetTag === 'a' && name === 'href') {
+          if (isSafeLinkHref(val)) {
+            const trimmedHref = val.trim();
+            cleanEl.setAttribute('href', trimmedHref);
+            if (!trimmedHref.startsWith('#')) {
+              cleanEl.setAttribute('target', '_blank');
+              cleanEl.setAttribute('rel', 'noopener noreferrer');
+            }
+          }
+          continue;
+        }
+
+        if (targetTag === 'img' && name === 'src') {
+          const safeSrc = resolveSafeImgSrc(
+            val,
+            messageId,
+            cidMap,
+            allowRemoteImages
+          );
+          if (safeSrc) {
+            cleanEl.setAttribute('src', safeSrc);
+          }
+          continue;
+        }
+
+        if (
+          (targetTag === 'img' || targetTag === 'source') &&
+          name === 'srcset'
+        ) {
+          const safeSet = sanitizeSrcset(val, allowRemoteImages);
+          if (safeSet) {
+            cleanEl.setAttribute('srcset', safeSet);
+          }
+          continue;
+        }
+
+        if (isAllowedSafeAttribute(name)) {
+          // 剥离无实际语义的默认图片占位 title（如 Discourse 的 title="image"），避免悬停弹出黑块遮挡左下角邮件正文
+          if (
+            name === 'title' &&
+            /^(?:image|img|photo|picture|图片)$/i.test(val.trim())
+          ) {
+            continue;
+          }
+          if (adaptDarkColors && name === 'bgcolor') {
+            if (targetTag === 'img') {
+              cleanEl.setAttribute(name, val);
+            } else {
+              const mappedBg = remapColorForDark(val, true, true);
+              cleanEl.setAttribute(name, mappedBg || val);
+            }
+          } else if (adaptDarkColors && name === 'color') {
+            pendingColorAttr = val;
+          } else {
+            cleanEl.setAttribute(name, val);
+          }
+        }
+      }
+
+      if (pendingColorAttr !== null) {
+        hasExplicitColor = true;
+        if (currentBgLum >= 0.55) {
+          cleanEl.setAttribute('color', pendingColorAttr);
+        } else {
+          const mappedColor = remapColorForDark(pendingColorAttr, false, true);
+          cleanEl.setAttribute('color', mappedColor || pendingColorAttr);
+        }
+      }
+
+      if (
+        adaptDarkColors &&
+        targetTag !== 'img' &&
+        inheritedBgLum < 0.55 &&
+        currentBgLum >= 0.62 &&
+        !hasExplicitColor
+      ) {
+        cleanEl.style.color = '#1d1d1f';
+      }
+
+      if (targetTag === 'img') {
+        if (!cleanEl.getAttribute('src') && !cleanEl.getAttribute('srcset')) {
+          return null;
+        }
+        cleanEl.setAttribute('loading', 'lazy');
+        cleanEl.setAttribute('decoding', 'async');
+        cleanEl.setAttribute('referrerpolicy', 'no-referrer');
+      }
+
+      if (targetTag === 'a') {
+        cleanEl.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          const hrefVal = cleanEl.getAttribute('href') || '';
+          if (hrefVal.startsWith('#')) {
+            ev.preventDefault();
+            const rawAnchor = hrefVal.slice(1).trim();
+            if (rawAnchor) {
+              const target = shadow.getElementById(
+                `mh-m${messageId}-${rawAnchor}`
+              );
+              target?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+            }
+          }
+        });
+      }
+
+      el.childNodes.forEach((child) => {
+        const cleanChild = sanitizeNode(child, currentBgLum);
+        if (cleanChild) cleanEl.appendChild(cleanChild);
+      });
+
+      return cleanEl;
+    };
+
+    const baseStyle = document.createElement('style');
+    baseStyle.textContent = `
+      :host {
+        display: block !important;
+        position: relative !important;
+        contain: content !important;
+        isolation: isolate !important;
+        overflow: clip !important;
+        max-width: 100% !important;
+        color-scheme: ${adaptDarkColors ? 'dark' : 'light'};
+        font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", Roboto, sans-serif;
+        font-size: ${isOriginalPaper ? `${ORIG_PAPER_BASE_FONT_PX}px` : `${RICH_BODY_BASE_FONT_PX}px`};
+        line-height: 1.62;
+        color: ${
+          isOriginalPaper
+            ? '#1d1d1f'
+            : resolvedTheme === 'dark'
+            ? '#f2f2f7'
+            : '#1d1d1f'
+        };
+      }
+      .mh-rich-scroll {
+        max-width: 100%;
+        height: auto !important;
+        max-height: none !important;
+        overflow-x: clip;
+        overflow-y: visible !important;
+        word-wrap: break-word;
+        overflow-wrap: anywhere;
+        box-sizing: border-box;
+      }
+      .mh-rich-body {
+        margin: 0;
+        padding: 0;
+        max-width: 100%;
+        height: auto !important;
+        max-height: none !important;
+        overflow: visible !important;
+        box-sizing: border-box;
+      }
+      .mh-orig-paper {
+        box-sizing: border-box;
+        padding: ${collapsible ? '12px 14px' : '0'};
+        border-radius: ${collapsible ? '11px' : '0'};
+        background: #ffffff;
+        color: #1e293b;
+        ${
+          collapsible
+            ? `border: 1px solid ${
+                resolvedTheme === 'dark'
+                  ? 'rgba(148, 163, 184, 0.22)'
+                  : 'rgba(148, 163, 184, 0.28)'
+              };`
+            : ''
+        }
+      }
+      .mh-rich-body > :first-child {
+        margin-top: 0;
+      }
+      .mh-rich-body > :last-child {
+        margin-bottom: 0;
+      }
+      .mh-rich-body p:empty {
+        display: none;
+      }
+      :where(.mh-rich-body img) {
+        max-width: 100%;
+        height: auto;
+      }
+      .mh-rich-body tr > td:not(:only-child) img,
+      .mh-rich-body tr > th:not(:only-child) img {
+        max-width: none;
+      }
+      .mh-rich-body table {
+        max-width: 100% !important;
+      }
+      .mh-rich-body pre,
+      .mh-rich-body code {
+        white-space: pre-wrap;
+        word-break: break-word;
+      }
+      :where(.mh-rich-body a) {
+        color: ${adaptDarkColors ? '#4da3ff' : '#1273de'};
+      }
+      .mh-rich-body hr {
+        border-color: ${
+          adaptDarkColors
+            ? 'rgba(148, 163, 184, 0.25)'
+            : 'rgba(148, 163, 184, 0.35)'
+        };
+      }
+      :where(.mh-rich-body blockquote) {
+        border-left: 3px solid rgba(148, 163, 184, 0.35);
+        ${adaptDarkColors ? 'color: #d1d1d6;' : ''}
+      }
+      ::-webkit-scrollbar { width: 5px; height: 5px; }
+      ::-webkit-scrollbar-track { background: transparent; }
+      ::-webkit-scrollbar-thumb { background: rgba(148, 163, 184, 0.4); border-radius: 9999px; }
+    `;
+
+    const joinedMailCss = collectedStyles.join('\n');
+    const mailStyleEl =
+      collectedStyles.length > 0 ? document.createElement('style') : null;
+    if (mailStyleEl) {
+      mailStyleEl.textContent = joinedMailCss;
+    }
+
+    const scrollWrap = document.createElement('div');
+    scrollWrap.className = isOriginalPaper
+      ? 'mh-rich-scroll mh-rich-root mh-orig-paper'
+      : 'mh-rich-scroll mh-rich-root';
+
+    const bodyContainer = document.createElement('div');
+    bodyContainer.className = 'mh-rich-body';
+
+    const htmlZeroSpacing = applyRootElementAttrs(
+      parsedDoc.documentElement,
+      scrollWrap,
+      messageId,
+      allowRemoteImages,
+      adaptDarkColors
+    );
+    const bodyZeroSpacing = applyRootElementAttrs(
+      parsedDoc.body,
+      bodyContainer,
+      messageId,
+      allowRemoteImages,
+      adaptDarkColors
+    );
+
+    if (parsedDoc.body) {
+      parsedDoc.body.childNodes.forEach((child) => {
+        const cleanChild = sanitizeNode(child, initialCanvasLum);
+        if (cleanChild) bodyContainer.appendChild(cleanChild);
+      });
+    }
+
+    scrollWrap.appendChild(bodyContainer);
+    installHostLinkInterceptor(shadow);
+    if (adaptDarkColors) {
+      ensureGlobalDarkLogoFilterMounted();
+    }
+    const shadowLogoSvg = adaptDarkColors ? buildDarkLogoSvgDefsElement() : null;
+    const shadowChildren: Node[] = [baseStyle];
+    if (mailStyleEl) shadowChildren.push(mailStyleEl);
+    if (shadowLogoSvg) shadowChildren.push(shadowLogoSvg);
+    shadowChildren.push(scrollWrap);
+    shadow.replaceChildren(...shadowChildren);
+
+    // 若邮件通过 html/body 设置了非透明画布底色，自动补齐圆角；对未显式重置边距且首层子容器无自备内边距的通知类邮件还原阅读留白
+    if (typeof window !== 'undefined' && window.getComputedStyle) {
+      const rootCS = window.getComputedStyle(scrollWrap);
+      const bodyCS = window.getComputedStyle(bodyContainer);
+      const rootOpaque = isOpaqueComputedBg(rootCS.backgroundColor);
+      const bodyOpaque = isOpaqueComputedBg(bodyCS.backgroundColor);
+
+      if (rootOpaque && (parseFloat(rootCS.borderRadius) || 0) === 0) {
+        scrollWrap.style.borderRadius = '10px';
+      } else if (
+        !rootOpaque &&
+        bodyOpaque &&
+        (parseFloat(bodyCS.borderRadius) || 0) === 0
+      ) {
+        bodyContainer.style.borderRadius = '10px';
+      }
+
+      const cssExplicitZeroRootSpacing =
+        /\.mh-rich-(?:root|body)[^{]*\{[^}]*(?:margin|padding)\s*:\s*0(?:\b|px)/i.test(
+          joinedMailCss
+        );
+      if (
+        (rootOpaque || bodyOpaque) &&
+        !(isOriginalPaper && collapsible) &&
+        !htmlZeroSpacing &&
+        !bodyZeroSpacing &&
+        !cssExplicitZeroRootSpacing &&
+        hasZeroBoxPadding(rootCS) &&
+        hasZeroBoxPadding(bodyCS) &&
+        !firstChildHasOwnContainerPadding(bodyContainer)
+      ) {
+        bodyContainer.style.padding = '12px 14px';
+      }
+
+      // 同帧对比度兜底护栏：确保亮/暗气泡与原信纸张下均不会出现黑底黑字或白底白字
+      const hostBaseLum = adaptDarkColors ? 0.16 : 0.96;
+      enforceComputedContrastGuard(scrollWrap, hostBaseLum, adaptDarkColors);
+      if (!isOriginalPaper) {
+        enforceReadableRichBodyTypography(scrollWrap);
+      }
+    }
+
+    measureTargetRef.current = scrollWrap;
+
+    let lastFittedAvailWidth = -1;
+    let isZoomed = false;
+    let reflowRestorers: Array<() => void> = [];
+    let fittingInProgress = false;
+
+    const restoreReflowedStyles = () => {
+      if (reflowRestorers.length === 0) return;
+      for (let i = reflowRestorers.length - 1; i >= 0; i--) {
+        reflowRestorers[i]();
+      }
+      reflowRestorers = [];
+    };
+
+    const fitToAvailableWidth = (forceRefit = false) => {
+      if (
+        fittingInProgress ||
+        typeof window === 'undefined' ||
+        !window.getComputedStyle
+      ) {
+        return;
+      }
+      fittingInProgress = true;
+      try {
+        if (forceRefit) {
+          if (isZoomed) {
+            bodyContainer.style.removeProperty('zoom');
+            bodyContainer.style.removeProperty('width');
+            bodyContainer.style.removeProperty('max-width');
+            isZoomed = false;
+          }
+          restoreReflowedStyles();
+        }
+
+        const swCS = window.getComputedStyle(scrollWrap);
+        const padX =
+          (parseFloat(swCS.paddingLeft) || 0) +
+          (parseFloat(swCS.paddingRight) || 0);
+        const availWidth = Math.floor(scrollWrap.clientWidth - padX);
+        if (availWidth <= 60) return;
+        if (!forceRefit && Math.abs(availWidth - lastFittedAvailWidth) < 2) {
+          return;
+        }
+        lastFittedAvailWidth = availWidth;
+
+        if (isZoomed) {
+          bodyContainer.style.removeProperty('zoom');
+          bodyContainer.style.removeProperty('width');
+          bodyContainer.style.removeProperty('max-width');
+          isZoomed = false;
+        }
+        restoreReflowedStyles();
+
+        let naturalWidth = Math.ceil(bodyContainer.scrollWidth);
+        // 单列定宽通知/信函邮件（如 600px 外壳的 Privatemode/GitHub/Substack）优先自适应流式折行，免除 zoom 等比微缩导致的字体缩水
+        if (
+          naturalWidth > availWidth + 3 &&
+          !isOriginalPaper &&
+          !hasMultiColumnWideContent(bodyContainer, availWidth)
+        ) {
+          reflowRestorers = reflowSingleColumnContainers(bodyContainer, availWidth);
+          naturalWidth = Math.ceil(bodyContainer.scrollWidth);
+          if (naturalWidth > availWidth + 3) {
+            restoreReflowedStyles();
+            naturalWidth = Math.ceil(bodyContainer.scrollWidth);
+          }
+        }
+
+        if (naturalWidth > availWidth + 3) {
+          const ratio = availWidth / naturalWidth;
+          // 多列宽版桌面邮件（580~760px）在气泡或窄分屏中等比微缩贴合，消除右侧裁切与内部横向滚动条；极端超宽大表 (<0.56) 保留横向滚动
+          if (ratio >= 0.56) {
+            bodyContainer.style.width = `${naturalWidth}px`;
+            bodyContainer.style.maxWidth = 'none';
+            bodyContainer.style.setProperty('zoom', ratio.toFixed(4));
+            scrollWrap.style.overflowX = 'clip';
+            scrollWrap.style.setProperty('overflow-y', 'visible', 'important');
+            isZoomed = true;
+            return;
+          }
+          scrollWrap.style.overflowX = 'auto';
+          scrollWrap.style.setProperty('overflow-y', 'hidden', 'important');
+          return;
+        }
+        // 非超宽内容使用 overflow-x: clip + overflow-y: visible（遵循 CSS Overflow 3 规范，避免 hidden 将另一轴 visible 提升为 auto 而创建多余 Scroll Container 劫持滚轮）
+        scrollWrap.style.overflowX = 'clip';
+        scrollWrap.style.setProperty('overflow-y', 'visible', 'important');
+      } finally {
+        fittingInProgress = false;
+      }
+    };
+
+    let lastNotifiedHeight = -1;
+    const syncLayoutAndHeight = (forceRefit = false) => {
+      fitToAvailableWidth(forceRefit);
+      if (!collapsible) return;
+      const h =
+        scrollWrap.scrollHeight ||
+        scrollWrap.getBoundingClientRect().height ||
+        0;
+      if (lastNotifiedHeight < 0 || Math.abs(lastNotifiedHeight - h) >= 2) {
+        lastNotifiedHeight = h;
+        setContentHeight((prev) => (Math.abs(prev - h) >= 2 ? h : prev));
+        onContentResizeRef.current?.();
+      }
+    };
+
+    syncLayoutAndHeight(true);
+
+    const onImgSettled = (ev: Event) => {
+      if (adaptDarkColors && ev.currentTarget instanceof HTMLImageElement) {
+        const imgEl = ev.currentTarget;
+        const savedLum = parseFloat(imgEl.dataset.mhBgLum || '0.13');
+        applyDarkLogoFilterIfNeeded(
+          imgEl,
+          Number.isFinite(savedLum) ? savedLum : 0.13,
+          adaptDarkColors
+        );
+      }
+      syncLayoutAndHeight(true);
+    };
+    const imgs = Array.from(scrollWrap.querySelectorAll('img'));
+    imgs.forEach((img) => {
+      if (adaptDarkColors && img.complete) {
+        const savedLum = parseFloat(img.dataset.mhBgLum || '0.13');
+        applyDarkLogoFilterIfNeeded(
+          img,
+          Number.isFinite(savedLum) ? savedLum : 0.13,
+          adaptDarkColors
+        );
+      }
+      img.addEventListener('load', onImgSettled);
+      img.addEventListener('error', onImgSettled);
+    });
+
+    const onWindowResize = () => {
+      if (
+        isZoomed ||
+        reflowRestorers.length > 0 ||
+        scrollWrap.scrollWidth > scrollWrap.clientWidth + 3
+      ) {
+        syncLayoutAndHeight(true);
+      }
+    };
+    if (typeof window !== 'undefined') {
+      window.addEventListener('resize', onWindowResize);
+    }
+
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(() => syncLayoutAndHeight(false));
+      ro.observe(scrollWrap);
+      ro.observe(bodyContainer);
+    }
+
+    // 兜底护栏：当极端超宽大表 (<0.56) 开启了内部横向滚动条 (overflow-x: auto) 时，若用户主轴为上下滚动滚轮，透传驱动外层阅读滚动容器，防止 WebKit Scroll Latching 吞掉垂直滑动
+    const onWheelForwardVertical = (ev: WheelEvent) => {
+      if (scrollWrap.style.overflowX !== 'auto') return;
+      if (ev.shiftKey || Math.abs(ev.deltaY) <= Math.abs(ev.deltaX)) return;
+      if (typeof window === 'undefined' || !window.getComputedStyle) return;
+
+      let parent: HTMLElement | null = host.parentElement;
+      while (parent && parent !== document.body) {
+        const cs = window.getComputedStyle(parent);
+        if (
+          (cs.overflowY === 'auto' || cs.overflowY === 'scroll') &&
+          parent.scrollHeight > parent.clientHeight + 1
+        ) {
+          const factor =
+            ev.deltaMode === 1
+              ? 16
+              : ev.deltaMode === 2
+              ? parent.clientHeight
+              : 1;
+          const deltaPx = ev.deltaY * factor;
+          const prevTop = parent.scrollTop;
+          parent.scrollTop += deltaPx;
+          if (parent.scrollTop !== prevTop) {
+            ev.preventDefault();
+          }
+          return;
+        }
+        parent = parent.parentElement;
+      }
+    };
+    scrollWrap.addEventListener('wheel', onWheelForwardVertical, {
+      passive: false,
+    });
+
+    return () => {
+      scrollWrap.removeEventListener('wheel', onWheelForwardVertical);
+      imgs.forEach((img) => {
+        img.removeEventListener('load', onImgSettled);
+        img.removeEventListener('error', onImgSettled);
+      });
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('resize', onWindowResize);
+      }
+      ro?.disconnect();
+    };
+  }, [
+    html,
+    messageId,
+    cidMap,
+    allowRemoteImages,
+    resolvedTheme,
+    isOriginalPaper,
+    adaptDarkColors,
+    collapsible,
+  ]);
+
+  const isLongRichBody =
+    collapsible && (forceCollapsible || contentHeight > collapseTriggerHeight);
+  const shouldClamp = isLongRichBody && !expanded;
+
+  return (
+    <div className="relative w-full min-w-0">
+      <div
+        style={
+          shouldClamp
+            ? { maxHeight: `${collapseMaxHeight}px`, overflow: 'hidden' }
+            : undefined
+        }
+        className={shouldClamp ? 'tg-fade-mask pb-5' : ''}
+      >
+        <div ref={hostRef} className="w-full min-w-0" />
+      </div>
+
+      {isLongRichBody &&
+        onToggleExpand &&
+        (!expanded ? (
+          <div className="pointer-events-none absolute inset-x-0 bottom-0.5 flex items-center justify-center">
+            <button
+              type="button"
+              data-allhub-bubble-expand-btn="collapsed"
+              onClick={onToggleExpand}
+              aria-expanded={false}
+              title={loadingFullContent && loadingLabel ? loadingLabel : expandLabel}
+              aria-label={loadingFullContent && loadingLabel ? loadingLabel : expandLabel}
+              className="pointer-events-auto w-7 h-7 rounded-full bg-white/95 hover:bg-white dark:bg-[#323236]/95 dark:hover:bg-[#3c3c42] border border-black/[0.09] dark:border-white/[0.14] text-[#48484a] hover:text-[#1d1d1f] dark:text-tg-text shadow-[0_1px_4px_rgba(15,23,42,0.10)] dark:shadow-[0_2px_8px_rgba(0,0,0,0.40)] flex items-center justify-center transition-all hover:scale-[1.04] cursor-pointer select-none"
+            >
+              {loadingFullContent ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-tg-accent dark:text-tg-accent-soft" />
+              ) : (
+                <ChevronDown className="w-3.5 h-3.5 stroke-[2.2]" />
+              )}
+            </button>
+          </div>
+        ) : (
+          <div className="mt-2 flex items-center justify-center">
+            <button
+              type="button"
+              data-allhub-bubble-expand-btn="expanded"
+              onClick={onToggleExpand}
+              aria-expanded={true}
+              title={collapseLabel}
+              aria-label={collapseLabel}
+              className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-white/90 hover:bg-white dark:bg-[#323236]/90 dark:hover:bg-[#3c3c42] border border-black/[0.08] dark:border-white/[0.13] text-[11px] font-medium text-[#6e6e73] hover:text-[#1d1d1f] dark:text-tg-muted dark:hover:text-white shadow-2xs transition-colors cursor-pointer select-none"
+            >
+              <ChevronUp className="w-3 h-3 stroke-[2.2]" />
+              <span>{collapseLabel.replace(/\s*[▴▾▲▼]\s*$/u, '')}</span>
+            </button>
+          </div>
+        ))}
+    </div>
+  );
+};

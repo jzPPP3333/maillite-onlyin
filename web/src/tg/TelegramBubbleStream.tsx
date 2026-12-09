@@ -1,0 +1,2928 @@
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import {
+  Archive, ArrowDown, ArrowUp, Bug, Check, Copy, ExternalLink, Folder, HelpCircle,
+  KeyRound, Lightbulb, Loader2, Mail, MessageSquare, MoreHorizontal, PanelLeft, Radio,
+  ShieldCheck, Sparkles, Star,
+} from 'lucide-react';
+import {
+  api, copyText, type Account, type Attachment, type BotInlineButton, type ChatBubbleMessage,
+  type MessageDetail, type MessageSummary, type OTPBotSummary, type SenderThread, type TGPrefAction,
+} from '../api/client';
+import {
+  AttachmentPreviewModal,
+  type PreviewAttachmentTarget,
+} from '../components/AttachmentPreviewModal';
+import { MessageAttachmentTray } from '../components/MessageAttachmentTray';
+import { SenderAvatar } from '../components/SenderAvatar';
+import {
+  filterVisibleMessageAttachments,
+  resolveBubbleTextShellState,
+} from '../utils/attachmentPreview';
+import {
+  FeedbackVersionPicker,
+  useFeedbackVersionState,
+} from '../components/FeedbackVersionPicker';
+import { IS_LITE_EDITION } from '../edition';
+import { useUpdateAvailability } from '../hooks/useUpdateAvailability';
+import { useI18n } from '../i18n';
+import { useMailDisplayPrefs, type DefaultMailBodyMode } from '../mailPrefs';
+import type { ResolvedTheme } from '../theme';
+import type { ActiveChatTarget, TGViewMode } from './TelegramChatList';
+import { formatUpdateBadgeHint } from '../utils/updateAvailability';
+import {
+  OFFICIAL_FEEDBACK_BOT_HANDLE,
+  OFFICIAL_FEEDBACK_EMAIL,
+  buildOfficialFeedbackMailto,
+  getOfficialFeedbackBotName,
+  isOfficialFeedbackEmail,
+  isOfficialFeedbackOutbound,
+  resolveOfficialFeedbackDisplayName,
+  type FeedbackVersionSelection,
+} from '../utils/officialFeedback';
+import { shouldAutoLoadOlderOnScrollUp } from '../utils/pagination';
+import {
+  computeBodyToggleScrollTop,
+  computePrependScrollCompensation,
+  evaluateStickyBottomOnScroll,
+  resolveInitialStreamScrollAction,
+  type BodyToggleScrollAnchor,
+  type BodyToggleScrollMode,
+  type PrependAnchorSnapshot,
+  type SnapBottomRequest,
+} from '../utils/tgScrollState';
+export type ComposeMode = 'compose' | 'reply' | 'reply_all' | 'forward';
+import {
+  extractBubbleSelectedText,
+  isEditableContextMenuTarget,
+  normalizeContextMenuLinkHref,
+  shouldFetchFullDetailForForward,
+} from '../utils/tgBubbleContextMenu';
+import {
+  TelegramBodyModeSwitcher,
+  TelegramMessageAccountBadge,
+  TelegramMessageBody,
+  resolveMessageBodyState,
+} from './stream/TelegramMessageBody';
+import {
+  TelegramMessageContextMenu,
+  type BubbleContextMenuState,
+} from './stream/TelegramMessageContextMenu';
+import { TelegramBubbleReplyQuote } from './stream/TelegramBubbleReplyQuote';
+import { TelegramReplyDock } from './stream/TelegramReplyDock';
+import {
+  buildReplyLookupIndex,
+  resolveBubbleReplyTarget,
+} from '../utils/tgReplyQuote';
+import {
+  TelegramBotComposer,
+  type OTPBotSubFilter,
+} from './stream/TelegramBotComposer';
+import {
+  TelegramBotCardStream,
+  TelegramBotInfoWelcomeCard,
+  type BotStreamEntry,
+} from './stream/TelegramBotCardStream';
+import {
+  TelegramHeaderPinnedBar,
+  type FreshPinnedCandidate,
+} from './stream/TelegramHeaderPinnedBar';
+import { TelegramInlineButtons } from './stream/TelegramInlineButtons';
+import {
+  TelegramStreamHeader,
+  TelegramUnreadDivider,
+  resolveStreamHeaderMeta,
+  type UnreadBannerSnapshot,
+} from './stream/TelegramStreamHeader';
+import { collectThreadAccountIds } from '../utils/tgViewSwitchState';
+import {
+  countRemoteImagesInHTML,
+  extractWaitingOnYouQuestions,
+  formatTGBubbleTime,
+  formatTGDatePill,
+  getAvatarGradient,
+  getAvatarInitials,
+  getDayKey,
+  normalizeSubjectTopic,
+} from './tgUtils';
+
+export type { UnreadBannerSnapshot };
+
+export interface FocusedMessageTarget {
+  id: number;
+  nonce: number;
+}
+
+export interface ComposeDraftOptions {
+  mode?: ComposeMode;
+  initialCc?: string;
+  fallbackSubject?: string;
+  replyToMsgId?: number;
+  forwardFromMsgId?: number;
+  forwardedAttachmentsHint?: Attachment[];
+  feedbackVersion?: FeedbackVersionSelection;
+}
+
+interface TelegramBubbleStreamProps {
+  activeChat: ActiveChatTarget | null;
+  otpBotSummary?: OTPBotSummary;
+  otpBotSubFilter?: OTPBotSubFilter;
+  onChangeOTPBotSubFilter?: (next: OTPBotSubFilter) => void;
+  onBotsChanged?: () => void;
+  viewMode?: TGViewMode;
+  viewingArchived?: boolean;
+  activeCustomFolderName?: string;
+  currentSenderThread?: SenderThread | null;
+  accounts: Account[];
+  accountScopeId?: number;
+  sidebarAccountScopeId?: number;
+  onChangeAccountScope?: (accountId: number) => void;
+  streamKey: string;
+  streamReady: boolean;
+  snapBottomRequest?: SnapBottomRequest | null;
+  messagesDesc: ChatBubbleMessage[];
+  total: number;
+  hasMoreOlder?: boolean;
+  loading: boolean;
+  loadingOlder: boolean;
+  loadOlderFailed?: boolean;
+  unreadBanner?: UnreadBannerSnapshot | null;
+  focusedMessageTarget?: FocusedMessageTarget | null;
+  chatDisplayMode: 'bubble' | 'card';
+  onChangeChatDisplayMode: (mode: 'bubble' | 'card') => void;
+  inspectorOpen: boolean;
+  sidebarCollapsed?: boolean;
+  onExpandSidebar?: () => void;
+  onOpenPalette?: () => void;
+  onToggleInspector: () => void;
+  resolvedTheme: ResolvedTheme;
+  chatSearch: string;
+  onChatSearchChange: (q: string) => void;
+  onBackMobile: () => void;
+  onLoadOlder: (manual?: boolean) => void;
+  onFocusMessage?: (msgId: number) => void;
+  onOpenHTMLModal: (msg: ChatBubbleMessage) => void;
+  onOpenComposeWithDraft?: (
+    presetTo?: string,
+    defaultAccountId?: number,
+    draftBody?: string,
+    draftSubject?: string,
+    draftFiles?: File[],
+    options?: ComposeDraftOptions
+  ) => void;
+  onToggleStar: (msg: ChatBubbleMessage) => void;
+  onToggleRead: (msg: ChatBubbleMessage) => void;
+  onDeleteMessage: (msg: ChatBubbleMessage) => void;
+  onMarkChatAllRead: () => void;
+  onPrefAction: (senderKey: string, action: TGPrefAction) => void;
+  onSentMessage: (
+    sent: MessageSummary,
+    context?: { stillInOriginChat?: boolean }
+  ) => void;
+  onSyncAccount: (id: number) => void;
+  onEditAccount: (acc: Account) => void;
+  onUpdateCachedTranslation: (msgId: number, subject: string, body: string, hasHTML: boolean, translatedHTML?: string) => void;
+}
+
+export const TelegramBubbleStream: React.FC<TelegramBubbleStreamProps> = (props) => {
+  const {
+    activeChat, otpBotSummary, otpBotSubFilter = 'all', onChangeOTPBotSubFilter, onBotsChanged,
+    viewMode = 'sender', viewingArchived = false, activeCustomFolderName,
+    currentSenderThread, accounts, accountScopeId = 0, sidebarAccountScopeId,
+    onChangeAccountScope, streamKey, streamReady, snapBottomRequest,
+    messagesDesc, total, hasMoreOlder, loading, loadingOlder, loadOlderFailed = false,
+    unreadBanner, focusedMessageTarget, chatDisplayMode, onChangeChatDisplayMode, inspectorOpen,
+    sidebarCollapsed, onExpandSidebar, onOpenPalette, onToggleInspector,
+    resolvedTheme, chatSearch, onChatSearchChange, onBackMobile, onLoadOlder,
+    onFocusMessage, onOpenHTMLModal, onOpenComposeWithDraft, onToggleStar, onToggleRead,
+    onDeleteMessage, onMarkChatAllRead, onPrefAction, onSentMessage,
+    onSyncAccount, onEditAccount, onUpdateCachedTranslation,
+  } = props;
+
+  const { tr, lang } = useI18n();
+  const updateState = useUpdateAvailability();
+  const updateHint = formatUpdateBadgeHint(updateState, tr);
+  const {
+    defaultBodyMode,
+    allowRemoteImages,
+    attachmentThumbHeight,
+    setDefaultBodyMode,
+    setAllowRemoteImages,
+    setAttachmentThumbHeight,
+  } = useMailDisplayPrefs();
+  const orderedMessages = useMemo(() => [...messagesDesc].reverse(), [messagesDesc]);
+  const replyLookupIndex = useMemo(
+    () => buildReplyLookupIndex(orderedMessages),
+    [orderedMessages]
+  );
+
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const contentRef = useRef<HTMLDivElement | null>(null);
+  const dockSlotRef = useRef<HTMLDivElement | null>(null);
+  const stickToBottomRef = useRef<boolean>(true);
+  const lastKnownScrollTopRef = useRef<number>(0);
+  const lastKnownScrollHeightRef = useRef<number>(0);
+  const lastKnownClientHeightRef = useRef<number>(0);
+  const userUpIntentUntilRef = useRef<number>(0);
+  const programmaticBottomUntilRef = useRef<number>(0);
+  const touchScrollYRef = useRef<number | null>(null);
+  const replyInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const settledStreamKeyRef = useRef<string>('');
+  const prevLatestIdRef = useRef<number>(0);
+  const lastHandledFocusNonceRef = useRef<number>(0);
+  const lastHandledSnapNonceRef = useRef<number>(0);
+  const prependAnchorRef = useRef<PrependAnchorSnapshot | null>(null);
+  const prependSettleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const bodyToggleAnchorRef = useRef<BodyToggleScrollAnchor | null>(null);
+  const programmaticScrollTopRef = useRef<number | null>(null);
+  const activeChatIdentityRef = useRef<string>('');
+  const expandedIdsRef = useRef<Record<number, boolean>>({});
+  const streamKeyLiveRef = useRef<string>(streamKey);
+  streamKeyLiveRef.current = streamKey;
+  const loadingOlderLiveRef = useRef<boolean>(loadingOlder);
+  loadingOlderLiveRef.current = loadingOlder;
+  const edgeSwipeRef = useRef<{ x: number; y: number } | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const longPressStartRef = useRef<{ x: number; y: number } | null>(null);
+  const isMountedRef = useRef<boolean>(true);
+  const forwardReqSeqRef = useRef<number>(0);
+
+  const canLoadOlder =
+    (hasMoreOlder ?? orderedMessages.length < total) &&
+    orderedMessages.length < total;
+
+  const [viewportReadyTick, setViewportReadyTick] = useState(0);
+  const [showScrollBottom, setShowScrollBottom] = useState(false);
+  const [floatingDockHeight, setFloatingDockHeight] = useState(134);
+
+  useEffect(() => {
+    const el = dockSlotRef.current;
+    if (!el) return;
+    const syncHeight = () => {
+      const next = Math.max(76, Math.round(el.getBoundingClientRect().height));
+      setFloatingDockHeight((prev) => {
+        if (Math.abs(prev - next) <= 1) return prev;
+        if (next > prev && stickToBottomRef.current) {
+          requestAnimationFrame(() => {
+            const sc = scrollRef.current;
+            if (sc && stickToBottomRef.current) {
+              sc.scrollTop = sc.scrollHeight;
+            }
+          });
+        }
+        return next;
+      });
+    };
+    syncHeight();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(syncHeight);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [activeChat?.kind, streamKey]);
+  const [newBelowCount, setNewBelowCount] = useState(0);
+  const [searchBarOpen, setSearchBarOpen] = useState(false);
+  const [bubbleCtxMenu, setBubbleCtxMenu] = useState<BubbleContextMenuState | null>(null);
+  const [quotedState, setQuotedState] = useState<{
+    chatIdentity: string;
+    msg: ChatBubbleMessage;
+  } | null>(null);
+  const [richModeOverrideIds, setRichModeOverrideIds] = useState<Record<number, DefaultMailBodyMode>>({});
+  const [previewTarget, setPreviewTarget] = useState<PreviewAttachmentTarget | null>(null);
+  const [presetSubjectRequest, setPresetSubjectRequest] = useState<{
+    text: string;
+    nonce: number;
+  } | null>(null);
+  const liteFeedbackVersion = useFeedbackVersionState();
+
+  const [copiedId, setCopiedId] = useState<string | number | null>(null);
+  const [expandedIds, setExpandedIds] = useState<Record<number, boolean>>({});
+  const [fullTextById, setFullTextById] = useState<Record<number, string>>({});
+  const [fullHTMLById, setFullHTMLById] = useState<Record<number, string>>({});
+  const [fullTransHTMLById, setFullTransHTMLById] = useState<Record<number, string>>({});
+  const [loadingFullTextIds, setLoadingFullTextIds] = useState<Record<number, boolean>>({});
+  const [translatedOpenIds, setTranslatedOpenIds] = useState<Record<number, boolean>>({});
+  const [translatingIds, setTranslatingIds] = useState<Record<number, boolean>>({});
+  const [translateErrById, setTranslateErrById] = useState<Record<number, string>>({});
+
+  // 本地持久化每个会话「✦ 等你回复」卡片已完成的最新邮件 ID
+  const [waitingDoneMap, setWaitingDoneMap] = useState<Record<string, number>>(() => {
+    try {
+      const raw = localStorage.getItem('mh_tg_waiting_done');
+      if (!raw) return {};
+      const parsed: unknown = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, number>;
+      }
+      return {};
+    } catch {
+      return {};
+    }
+  });
+
+  const dismissWaitingCard = (senderKey: string, latestInboundId: number) => {
+    setWaitingDoneMap((prev) => {
+      const next = { ...prev, [senderKey]: latestInboundId };
+      try {
+        localStorage.setItem('mh_tg_waiting_done', JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
+
+  const chatIdentity = useMemo(() => {
+    if (!activeChat) return '';
+    if (activeChat.kind === 'otp_bot') return 'otp_bot';
+    if (activeChat.kind === 'channel') return `channel:${activeChat.accountId}`;
+    return `sender:${activeChat.senderKey}`;
+  }, [activeChat]);
+
+  const quotedMsg =
+    quotedState && quotedState.chatIdentity === chatIdentity
+      ? quotedState.msg
+      : null;
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      forwardReqSeqRef.current += 1;
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      if (longPressTimerRef.current) clearTimeout(longPressTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    forwardReqSeqRef.current += 1;
+    setSearchBarOpen(false);
+    setNewBelowCount(0);
+    setShowScrollBottom(false);
+    setBubbleCtxMenu(null);
+    if (longPressTimerRef.current) {
+      clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+    setQuotedState(null);
+    setPreviewTarget(null);
+    setPresetSubjectRequest(null);
+    setFullHTMLById({});
+    setFullTextById({});
+    setFullTransHTMLById({});
+    setExpandedIds({});
+    userUpIntentUntilRef.current = 0;
+    bodyToggleAnchorRef.current = null;
+    programmaticScrollTopRef.current = null;
+  }, [chatIdentity]);
+
+  activeChatIdentityRef.current = chatIdentity;
+  expandedIdsRef.current = expandedIds;
+
+  const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const scrollRefineTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [highlightedMsgId, setHighlightedMsgId] = useState<number | null>(null);
+
+  const clearPrependAnchor = () => {
+    prependAnchorRef.current = null;
+    if (prependSettleTimerRef.current) {
+      clearTimeout(prependSettleTimerRef.current);
+      prependSettleTimerRef.current = null;
+    }
+  };
+
+  // 点击气泡内嵌引用条或右键「定位到原邮件」：本页已加载时零延迟平滑滚动并高亮 2.6s，跨页历史邮件自动拉取定位
+  const handleJumpToMessage = (targetId: number) => {
+    if (!targetId || targetId <= 0) return;
+    const localNode =
+      typeof document !== 'undefined'
+        ? document.getElementById(`tg-msg-${targetId}`)
+        : null;
+    if (localNode) {
+      clearPrependAnchor();
+      bodyToggleAnchorRef.current = null;
+      programmaticScrollTopRef.current = null;
+      stickToBottomRef.current = false;
+      setHighlightedMsgId(targetId);
+      if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+      highlightTimerRef.current = setTimeout(() => {
+        setHighlightedMsgId((prev) => (prev === targetId ? null : prev));
+      }, 2600);
+      localNode.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      if (scrollRefineTimerRef.current) clearTimeout(scrollRefineTimerRef.current);
+      scrollRefineTimerRef.current = setTimeout(() => {
+        document
+          .getElementById(`tg-msg-${targetId}`)
+          ?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }, 180);
+      return;
+    }
+    onFocusMessage?.(targetId);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+      if (scrollRefineTimerRef.current) clearTimeout(scrollRefineTimerRef.current);
+      if (prependSettleTimerRef.current) clearTimeout(prependSettleTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (loadOlderFailed && !loadingOlder) {
+      clearPrependAnchor();
+    }
+  }, [loadOlderFailed, loadingOlder]);
+
+  const syncActivePrependAnchor = (targetEl: HTMLDivElement): boolean => {
+    const snap = prependAnchorRef.current;
+    if (!snap) return false;
+    if (
+      snap.streamKey !== streamKeyLiveRef.current ||
+      Date.now() > snap.settleUntil
+    ) {
+      clearPrependAnchor();
+      return false;
+    }
+
+    const anchorNode =
+      snap.anchorMessageId > 0
+        ? document.getElementById(`tg-msg-${snap.anchorMessageId}`)
+        : null;
+    const currentAnchorContentBottom = anchorNode
+      ? anchorNode.getBoundingClientRect().bottom -
+        targetEl.getBoundingClientRect().top +
+        targetEl.scrollTop
+      : null;
+
+    const comp = computePrependScrollCompensation({
+      currentScrollTop: targetEl.scrollTop,
+      currentScrollHeight: targetEl.scrollHeight,
+      currentAnchorContentBottom,
+      snapshot: snap,
+    });
+
+    if (Math.abs(comp.delta) >= 0.5) {
+      targetEl.scrollTop = comp.nextScrollTop;
+    }
+    if (comp.nextAnchorContentBottom > 0) {
+      snap.prevAnchorContentBottom = comp.nextAnchorContentBottom;
+    }
+    snap.prevScrollHeight = targetEl.scrollHeight;
+    snap.prevScrollTop = targetEl.scrollTop;
+    lastKnownScrollTopRef.current = targetEl.scrollTop;
+    lastKnownScrollHeightRef.current = targetEl.scrollHeight;
+    lastKnownClientHeightRef.current = targetEl.clientHeight;
+    return true;
+  };
+
+  const captureBodyToggleAnchor = (messageId: number, mode: BodyToggleScrollMode) => {
+    stickToBottomRef.current = false;
+    const scrollEl = scrollRef.current;
+    const msgEl =
+      typeof document !== 'undefined' ? document.getElementById(`tg-msg-${messageId}`) : null;
+    if (!scrollEl || !msgEl) {
+      bodyToggleAnchorRef.current = null;
+      return;
+    }
+    const scrollRect = scrollEl.getBoundingClientRect();
+    const msgRect = msgEl.getBoundingClientRect();
+    bodyToggleAnchorRef.current = {
+      messageId,
+      mode,
+      beforeTopOffset: msgRect.top - scrollRect.top,
+      beforeBottomOffset: msgRect.bottom - scrollRect.top,
+    };
+  };
+
+  const applyPendingBodyToggleAnchor = () => {
+    const anchor = bodyToggleAnchorRef.current;
+    const el = scrollRef.current;
+    if (!anchor || !el) return;
+    const msgEl =
+      typeof document !== 'undefined'
+        ? document.getElementById(`tg-msg-${anchor.messageId}`)
+        : null;
+    if (!msgEl) {
+      bodyToggleAnchorRef.current = null;
+      return;
+    }
+    const scrollRect = el.getBoundingClientRect();
+    const msgRect = msgEl.getBoundingClientRect();
+    const nextScrollTop = computeBodyToggleScrollTop({
+      mode: anchor.mode,
+      scrollTop: el.scrollTop,
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+      beforeTopOffset: anchor.beforeTopOffset,
+      beforeBottomOffset: anchor.beforeBottomOffset,
+      afterTopOffset: msgRect.top - scrollRect.top,
+      afterHeight: msgRect.height,
+    });
+    stickToBottomRef.current = false;
+    if (Math.abs(el.scrollTop - nextScrollTop) >= 0.5) {
+      el.scrollTop = nextScrollTop;
+    }
+    programmaticScrollTopRef.current = el.scrollTop;
+    lastKnownScrollTopRef.current = el.scrollTop;
+    lastKnownScrollHeightRef.current = el.scrollHeight;
+    lastKnownClientHeightRef.current = el.clientHeight;
+    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const farFromBottom = distFromBottom > 220;
+    setShowScrollBottom((prev) => (prev !== farFromBottom ? farFromBottom : prev));
+    if (!farFromBottom) {
+      setNewBelowCount((prev) => (prev !== 0 ? 0 : prev));
+    }
+  };
+
+  const hasActiveChat = Boolean(activeChat);
+
+  // 同时监听消息总容器与滚动视口尺寸变化：覆盖富文本二阶段折叠收敛、内联/外链图片异步撑高、底部回复框换行长高及移动端房间显隐过渡
+  useEffect(() => {
+    if (!hasActiveChat) {
+      settledStreamKeyRef.current = '';
+      prevLatestIdRef.current = 0;
+      stickToBottomRef.current = true;
+      bodyToggleAnchorRef.current = null;
+      programmaticScrollTopRef.current = null;
+      clearPrependAnchor();
+      return;
+    }
+    const scrollEl = scrollRef.current;
+    const contentEl = contentRef.current;
+    if (!scrollEl || typeof ResizeObserver === 'undefined') return;
+
+    let prevClientH = scrollEl.clientHeight;
+    const syncStickBottomOnResize = () => {
+      const curClientH = scrollEl.clientHeight;
+      if (prevClientH <= 0 && curClientH > 0) {
+        prevClientH = curClientH;
+        setViewportReadyTick((t) => t + 1);
+        return;
+      }
+      prevClientH = curClientH;
+      if (curClientH <= 0 || bodyToggleAnchorRef.current) return;
+      if (prependAnchorRef.current) {
+        if (!loadingOlderLiveRef.current) {
+          syncActivePrependAnchor(scrollEl);
+        }
+        return;
+      }
+      if (stickToBottomRef.current) {
+        if (Date.now() < programmaticBottomUntilRef.current) {
+          scrollEl.scrollTo({ top: scrollEl.scrollHeight, behavior: 'smooth' });
+        } else {
+          scrollEl.scrollTop = scrollEl.scrollHeight;
+        }
+        lastKnownScrollTopRef.current = scrollEl.scrollTop;
+        lastKnownScrollHeightRef.current = scrollEl.scrollHeight;
+        lastKnownClientHeightRef.current = curClientH;
+      }
+    };
+
+    const ro = new ResizeObserver(syncStickBottomOnResize);
+    ro.observe(scrollEl);
+    if (contentEl) ro.observe(contentEl);
+    return () => ro.disconnect();
+  }, [hasActiveChat, streamKey]);
+
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+
+    if (prependAnchorRef.current && prependAnchorRef.current.streamKey !== streamKey) {
+      clearPrependAnchor();
+    }
+
+    const latestMsg = orderedMessages.length > 0 ? orderedMessages[orderedMessages.length - 1] : null;
+    const latestId = latestMsg ? latestMsg.id : 0;
+    const distFromBottom = Math.max(0, el.scrollHeight - el.scrollTop - el.clientHeight);
+
+    const applyFocusScrollAndHighlight = (targetId: number, nonce: number) => {
+      clearPrependAnchor();
+      bodyToggleAnchorRef.current = null;
+      programmaticScrollTopRef.current = null;
+      lastHandledFocusNonceRef.current = nonce;
+      stickToBottomRef.current = false;
+      setHighlightedMsgId(targetId);
+      if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+      highlightTimerRef.current = setTimeout(() => {
+        setHighlightedMsgId((prev) => (prev === targetId ? null : prev));
+      }, 2600);
+
+      const targetNode = document.getElementById(`tg-msg-${targetId}`);
+      targetNode?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      if (scrollRefineTimerRef.current) clearTimeout(scrollRefineTimerRef.current);
+      scrollRefineTimerRef.current = setTimeout(() => {
+        document
+          .getElementById(`tg-msg-${targetId}`)
+          ?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }, 180);
+    };
+
+    const decision = resolveInitialStreamScrollAction({
+      streamKey,
+      streamReady,
+      settledStreamKey: settledStreamKeyRef.current,
+      hasPrependAnchor: Boolean(prependAnchorRef.current),
+      prependAnchorStreamKey: prependAnchorRef.current?.streamKey,
+      viewportClientHeight: el.clientHeight,
+      latestId,
+      latestDirection: latestMsg?.direction,
+      prevLatestId: prevLatestIdRef.current,
+      distFromBottom,
+      stickToBottom: stickToBottomRef.current,
+      focusedMessageTarget,
+      lastHandledFocusNonce: lastHandledFocusNonceRef.current,
+      hasFocusedMessageInList: Boolean(
+        focusedMessageTarget && orderedMessages.some((m) => m.id === focusedMessageTarget.id)
+      ),
+      snapBottomRequest,
+      lastHandledSnapNonce: lastHandledSnapNonceRef.current,
+    });
+
+    if (decision.kind === 'restore_prepend_anchor' && prependAnchorRef.current) {
+      if (!loadingOlder) {
+        syncActivePrependAnchor(el);
+        const settleWindowMs = 380;
+        prependAnchorRef.current.settleUntil = Date.now() + settleWindowMs;
+        if (prependSettleTimerRef.current) {
+          clearTimeout(prependSettleTimerRef.current);
+        }
+        prependSettleTimerRef.current = setTimeout(() => {
+          if (
+            prependAnchorRef.current &&
+            Date.now() >= prependAnchorRef.current.settleUntil
+          ) {
+            prependAnchorRef.current = null;
+          }
+          prependSettleTimerRef.current = null;
+        }, settleWindowMs + 30);
+      }
+      return;
+    }
+
+    if (decision.kind === 'wait_stream_ready') {
+      return;
+    }
+
+    if (decision.kind === 'focus_target_message') {
+      settledStreamKeyRef.current = streamKey;
+      prevLatestIdRef.current = Math.max(prevLatestIdRef.current, latestId);
+      if (snapBottomRequest) lastHandledSnapNonceRef.current = snapBottomRequest.nonce;
+      setNewBelowCount(0);
+      applyFocusScrollAndHighlight(decision.targetId, decision.nonce);
+      return;
+    }
+
+    const performScrollToBottom = (targetEl: HTMLDivElement, smooth: boolean) => {
+      clearPrependAnchor();
+      bodyToggleAnchorRef.current = null;
+      programmaticScrollTopRef.current = null;
+      userUpIntentUntilRef.current = 0;
+      stickToBottomRef.current = true;
+      setNewBelowCount(0);
+      setShowScrollBottom(false);
+
+      const maxTop = Math.max(0, targetEl.scrollHeight - targetEl.clientHeight);
+      if (!smooth) {
+        programmaticBottomUntilRef.current = 0;
+        targetEl.scrollTop = targetEl.scrollHeight;
+      } else {
+        programmaticBottomUntilRef.current = Date.now() + 520;
+        if (maxTop - targetEl.scrollTop > 1600) {
+          targetEl.scrollTop = Math.max(0, maxTop - 420);
+        }
+        targetEl.scrollTo({ top: targetEl.scrollHeight, behavior: 'smooth' });
+      }
+      lastKnownScrollTopRef.current = targetEl.scrollTop;
+      lastKnownScrollHeightRef.current = targetEl.scrollHeight;
+      lastKnownClientHeightRef.current = targetEl.clientHeight;
+    };
+
+    if (decision.kind === 'snap_to_bottom') {
+      settledStreamKeyRef.current = streamKey;
+      prevLatestIdRef.current = latestId;
+      if (snapBottomRequest) lastHandledSnapNonceRef.current = snapBottomRequest.nonce;
+      performScrollToBottom(el, decision.smooth);
+      return;
+    }
+
+    if (decision.kind === 'new_message_arrived') {
+      prevLatestIdRef.current = latestId;
+      if (decision.shouldScroll) {
+        performScrollToBottom(el, true);
+      } else {
+        setNewBelowCount((c) => c + 1);
+      }
+    }
+  }, [
+    orderedMessages,
+    streamKey,
+    streamReady,
+    loadingOlder,
+    focusedMessageTarget,
+    snapBottomRequest,
+    viewportReadyTick,
+  ]);
+
+  // 单条消息展开/收起正文、切换译文或单条排版模式后，同帧同步锚定阅读位置，阻止高度坍缩触底钳制或被 ResizeObserver 强拉至最新邮件
+  useLayoutEffect(() => {
+    if (!bodyToggleAnchorRef.current) return;
+    applyPendingBodyToggleAnchor();
+    const activeAnchor = bodyToggleAnchorRef.current;
+    queueMicrotask(() => {
+      if (bodyToggleAnchorRef.current === activeAnchor) {
+        applyPendingBodyToggleAnchor();
+        bodyToggleAnchorRef.current = null;
+      }
+    });
+  }, [
+    expandedIds,
+    fullTextById,
+    fullHTMLById,
+    fullTransHTMLById,
+    translatedOpenIds,
+    richModeOverrideIds,
+    chatDisplayMode,
+  ]);
+
+  const handleRichContentResize = () => {
+    const el = scrollRef.current;
+    if (!el || el.clientHeight <= 0 || bodyToggleAnchorRef.current) return;
+    if (prependAnchorRef.current) {
+      if (!loadingOlderLiveRef.current) {
+        syncActivePrependAnchor(el);
+      }
+      return;
+    }
+    if (stickToBottomRef.current) {
+      if (Date.now() < programmaticBottomUntilRef.current) {
+        el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+      } else {
+        el.scrollTop = el.scrollHeight;
+      }
+      lastKnownScrollTopRef.current = el.scrollTop;
+      lastKnownScrollHeightRef.current = el.scrollHeight;
+      lastKnownClientHeightRef.current = el.clientHeight;
+    }
+  };
+
+  const capturePrependAnchor = (el: HTMLDivElement) => {
+    const scrollRect = el.getBoundingClientRect();
+    let anchorId = orderedMessages[0]?.id || 0;
+    let anchorContentBottom = 0;
+
+    for (let i = 0; i < orderedMessages.length; i++) {
+      const candidateId = orderedMessages[i].id;
+      const node = document.getElementById(`tg-msg-${candidateId}`);
+      if (!node) continue;
+      const rect = node.getBoundingClientRect();
+      if (rect.bottom > scrollRect.top + 8) {
+        anchorId = candidateId;
+        anchorContentBottom = rect.bottom - scrollRect.top + el.scrollTop;
+        break;
+      }
+    }
+
+    if (anchorContentBottom <= 0 && anchorId > 0) {
+      const fallbackNode = document.getElementById(`tg-msg-${anchorId}`);
+      if (fallbackNode) {
+        anchorContentBottom =
+          fallbackNode.getBoundingClientRect().bottom -
+          scrollRect.top +
+          el.scrollTop;
+      }
+    }
+
+    if (prependSettleTimerRef.current) {
+      clearTimeout(prependSettleTimerRef.current);
+      prependSettleTimerRef.current = null;
+    }
+    prependAnchorRef.current = {
+      streamKey,
+      anchorMessageId: anchorId,
+      prevAnchorContentBottom: anchorContentBottom,
+      prevScrollHeight: el.scrollHeight,
+      prevScrollTop: el.scrollTop,
+      settleUntil: Date.now() + 8000,
+    };
+  };
+
+  const triggerLoadOlder = (manual = false) => {
+    if (!canLoadOlder || loading || loadingOlder) return;
+    if (!manual && loadOlderFailed) return;
+    bodyToggleAnchorRef.current = null;
+    programmaticScrollTopRef.current = null;
+    const el = scrollRef.current;
+    if (el) {
+      capturePrependAnchor(el);
+    }
+    onLoadOlder(manual);
+  };
+
+  const handleScroll = () => {
+    const el = scrollRef.current;
+    if (!el || el.clientHeight <= 0) return;
+    if (
+      programmaticScrollTopRef.current !== null &&
+      Math.abs(el.scrollTop - programmaticScrollTopRef.current) <= 2
+    ) {
+      programmaticScrollTopRef.current = null;
+      lastKnownScrollTopRef.current = el.scrollTop;
+      lastKnownScrollHeightRef.current = el.scrollHeight;
+      lastKnownClientHeightRef.current = el.clientHeight;
+      const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+      const farFromBottom = distFromBottom > 220;
+      setShowScrollBottom(farFromBottom);
+      if (!farFromBottom && newBelowCount > 0) setNewBelowCount(0);
+      return;
+    }
+    programmaticScrollTopRef.current = null;
+
+    const now = Date.now();
+    const prevScrollTop = lastKnownScrollTopRef.current;
+    const userScrolledUp = now < userUpIntentUntilRef.current;
+    if (!userScrolledUp && now < programmaticBottomUntilRef.current) {
+      stickToBottomRef.current = true;
+      lastKnownScrollTopRef.current = el.scrollTop;
+      lastKnownScrollHeightRef.current = el.scrollHeight;
+      lastKnownClientHeightRef.current = el.clientHeight;
+      setShowScrollBottom(false);
+      if (newBelowCount > 0) setNewBelowCount(0);
+      return;
+    }
+    const evaluation = evaluateStickyBottomOnScroll({
+      scrollTop: el.scrollTop,
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+      lastScrollTop: prevScrollTop,
+      lastScrollHeight: lastKnownScrollHeightRef.current,
+      lastClientHeight: lastKnownClientHeightRef.current,
+      prevStickToBottom: stickToBottomRef.current,
+      userScrolledUp,
+    });
+    stickToBottomRef.current = evaluation.stickToBottom;
+    lastKnownScrollTopRef.current = el.scrollTop;
+    lastKnownScrollHeightRef.current = el.scrollHeight;
+    lastKnownClientHeightRef.current = el.clientHeight;
+    setShowScrollBottom(evaluation.farFromBottom);
+    if (!evaluation.farFromBottom && newBelowCount > 0) setNewBelowCount(0);
+
+    if (
+      shouldAutoLoadOlderOnScrollUp({
+        scrollTop: el.scrollTop,
+        prevScrollTop,
+        scrollHeight: el.scrollHeight,
+        clientHeight: el.clientHeight,
+        thresholdPx: 160,
+        chatReady: settledStreamKeyRef.current === streamKey && streamReady,
+        hasMore: canLoadOlder,
+        loading,
+        loadingOlder,
+        failed: loadOlderFailed,
+      })
+    ) {
+      triggerLoadOlder(false);
+    }
+  };
+
+  const scrollToBottom = (smooth = true) => {
+    const el = scrollRef.current;
+    if (!el) return;
+    clearPrependAnchor();
+    bodyToggleAnchorRef.current = null;
+    programmaticScrollTopRef.current = null;
+    userUpIntentUntilRef.current = 0;
+    stickToBottomRef.current = true;
+    setShowScrollBottom(false);
+    setNewBelowCount(0);
+    const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
+    if (!smooth) {
+      programmaticBottomUntilRef.current = 0;
+      el.scrollTop = el.scrollHeight;
+    } else {
+      programmaticBottomUntilRef.current = Date.now() + 520;
+      if (maxTop - el.scrollTop > 1600) {
+        el.scrollTop = Math.max(0, maxTop - 420);
+      }
+      el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+    }
+    lastKnownScrollTopRef.current = el.scrollTop;
+    lastKnownScrollHeightRef.current = el.scrollHeight;
+    lastKnownClientHeightRef.current = el.clientHeight;
+  };
+
+  const handleClickLoadOlder = () => {
+    triggerLoadOlder(true);
+  };
+
+  const latestOTPMessage = useMemo(() => {
+    for (let i = orderedMessages.length - 1; i >= 0; i--) {
+      if (orderedMessages[i].otp_code) return orderedMessages[i];
+    }
+    return null;
+  }, [orderedMessages]);
+
+  const latestVerifyMessage = useMemo(() => {
+    for (let i = orderedMessages.length - 1; i >= 0; i--) {
+      if (orderedMessages[i].verify_url) return orderedMessages[i];
+    }
+    return null;
+  }, [orderedMessages]);
+
+  const unreadInLoaded = useMemo(
+    () => orderedMessages.filter((m) => !m.is_read).length,
+    [orderedMessages]
+  );
+
+  const waitingData = useMemo(
+    () => extractWaitingOnYouQuestions(orderedMessages, 3),
+    [orderedMessages]
+  );
+
+  // ==================== 验证码速递 Bot 2.0 (@otp_bot & @BotFather) 交互状态 ====================
+  const [botEntries, setBotEntries] = useState<BotStreamEntry[]>([]);
+  const botEntriesRef = useRef<BotStreamEntry[]>([]);
+  botEntriesRef.current = botEntries;
+  const [botWizardStep, setBotWizardStep] = useState('');
+  const [botWizardHint, setBotWizardHint] = useState('');
+  const [botWizardDraft, setBotWizardDraft] = useState<Record<string, string>>({});
+  const [botBusy, setBotBusy] = useState(false);
+  const [pendingCallbackKey, setPendingCallbackKey] = useState<string | null>(null);
+  const [botToast, setBotToast] = useState('');
+  const botToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const botHighlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [pinCycleIdx, setPinCycleIdx] = useState(0);
+  const [unreadKeyCursor, setUnreadKeyCursor] = useState(0);
+  const [nowUnixMs, setNowUnixMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    setBotWizardStep('');
+    setBotWizardHint('');
+    setBotWizardDraft({});
+    setPinCycleIdx(0);
+    setUnreadKeyCursor(0);
+    setBotToast('');
+    if (botToastTimerRef.current) {
+      clearTimeout(botToastTimerRef.current);
+      botToastTimerRef.current = null;
+    }
+  }, [chatIdentity]);
+
+  const showBotToast = (msg: string) => {
+    if (!msg) return;
+    setBotToast(msg);
+    if (botToastTimerRef.current) clearTimeout(botToastTimerRef.current);
+    botToastTimerRef.current = setTimeout(() => setBotToast(''), 2400);
+  };
+
+  const flashHighlightMessage = (msgId: number) => {
+    setHighlightedMsgId(msgId);
+    if (botHighlightTimerRef.current) clearTimeout(botHighlightTimerRef.current);
+    botHighlightTimerRef.current = setTimeout(() => {
+      setHighlightedMsgId((prev) => (prev === msgId ? null : prev));
+    }, 1700);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (botToastTimerRef.current) clearTimeout(botToastTimerRef.current);
+      if (botHighlightTimerRef.current) clearTimeout(botHighlightTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (activeChat?.kind !== 'otp_bot') return;
+    setNowUnixMs(Date.now());
+    const timer = window.setInterval(() => setNowUnixMs(Date.now()), 15000);
+    return () => window.clearInterval(timer);
+  }, [activeChat?.kind]);
+
+  const freshPinnedCandidates = useMemo<FreshPinnedCandidate[]>(() => {
+    if (activeChat?.kind !== 'otp_bot') return [];
+    const out: FreshPinnedCandidate[] = [];
+    for (let i = orderedMessages.length - 1; i >= 0; i--) {
+      const m = orderedMessages[i];
+      if (!m.otp_code && !m.verify_url) continue;
+      const effTTL = m.otp_ttl_sec && m.otp_ttl_sec > 0 ? m.otp_ttl_sec : 600;
+      const recvMs = new Date(m.received_at).getTime();
+      if (!Number.isFinite(recvMs)) continue;
+      const ageSec = Math.max(0, Math.floor((nowUnixMs - recvMs) / 1000));
+      const remainingSec = effTTL - ageSec;
+      if (remainingSec > 0) {
+        out.push({
+          msg: m,
+          remainingSec,
+          platform: m.otp_platform || m.from_name || m.from_address || 'OTP',
+        });
+      }
+    }
+    return out;
+  }, [activeChat?.kind, orderedMessages, nowUnixMs]);
+
+  const unreadOTPMessages = useMemo(
+    () =>
+      activeChat?.kind === 'otp_bot'
+        ? orderedMessages.filter((m) => !m.is_read && (m.otp_code || m.verify_url))
+        : [],
+    [activeChat?.kind, orderedMessages]
+  );
+
+  const handleCycleFreshPin = () => {
+    if (freshPinnedCandidates.length === 0) return;
+    const idx = pinCycleIdx % freshPinnedCandidates.length;
+    const target = freshPinnedCandidates[idx];
+    setPinCycleIdx((prev) => (prev + 1) % freshPinnedCandidates.length);
+    stickToBottomRef.current = false;
+    document
+      .getElementById(`tg-msg-${target.msg.id}`)
+      ?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    flashHighlightMessage(target.msg.id);
+  };
+
+  const handleJumpNextUnreadOTP = () => {
+    if (unreadOTPMessages.length === 0) return;
+    const idx = unreadKeyCursor % unreadOTPMessages.length;
+    const target = unreadOTPMessages[idx];
+    setUnreadKeyCursor((prev) => (prev + 1) % unreadOTPMessages.length);
+    stickToBottomRef.current = false;
+    document
+      .getElementById(`tg-msg-${target.id}`)
+      ?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    flashHighlightMessage(target.id);
+  };
+
+  const applyBotInteractResult = (
+    res: Awaited<ReturnType<typeof api.interactOTPBot>>,
+    userCommand?: string
+  ) => {
+    if (res.toast) {
+      showBotToast(res.toast);
+    }
+    if (
+      res.filter_patch &&
+      onChangeOTPBotSubFilter &&
+      (res.filter_patch === 'all' ||
+        res.filter_patch === 'fresh' ||
+        res.filter_patch === 'unconsumed' ||
+        res.filter_patch === 'magic')
+    ) {
+      onChangeOTPBotSubFilter(res.filter_patch);
+    }
+    if (res.search_patch !== undefined) {
+      onChatSearchChange(res.search_patch);
+    }
+    setBotWizardStep(res.next_wizard || '');
+    setBotWizardHint(res.wizard_hint || '');
+    setBotWizardDraft(res.wizard_draft || {});
+
+    const nowHM = new Date().toLocaleTimeString([], {
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+
+    if (res.mode === 'edit') {
+      const curEntries = botEntriesRef.current;
+      const hitIdx = curEntries.findIndex((e) => e.card.id === res.card.id);
+      const shouldSnapBottom =
+        hitIdx === -1 ||
+        (hitIdx === curEntries.length - 1 && stickToBottomRef.current);
+
+      setBotEntries((prev) => {
+        const hit = prev.some((e) => e.card.id === res.card.id);
+        if (!hit) {
+          return [
+            ...prev.slice(-19),
+            {
+              id: `be-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              userCommand,
+              sentAt: nowHM,
+              card: res.card,
+            },
+          ];
+        }
+        return prev.map((e) =>
+          e.card.id === res.card.id ? { ...e, card: res.card } : e
+        );
+      });
+      if (shouldSnapBottom) {
+        window.requestAnimationFrame(() => scrollToBottom(true));
+      }
+    } else {
+      setBotEntries((prev) => [
+        ...prev.slice(-19),
+        {
+          id: `be-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          userCommand,
+          sentAt: nowHM,
+          card: res.card,
+        },
+      ]);
+      window.requestAnimationFrame(() => scrollToBottom(true));
+    }
+  };
+
+  const handleSendBotCommand = async (rawCmd: string) => {
+    const trimmed = rawCmd.trim();
+    if (!trimmed || botBusy) return;
+    setBotBusy(true);
+    try {
+      const res = await api.interactOTPBot({
+        command: trimmed,
+        wizard_step: botWizardStep || undefined,
+        wizard_draft: botWizardDraft,
+        account_id: accountScopeId,
+        lang,
+        origin: typeof window !== 'undefined' ? window.location.origin : undefined,
+      });
+      applyBotInteractResult(res, trimmed);
+      if (
+        trimmed.startsWith('/newbot') ||
+        botWizardStep.startsWith('newbot') ||
+        botWizardStep.startsWith('edit_targets')
+      ) {
+        onBotsChanged?.();
+      }
+    } catch (err) {
+      showBotToast(
+        err instanceof Error
+          ? err.message
+          : tr('Bot 指令执行失败', 'Bot command failed')
+      );
+    } finally {
+      setBotBusy(false);
+    }
+  };
+
+  const handleTriggerBotCallback = async (cardId: string, callbackData: string) => {
+    if (!callbackData || pendingCallbackKey) return;
+    setPendingCallbackKey(callbackData);
+    try {
+      const res = await api.interactOTPBot({
+        callback_data: callbackData,
+        card_id: cardId,
+        account_id: accountScopeId,
+        lang,
+        origin: typeof window !== 'undefined' ? window.location.origin : undefined,
+      });
+      applyBotInteractResult(res);
+      if (
+        callbackData.startsWith('wiz:create:') ||
+        callbackData.startsWith('bot:toggle:') ||
+        callbackData.startsWith('bot:del_ok:') ||
+        callbackData.startsWith('bot:rotate:') ||
+        callbackData.startsWith('bot:targets_set:')
+      ) {
+        onBotsChanged?.();
+      }
+    } catch (err) {
+      showBotToast(
+        err instanceof Error
+          ? err.message
+          : tr('卡片操作失败', 'Card action failed')
+      );
+    } finally {
+      setPendingCallbackKey(null);
+    }
+  };
+
+  const handleCopyTextWithKey = async (val: string, key: string | number) => {
+    if (!val) return;
+    const ok = await copyText(val);
+    if (!ok) return;
+    setCopiedId(key);
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = setTimeout(() => {
+      setCopiedId((prev) => (prev === key ? null : prev));
+    }, 1800);
+  };
+
+  const handleQuoteReply = (msg: ChatBubbleMessage) => {
+    if (IS_LITE_EDITION) return;
+    setQuotedState({ chatIdentity, msg });
+    setTimeout(() => replyInputRef.current?.focus(), 20);
+  };
+
+  const handleForwardMessage = async (msg: ChatBubbleMessage) => {
+    if (IS_LITE_EDITION || !onOpenComposeWithDraft) return;
+    const originChat = activeChatIdentityRef.current;
+    const reqSeq = ++forwardReqSeqRef.current;
+
+    let detailSource: MessageDetail = {
+      ...msg,
+      text_body: fullTextById[msg.id] ?? msg.text_body,
+      html_body: fullHTMLById[msg.id] ?? msg.html_body ?? '',
+    };
+    if (shouldFetchFullDetailForForward(msg, fullTextById, fullHTMLById)) {
+      try {
+        const fetched = await api.getMessage(msg.id, false);
+        if (
+          !isMountedRef.current ||
+          reqSeq !== forwardReqSeqRef.current ||
+          activeChatIdentityRef.current !== originChat
+        ) {
+          return;
+        }
+        if (fetched.text_body) {
+          setFullTextById((prev) => ({ ...prev, [msg.id]: fetched.text_body }));
+        }
+        if (fetched.html_body) {
+          setFullHTMLById((prev) => ({ ...prev, [msg.id]: fetched.html_body }));
+        }
+        detailSource = fetched;
+      } catch {
+        if (
+          !isMountedRef.current ||
+          reqSeq !== forwardReqSeqRef.current ||
+          activeChatIdentityRef.current !== originChat
+        ) {
+          return;
+        }
+        // 网络或后端暂不可用时回退使用当前已加载文本转发
+      }
+    }
+    void detailSource;
+    void lang;
+  };
+
+  const extractBubbleSelectionAndLink = (
+    nativeEv: Event | null,
+    msgRootEl: HTMLElement | null
+  ): { selectedText: string; linkHref: string } => {
+    let linkHref = '';
+    const path = nativeEv?.composedPath?.() || [];
+    for (const node of path) {
+      if (node instanceof Element && node.tagName.toLowerCase() === 'a') {
+        const candidate = normalizeContextMenuLinkHref(node.getAttribute('href'));
+        if (candidate) {
+          linkHref = candidate;
+          break;
+        }
+      }
+    }
+
+    const selectedText = extractBubbleSelectedText(msgRootEl);
+
+    return { selectedText, linkHref };
+  };
+
+  const cancelTouchLongPress = () => {
+    if (longPressTimerRef.current) {
+      clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+    longPressStartRef.current = null;
+  };
+
+  const changeMessageBodyMode = (
+    targetMsg: ChatBubbleMessage,
+    mode: DefaultMailBodyMode
+  ) => {
+    captureBodyToggleAnchor(targetMsg.id, 'auto');
+    setRichModeOverrideIds((prev) => ({ ...prev, [targetMsg.id]: mode }));
+    if (mode !== 'plain') {
+      void ensureFullMessageBodies(targetMsg);
+    }
+    if (typeof window !== 'undefined') {
+      window.requestAnimationFrame(() => {
+        const scrollEl = scrollRef.current;
+        const msgEl = document.getElementById(`tg-msg-${targetMsg.id}`);
+        if (!scrollEl || !msgEl) return;
+        const scrollRect = scrollEl.getBoundingClientRect();
+        const msgRect = msgEl.getBoundingClientRect();
+        const bottomOverflow = msgRect.bottom - (scrollRect.bottom - 12);
+        if (bottomOverflow > 0 && bottomOverflow < 180) {
+          scrollEl.scrollBy({
+            top: bottomOverflow + 8,
+            behavior: 'smooth',
+          });
+        }
+      });
+    }
+  };
+
+  const captureVisibleMessageExpandAnchor = (messageId: number) => {
+    const scrollEl = scrollRef.current;
+    const msgEl =
+      typeof document !== 'undefined' ? document.getElementById(`tg-msg-${messageId}`) : null;
+    if (!scrollEl || !msgEl) return;
+    const scrollRect = scrollEl.getBoundingClientRect();
+    const msgRect = msgEl.getBoundingClientRect();
+    if (msgRect.bottom > scrollRect.top && msgRect.top < scrollRect.bottom) {
+      captureBodyToggleAnchor(messageId, 'expand');
+    } else {
+      stickToBottomRef.current = false;
+    }
+  };
+
+  const ensureFullMessageBodies = async (msg: ChatBubbleMessage) => {
+    if (loadingFullTextIds[msg.id]) return;
+    const needText = msg.text_truncated && fullTextById[msg.id] === undefined;
+    const needHTML = msg.html_truncated && fullHTMLById[msg.id] === undefined;
+    const needTransHTML =
+      msg.has_translated_html && !msg.translated_html && fullTransHTMLById[msg.id] === undefined;
+    if (!needText && !needHTML && !needTransHTML) return;
+
+    const originChat = activeChatIdentityRef.current;
+    setLoadingFullTextIds((prev) => ({ ...prev, [msg.id]: true }));
+    try {
+      const detail = await api.getMessage(msg.id, false);
+      if (
+        activeChatIdentityRef.current === originChat &&
+        expandedIdsRef.current[msg.id] &&
+        (detail.text_body || detail.html_body || detail.translated_html)
+      ) {
+        captureVisibleMessageExpandAnchor(msg.id);
+      }
+      if (detail.text_body) setFullTextById((prev) => ({ ...prev, [msg.id]: detail.text_body }));
+      if (detail.html_body) setFullHTMLById((prev) => ({ ...prev, [msg.id]: detail.html_body }));
+      if (detail.translated_html) {
+        setFullTransHTMLById((prev) => ({ ...prev, [msg.id]: detail.translated_html! }));
+      }
+    } catch {
+      // 保持已有内容展示
+    } finally {
+      setLoadingFullTextIds((prev) => ({ ...prev, [msg.id]: false }));
+    }
+  };
+
+  const handleToggleBubbleTranslate = async (msg: ChatBubbleMessage) => {
+    if (IS_LITE_EDITION) return;
+    if (translatedOpenIds[msg.id]) {
+      captureBodyToggleAnchor(msg.id, 'auto');
+      setTranslatedOpenIds((prev) => ({ ...prev, [msg.id]: false }));
+      return;
+    }
+
+    const effectiveMode: DefaultMailBodyMode = richModeOverrideIds[msg.id] || defaultBodyMode;
+    const wantsRichHTML = msg.has_html && effectiveMode !== 'plain';
+
+    if (
+      wantsRichHTML &&
+      msg.has_translated_html &&
+      !msg.translated_html &&
+      fullTransHTMLById[msg.id] === undefined
+    ) {
+      await ensureFullMessageBodies(msg);
+    }
+
+    const staleSameLang = false;
+    const hasReadyTranslation = Boolean(
+      !staleSameLang &&
+        (msg.translated_body || msg.translated_subject) &&
+        (!wantsRichHTML || msg.has_translated_html)
+    );
+    if (hasReadyTranslation) {
+      captureBodyToggleAnchor(msg.id, 'auto');
+      setTranslatedOpenIds((prev) => ({ ...prev, [msg.id]: true }));
+      return;
+    }
+
+    const originChat = activeChatIdentityRef.current;
+    stickToBottomRef.current = false;
+    setTranslatingIds((prev) => ({ ...prev, [msg.id]: true }));
+    setTranslateErrById((prev) => ({ ...prev, [msg.id]: '' }));
+    try {
+      const res = await api.translateMessage(msg.id, false);
+      if (activeChatIdentityRef.current === originChat) {
+        captureVisibleMessageExpandAnchor(msg.id);
+      }
+      onUpdateCachedTranslation(
+        msg.id,
+        res.translated_subject || '',
+        res.translated_body || '',
+        Boolean(res.has_translated_html),
+        res.translated_html
+      );
+      if (res.translated_html) {
+        setFullTransHTMLById((prev) => ({ ...prev, [msg.id]: res.translated_html! }));
+      }
+      setTranslatedOpenIds((prev) => ({ ...prev, [msg.id]: true }));
+    } catch (e: any) {
+      setTranslateErrById((prev) => ({
+        ...prev,
+        [msg.id]: e.message || tr('翻译失败', 'Translation failed'),
+      }));
+    } finally {
+      setTranslatingIds((prev) => ({ ...prev, [msg.id]: false }));
+    }
+  };
+
+  const handleExpandText = async (msg: ChatBubbleMessage, currentlyExpanded: boolean) => {
+    const nextExpanded = !currentlyExpanded;
+    captureBodyToggleAnchor(msg.id, nextExpanded ? 'expand' : 'collapse');
+    setExpandedIds((prev) => ({ ...prev, [msg.id]: nextExpanded }));
+    if (nextExpanded) await ensureFullMessageBodies(msg);
+  };
+
+  if (!activeChat) {
+    return (
+      <main className="flex-1 h-full tg-chat-wallpaper flex flex-col items-center justify-center px-6 pb-6 pt-[calc(1.5rem+env(safe-area-inset-top,0px))] select-none relative">
+        <div className="hidden md:block absolute inset-x-0 top-0 h-13.5 desktop-drag-region" />
+        {sidebarCollapsed && onExpandSidebar && (
+          <button
+            type="button"
+            onClick={onExpandSidebar}
+            title={
+              updateHint
+                ? `${tr('显示边栏', 'Show sidebar')} · ${updateHint}`
+                : tr('显示边栏', 'Show sidebar')
+            }
+            aria-label={
+              updateHint
+                ? `${tr('显示边栏', 'Show sidebar')} · ${updateHint}`
+                : tr('显示边栏', 'Show sidebar')
+            }
+            className="hidden md:flex w-7.5 h-7.5 rounded-full tg-mac-icon-btn items-center justify-center absolute left-4 top-3.5 desktop-tg-empty-expand z-10 cursor-pointer"
+          >
+            <PanelLeft className="w-3.5 h-3.5" />
+            {updateState.hasUpdate && (
+              <span
+                aria-hidden="true"
+                data-update-dot="1"
+                className="pointer-events-none absolute top-0 right-0 w-2 h-2 rounded-full bg-tg-accent dark:bg-tg-accent-soft ring-[1.5px] ring-white dark:ring-tg-canvas"
+              />
+            )}
+          </button>
+        )}
+
+        {(() => {
+          const emptyScopeId = sidebarAccountScopeId ?? accountScopeId;
+          const scopedAcc =
+            viewMode === 'sender' && emptyScopeId > 0
+              ? accounts.find((a) => a.id === emptyScopeId)
+              : undefined;
+          const emptyIcon =
+            viewMode === 'channel' ? (
+              <Radio className="w-5 h-5" />
+            ) : viewingArchived ? (
+              <Archive className="w-5 h-5" />
+            ) : activeCustomFolderName ? (
+              <Folder className="w-5 h-5" />
+            ) : (
+              <MessageSquare className="w-5 h-5" />
+            );
+          const emptyTitle =
+            viewMode === 'channel'
+              ? tr(
+                  '在左侧选择一个邮箱频道',
+                  'Select a mailbox channel on the left'
+                )
+              : viewingArchived
+              ? tr(
+                  '在左侧选择一个已归档会话',
+                  'Select an archived conversation on the left'
+                )
+              : activeCustomFolderName
+              ? tr(
+                  `在左侧选择「${activeCustomFolderName}」中的对话`,
+                  `Select a conversation in "${activeCustomFolderName}"`
+                )
+              : scopedAcc
+              ? tr(
+                  `在左侧选择「${scopedAcc.display_name || scopedAcc.email}」下的对话`,
+                  `Select a conversation in ${scopedAcc.display_name || scopedAcc.email}`
+                )
+              : tr(
+                  '在左侧选择一个联系人或订阅对话',
+                  'Select a conversation on the left to start reading'
+                );
+          const emptySubtitle =
+            viewMode === 'channel'
+              ? tr(
+                  `共 ${accounts.length} 个邮箱频道 · 按收件箱独立浏览邮件流 · Alt+↑/↓ 切换频道`,
+                  `${accounts.length} mailbox channels · Browse per-inbox feed · Alt+↑/↓ Switch Channel`
+                )
+              : tr(
+                  '⌘K 聚光灯全文检索 · Alt+↑/↓ 快速切换对话 · Alt+I 联系人信息侧栏',
+                  '⌘K Spotlight Search · Alt+↑/↓ Switch Chat · Alt+I Contact Info'
+                );
+
+          return (
+            <>
+              <div className="w-12 h-12 rounded-2xl bg-[#f6f6f8] dark:bg-tg-bubble-in border border-black/[0.06] dark:border-white/[0.08] flex items-center justify-center text-tg-accent dark:text-tg-accent-soft mb-3">
+                {emptyIcon}
+              </div>
+              <div className="text-[14px] font-semibold text-[#1d1d1f] dark:text-tg-text text-center">
+                {emptyTitle}
+              </div>
+              <div className="mt-1.5 text-xs text-[#86868b] dark:text-tg-subtle text-center">
+                {emptySubtitle}
+              </div>
+            </>
+          );
+        })()}
+      </main>
+    );
+  }
+
+  const headerMeta = resolveStreamHeaderMeta({
+    activeChat,
+    viewMode,
+    currentSenderThread,
+    accounts,
+    accountScopeId,
+    orderedMessages,
+    total,
+    tr,
+  });
+
+  const activeUnreadBanner =
+    unreadBanner && unreadBanner.chatKey === chatIdentity ? unreadBanner : null;
+
+  const jumpToFirstUnread = () => {
+    if (!activeUnreadBanner) return;
+    stickToBottomRef.current = false;
+    document
+      .getElementById(`tg-msg-${activeUnreadBanner.firstUnreadId}`)
+      ?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  };
+
+  const isOfficialFeedbackChat =
+    activeChat.kind === 'sender' &&
+    isOfficialFeedbackEmail(activeChat.senderAddress || activeChat.senderKey);
+
+  const feedbackQuickTopics = [
+    {
+      key: 'bug',
+      icon: Bug,
+      label: tr('报个 Bug', 'Report Bug'),
+      prefix: tr('[Bug] ', '[Bug] '),
+    },
+    {
+      key: 'idea',
+      icon: Lightbulb,
+      label: tr('功能建议', 'Suggestion'),
+      prefix: tr('[建议] ', '[Idea] '),
+    },
+    {
+      key: 'help',
+      icon: HelpCircle,
+      label: tr('配号 / 使用咨询', 'Setup / Help'),
+      prefix: tr('[咨询] ', '[Question] '),
+    },
+  ];
+
+  const renderOfficialFeedbackCard = (compact: boolean) => (
+    <div
+      className={`${
+        compact ? 'mb-1' : 'my-6 max-w-lg mx-auto'
+      } rounded-[16px] bg-white/95 dark:bg-tg-bubble-in border border-black/[0.07] dark:border-white/[0.09] px-4 py-3.5 shadow-2xs`}
+    >
+      <div className="flex items-start gap-3">
+        <div className="relative shrink-0 mt-0.5">
+          <SenderAvatar
+            address={OFFICIAL_FEEDBACK_EMAIL}
+            name="MailLite"
+            sizeClass="w-9 h-9"
+            roundedClass="rounded-full"
+          />
+          <span
+            aria-hidden="true"
+            className="absolute -bottom-0.5 -right-0.5 w-3.5 h-3.5 rounded-full bg-tg-accent border-[1.5px] border-white dark:border-tg-bubble-in text-white flex items-center justify-center"
+          >
+            <Check className="w-2 h-2 stroke-[3]" />
+          </span>
+        </div>
+
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-[13.5px] font-semibold text-[#1d1d1f] dark:text-tg-text">
+              {getOfficialFeedbackBotName(tr)}
+            </span>
+            <span className="px-1.5 py-[0.5px] rounded-[4px] bg-tg-accent/14 text-tg-accent-ink dark:bg-tg-accent/25 dark:text-tg-accent-soft text-[9.5px] font-bold tracking-wider uppercase">
+              BOT
+            </span>
+            <span className="text-[11px] font-mono text-[#86868b] dark:text-tg-subtle">
+              {OFFICIAL_FEEDBACK_BOT_HANDLE} · {OFFICIAL_FEEDBACK_EMAIL}
+            </span>
+          </div>
+          <p className="mt-1 text-[12px] leading-relaxed text-[#6e6e73] dark:text-tg-muted">
+            {IS_LITE_EDITION
+              ? tr(
+                  'Lite 纯收件版不包含任何发信模块。你可以通过系统邮件客户端发信至官方邮箱，开发者回复后将自动同步回当前对话。',
+                  'Lite edition is receive-only. Send feedback via your system mail app; official replies will appear right here.'
+                )
+              : tr(
+                  '纯标准邮件直连开发者，无任何第三方数据上报。点选下方标签或在底部直接输入（支持 ⌘V 粘贴截图），官方回信将实时推送至此。',
+                  'Direct standard email to the developer with zero third-party telemetry. Pick a topic below or type directly (⌘V to paste screenshots).'
+                )}
+          </p>
+
+          {IS_LITE_EDITION ? (
+            <div className="mt-2.5 flex flex-wrap items-center gap-2">
+              <FeedbackVersionPicker
+                selection={liteFeedbackVersion.selection}
+                detected={liteFeedbackVersion.detected}
+                versionOptions={liteFeedbackVersion.versionOptions}
+                onChange={liteFeedbackVersion.setSelection}
+                onReset={liteFeedbackVersion.resetToDetected}
+                placement="bottom"
+                align="left"
+                size="sm"
+              />
+              <button
+                type="button"
+                onClick={() =>
+                  handleCopyTextWithKey(
+                    OFFICIAL_FEEDBACK_EMAIL,
+                    'official-feedback-addr'
+                  )
+                }
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-black/[0.05] hover:bg-black/[0.09] dark:bg-white/[0.08] dark:hover:bg-white/[0.14] text-[11.5px] font-medium text-[#1d1d1f] dark:text-tg-text transition-colors cursor-pointer"
+              >
+                {copiedId === 'official-feedback-addr' ? (
+                  <Check className="w-3 h-3 text-emerald-500" />
+                ) : (
+                  <Copy className="w-3 h-3 text-[#6e6e73] dark:text-tg-muted" />
+                )}
+                <span>
+                  {copiedId === 'official-feedback-addr'
+                    ? tr('已复制官方邮箱', 'Copied address')
+                    : tr(`复制 ${OFFICIAL_FEEDBACK_EMAIL}`, `Copy ${OFFICIAL_FEEDBACK_EMAIL}`)}
+                </span>
+              </button>
+              <a
+                href={buildOfficialFeedbackMailto(
+                  tr('[MailLite 反馈]', '[MailLite Feedback]'),
+                  liteFeedbackVersion.selection,
+                  tr
+                )}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-tg-accent/12 hover:bg-tg-accent/20 text-tg-accent-ink dark:text-tg-accent-soft text-[11.5px] font-medium transition-colors"
+              >
+                <ExternalLink className="w-3 h-3" />
+                <span>{tr('调用系统邮件写信', 'Open System Mail')}</span>
+              </a>
+            </div>
+          ) : (
+            <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+              {feedbackQuickTopics.map((item) => {
+                const Icon = item.icon;
+                return (
+                  <button
+                    key={item.key}
+                    type="button"
+                    onClick={() =>
+                      setPresetSubjectRequest({
+                        text: item.prefix,
+                        nonce: Date.now(),
+                      })
+                    }
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-black/[0.045] hover:bg-tg-accent/14 dark:bg-white/[0.07] dark:hover:bg-tg-accent/22 text-[11.5px] font-medium text-[#3a3a3c] hover:text-tg-accent-ink dark:text-tg-text dark:hover:text-tg-accent-soft border border-black/[0.06] dark:border-white/[0.08] transition-colors cursor-pointer"
+                  >
+                    <Icon className="w-3 h-3 opacity-80" />
+                    <span>{item.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+  const showWaitingCard =
+    activeChat.kind === 'sender' &&
+    !headerMeta.isFeedSender &&
+    !chatSearch.trim() &&
+    waitingData.items.length > 0 &&
+    waitingDoneMap[activeChat.senderKey] !== waitingData.latestInboundId;
+
+  const linkedAccountIds =
+    activeChat.kind === 'sender'
+      ? collectThreadAccountIds(
+          currentSenderThread?.account_ids,
+          orderedMessages.map((m) => m.account_id)
+        )
+      : [];
+
+  return (
+    <main
+      onTouchStart={(e) => {
+        const t = e.touches[0];
+        edgeSwipeRef.current = t.clientX <= 32 ? { x: t.clientX, y: t.clientY } : null;
+      }}
+      onTouchEnd={(e) => {
+        const start = edgeSwipeRef.current;
+        edgeSwipeRef.current = null;
+        if (!start) return;
+        const end = e.changedTouches[0];
+        if (end.clientX - start.x > 68 && Math.abs(end.clientY - start.y) < 42) onBackMobile();
+      }}
+      className="flex-1 min-w-0 min-h-0 overflow-hidden h-full flex flex-col relative tg-chat-wallpaper safe-area-top"
+    >
+      <TelegramStreamHeader
+        activeChat={activeChat} viewMode={viewMode} meta={headerMeta} currentSenderThread={currentSenderThread}
+        accounts={accounts} accountScopeId={accountScopeId} linkedAccountIds={linkedAccountIds} latestOTPMessage={latestOTPMessage}
+        copiedId={copiedId} chatDisplayMode={chatDisplayMode} defaultBodyMode={defaultBodyMode}
+        allowRemoteImages={allowRemoteImages} attachmentThumbHeight={attachmentThumbHeight}
+        searchBarOpen={searchBarOpen} chatSearch={chatSearch}
+        inspectorOpen={inspectorOpen} sidebarCollapsed={sidebarCollapsed}
+        activeUnreadBanner={activeUnreadBanner}
+        showUnreadJumpBar={Boolean(activeUnreadBanner && activeUnreadBanner.count > 1)}
+        onBackMobile={onBackMobile} onExpandSidebar={onExpandSidebar}
+        onOpenPalette={onOpenPalette} onToggleInspector={onToggleInspector}
+        onChangeAccountScope={onChangeAccountScope}
+        onCopyHeaderOTP={(code) => handleCopyTextWithKey(code, 'header')}
+        onChangeChatDisplayMode={onChangeChatDisplayMode}
+        onChangeDefaultBodyMode={(mode) => { setRichModeOverrideIds({}); setDefaultBodyMode(mode); }}
+        onToggleAllowRemoteImages={() => setAllowRemoteImages(!allowRemoteImages)}
+        onChangeAttachmentThumbHeight={setAttachmentThumbHeight}
+        onToggleSearchBar={() => {
+          if (searchBarOpen && chatSearch) onChatSearchChange('');
+          setSearchBarOpen((v) => !v);
+        }}
+        onCloseSearchBar={() => { onChatSearchChange(''); setSearchBarOpen(false); }}
+        onChatSearchChange={onChatSearchChange} onMarkChatAllRead={onMarkChatAllRead}
+        onSyncAccount={onSyncAccount} onEditAccount={onEditAccount} onJumpToFirstUnread={jumpToFirstUnread}
+      />
+
+      {headerMeta.isOTPBot && (
+        <TelegramHeaderPinnedBar
+          otpSummary={otpBotSummary}
+          freshItems={freshPinnedCandidates}
+          activeIndex={pinCycleIdx}
+          onCyclePin={handleCycleFreshPin}
+          onOpenMyBots={() => void handleSendBotCommand('/mybots')}
+        />
+      )}
+
+      {botToast && (
+        <div
+          className={`absolute ${
+            headerMeta.isOTPBot ? 'top-26' : 'top-16'
+          } left-1/2 -translate-x-1/2 z-30 px-3.5 py-1.5 rounded-full bg-[#18181b]/92 dark:bg-tg-elevated/95 backdrop-blur-md border border-white/12 text-white text-xs font-medium shadow-lg pointer-events-none`}
+        >
+          {botToast}
+        </div>
+      )}
+
+      {/* 对话正序滚动主视口（纯净无壁纸画布，禁用原生 overflow-anchor 由 DOM 锚点精确接管零跳动历史拼接） */}
+      <div
+        ref={scrollRef}
+        onScroll={handleScroll}
+        onWheel={(e) => {
+          if (e.deltaY < -1) {
+            userUpIntentUntilRef.current = Date.now() + 360;
+            stickToBottomRef.current = false;
+            const el = scrollRef.current;
+            if (
+              e.deltaY < -8 &&
+              el &&
+              el.clientHeight > 0 &&
+              el.scrollTop <= 24 &&
+              settledStreamKeyRef.current === streamKey &&
+              streamReady &&
+              canLoadOlder &&
+              !loading &&
+              !loadingOlder &&
+              !loadOlderFailed
+            ) {
+              triggerLoadOlder(false);
+            }
+          }
+        }}
+        onTouchStart={(e) => {
+          touchScrollYRef.current = e.touches[0]?.clientY ?? null;
+        }}
+        onTouchMove={(e) => {
+          const prevY = touchScrollYRef.current;
+          const curY = e.touches[0]?.clientY;
+          if (prevY !== null && curY !== undefined) {
+            if (curY - prevY > 3) {
+              userUpIntentUntilRef.current = Date.now() + 360;
+              stickToBottomRef.current = false;
+              const el = scrollRef.current;
+              if (
+                curY - prevY > 12 &&
+                el &&
+                el.clientHeight > 0 &&
+                el.scrollTop <= 24 &&
+                settledStreamKeyRef.current === streamKey &&
+                streamReady &&
+                canLoadOlder &&
+                !loading &&
+                !loadingOlder &&
+                !loadOlderFailed
+              ) {
+                triggerLoadOlder(false);
+              }
+            }
+            touchScrollYRef.current = curY;
+          }
+        }}
+        onKeyDown={(e) => {
+          if (e.key === 'ArrowUp' || e.key === 'PageUp' || e.key === 'Home') {
+            userUpIntentUntilRef.current = Date.now() + 360;
+            stickToBottomRef.current = false;
+          }
+        }}
+        style={{
+          paddingBottom: `${floatingDockHeight + 14}px`,
+          scrollPaddingBottom: `${floatingDockHeight + 20}px`,
+        }}
+        className="flex-1 min-h-0 overflow-y-auto [overflow-anchor:none] px-3.5 sm:px-6 lg:px-8 pt-4 desktop-no-drag"
+      >
+        <div ref={contentRef} className="max-w-[812px] mx-auto space-y-3.5">
+          {canLoadOlder && (
+            <div className="flex justify-center pb-1 min-h-[34px]">
+              <button
+                type="button"
+                disabled={loadingOlder}
+                onClick={handleClickLoadOlder}
+                className={`inline-flex items-center gap-1.5 px-4 py-1.5 rounded-full border text-xs font-medium transition-colors tabular-nums ${
+                  loadingOlder
+                    ? 'bg-[#f6f6f8] dark:bg-tg-bubble-in text-[#86868b] dark:text-tg-subtle border-black/[0.06] dark:border-white/[0.08] cursor-default'
+                    : loadOlderFailed
+                    ? 'bg-amber-50/90 hover:bg-amber-100/80 dark:bg-amber-950/35 dark:hover:bg-amber-950/55 text-amber-700 dark:text-amber-300 border-amber-300/80 dark:border-amber-500/35 cursor-pointer'
+                    : 'bg-[#f6f6f8] hover:bg-black/[0.07] dark:bg-tg-bubble-in dark:hover:bg-tg-hover text-[#3a3a3c] dark:text-tg-text border-black/[0.07] dark:border-white/[0.09] cursor-pointer'
+                }`}
+              >
+                {loadingOlder ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                ) : (
+                  <ArrowUp className="w-3.5 h-3.5 shrink-0" />
+                )}
+                <span>
+                  {loadingOlder
+                    ? tr(
+                        `正在加载更早邮件... (${orderedMessages.length} / ${total})`,
+                        `Loading older messages... (${orderedMessages.length} / ${total})`
+                      )
+                    : loadOlderFailed
+                    ? tr(
+                        `加载失败，点击重试 (${orderedMessages.length} / ${total})`,
+                        `Load failed, tap to retry (${orderedMessages.length} / ${total})`
+                      )
+                    : tr(
+                        `加载更早历史消息（已显示 ${orderedMessages.length} / ${total}）`,
+                        `Load older messages (${orderedMessages.length} of ${total})`
+                      )}
+                </span>
+              </button>
+            </div>
+          )}
+
+          {!loading &&
+            headerMeta.isOTPBot &&
+            !chatSearch.trim() && (
+              <TelegramBotInfoWelcomeCard
+                onTriggerCommand={(cmd) => void handleSendBotCommand(cmd)}
+              />
+            )}
+
+          {!loading &&
+            orderedMessages.length > 0 &&
+            isOfficialFeedbackChat &&
+            !chatSearch.trim() &&
+            renderOfficialFeedbackCard(true)}
+          {loading && orderedMessages.length === 0 ? (
+            <div className="py-12 space-y-3.5 max-w-md mx-auto">
+              {[1, 2, 3].map((k) => (
+                <div
+                  key={k}
+                  className={`h-20 rounded-[18px] bg-[#eeeef1] dark:bg-tg-bubble-in animate-pulse ${
+                    k === 2 ? 'ml-auto w-3/4' : 'w-4/5'
+                  }`}
+                />
+              ))}
+            </div>
+          ) : orderedMessages.length === 0 ? (
+            isOfficialFeedbackChat && !chatSearch.trim() ? (
+              renderOfficialFeedbackCard(false)
+            ) : headerMeta.isOTPBot && botEntries.length > 0 ? null : (
+              <div className="py-10 flex justify-center">
+                <div className="px-5 py-3 rounded-2xl bg-[#f6f6f8] dark:bg-tg-bubble-in text-[#6e6e73] dark:text-tg-muted border border-black/[0.06] dark:border-white/[0.08] text-xs">
+                  {headerMeta.isOTPBot
+                    ? tr(
+                        '当前筛选条件下暂无验证码邮件 · 可在下方输入 /newbot 创建零正文 Agent 子 Bot',
+                        'No matching OTP messages · Send /newbot below to create a zero-content sub-bot'
+                      )
+                    : tr('当前会话暂无邮件消息', 'No messages in this chat yet')}
+                </div>
+              </div>
+            )
+          ) : (
+            orderedMessages.map((msg, idx) => {
+              const prevMsg = idx > 0 ? orderedMessages[idx - 1] : null;
+              const showDateDivider =
+                !prevMsg || getDayKey(prevMsg.received_at) !== getDayKey(msg.received_at);
+              const showUnreadDivider =
+                activeUnreadBanner && activeUnreadBanner.firstUnreadId === msg.id;
+
+              const isOutbound = msg.direction === 'outbound';
+              const showSenderHeader =
+                !isOutbound && (activeChat.kind === 'channel' || activeChat.kind === 'otp_bot');
+              const showRecipientHeader = isOutbound && activeChat.kind !== 'sender';
+
+              const isTranslatedOpen = Boolean(translatedOpenIds[msg.id]);
+              const transErr = translateErrById[msg.id];
+              const expanded = Boolean(expandedIds[msg.id]);
+
+              const bodyState = resolveMessageBodyState({
+                msg,
+                defaultBodyMode,
+                overrideMode: richModeOverrideIds[msg.id],
+                isTranslatedOpen,
+                expanded,
+                fullText: fullTextById[msg.id],
+                fullHTML: fullHTMLById[msg.id],
+                fullTransHTML: fullTransHTMLById[msg.id],
+              });
+              const visibleAttachments = filterVisibleMessageAttachments(msg.attachments);
+              const hasBubbleBodySection = Boolean(
+                bodyState.showNativeRich ||
+                  bodyState.displayedText ||
+                  bodyState.isLongText ||
+                  bodyState.hasRichExtras ||
+                  transErr
+              );
+
+              const curTopic = normalizeSubjectTopic(msg.subject);
+              const prevTopic = prevMsg ? normalizeSubjectTopic(prevMsg.subject) : '';
+              const replyTarget = resolveBubbleReplyTarget(msg, replyLookupIndex);
+              const isRepeatedSubject =
+                chatDisplayMode === 'bubble' &&
+                activeChat.kind === 'sender' &&
+                hasBubbleBodySection &&
+                Boolean(curTopic) &&
+                curTopic === prevTopic &&
+                !isTranslatedOpen;
+
+              const bubbleShellState = resolveBubbleTextShellState({
+                isOutbound,
+                subject: isTranslatedOpen && msg.translated_subject ? msg.translated_subject : msg.subject,
+                isRepeatedSubject,
+                showNativeRich: bodyState.showNativeRich,
+                displayedText: bodyState.displayedText,
+                isLongText: bodyState.isLongText,
+                transErr,
+                otpCode: msg.otp_code,
+                hasSmartActionLink: Boolean(bodyState.smartActionLink),
+                hideInlineOTPActions: !isOutbound && headerMeta.isOTPBot,
+                hasExternalAttachments: visibleAttachments.length > 0,
+              });
+              const showTextBubble =
+                bubbleShellState.showTextBubble || Boolean(replyTarget);
+              const showSubjectDivider =
+                bubbleShellState.showSubjectDivider || Boolean(replyTarget);
+
+              const remoteTrackerCount =
+                !isOutbound && !allowRemoteImages
+                  ? countRemoteImagesInHTML(fullHTMLById[msg.id] || msg.html_body)
+                  : 0;
+
+              const accountBadgeNode =
+                !isOutbound && accounts.length > 1 && activeChat.kind !== 'channel' ? (
+                  <TelegramMessageAccountBadge
+                    msg={msg}
+                    copied={copiedId === `acc:${msg.id}`}
+                    onCopy={() => handleCopyTextWithKey(msg.account_email, `acc:${msg.id}`)}
+                  />
+                ) : null;
+
+              const hasModeOverride =
+                richModeOverrideIds[msg.id] !== undefined &&
+                richModeOverrideIds[msg.id] !== defaultBodyMode;
+
+              const changeModeOverride = (mode: DefaultMailBodyMode) =>
+                changeMessageBodyMode(msg, mode);
+
+              const openMenuAtPoint = (
+                anchorX: number,
+                anchorY: number,
+                nativeEv: Event | null,
+                msgRootEl: HTMLElement | null
+              ) => {
+                const { selectedText, linkHref } = extractBubbleSelectionAndLink(
+                  nativeEv,
+                  msgRootEl
+                );
+                setBubbleCtxMenu({
+                  anchorX,
+                  anchorY,
+                  msg,
+                  isOutbound,
+                  replyTargetId: replyTarget?.id,
+                  effectiveBodyMode: bodyState.effectiveBodyMode,
+                  rawBody: bodyState.rawBody,
+                  selectedText,
+                  linkHref,
+                });
+              };
+
+              const handleBubbleContextMenu = (e: React.MouseEvent<HTMLElement>) => {
+                if (
+                  e.shiftKey ||
+                  isEditableContextMenuTarget(
+                    e.target,
+                    e.nativeEvent?.composedPath?.()
+                  )
+                ) {
+                  return;
+                }
+                e.preventDefault();
+                e.stopPropagation();
+                openMenuAtPoint(
+                  e.clientX,
+                  e.clientY,
+                  e.nativeEvent,
+                  e.currentTarget
+                );
+              };
+
+              const handleOpenMenuFromButton = (
+                e: React.MouseEvent<HTMLButtonElement>
+              ) => {
+                e.preventDefault();
+                e.stopPropagation();
+                const rect = e.currentTarget.getBoundingClientRect();
+                openMenuAtPoint(rect.left, rect.bottom + 4, null, null);
+              };
+
+              const handleBubblePointerDown = (
+                e: React.PointerEvent<HTMLElement>
+              ) => {
+                if (
+                  e.pointerType !== 'touch' ||
+                  isEditableContextMenuTarget(
+                    e.target,
+                    e.nativeEvent?.composedPath?.()
+                  )
+                ) {
+                  return;
+                }
+                cancelTouchLongPress();
+                const startX = e.clientX;
+                const startY = e.clientY;
+                const targetEl = e.currentTarget;
+                longPressStartRef.current = { x: startX, y: startY };
+                longPressTimerRef.current = setTimeout(() => {
+                  longPressTimerRef.current = null;
+                  longPressStartRef.current = null;
+                  const existingSel =
+                    typeof window !== 'undefined'
+                      ? window.getSelection()?.toString().trim()
+                      : '';
+                  if (existingSel) return;
+                  openMenuAtPoint(startX, startY, null, targetEl);
+                }, 460);
+              };
+
+              const handleBubblePointerMove = (
+                e: React.PointerEvent<HTMLElement>
+              ) => {
+                if (e.pointerType !== 'touch' || !longPressStartRef.current) return;
+                const dx = e.clientX - longPressStartRef.current.x;
+                const dy = e.clientY - longPressStartRef.current.y;
+                if (Math.hypot(dx, dy) > 10) {
+                  cancelTouchLongPress();
+                }
+              };
+
+              const peerLabel =
+                activeChat.kind === 'sender'
+                  ? headerMeta.headerTitle
+                  : msg.to_address || tr('收件人', 'Recipient');
+
+              const resolvedSenderName = resolveOfficialFeedbackDisplayName(
+                msg.from_name,
+                msg.from_address,
+                tr
+              );
+              const isOfficialSender =
+                isOfficialFeedbackEmail(msg.from_address) ||
+                isOfficialFeedbackEmail(msg.from_name);
+              const isOfficialOutbound = isOfficialFeedbackOutbound(
+                msg.account_email,
+                msg.from_address
+              );
+
+              const avatarSeed = isOutbound
+                ? msg.account_email || 'me'
+                : msg.from_address || msg.sender_key;
+              const avatarInitials = isOutbound
+                ? getAvatarInitials(msg.account_name || msg.account_email || tr('我', 'Me'), msg.account_email)
+                : getAvatarInitials(resolvedSenderName || headerMeta.headerTitle, msg.from_address);
+
+              const isFocusedHighlight = highlightedMsgId === msg.id;
+              const isMenuActive = bubbleCtxMenu?.msg.id === msg.id;
+              const focusRingClass = isFocusedHighlight
+                ? ' ring-2 ring-tg-accent ring-offset-2 ring-offset-white dark:ring-offset-tg-canvas shadow-[0_0_20px_rgba(36,129,204,0.28)]'
+                : isMenuActive
+                ? ' ring-1 ring-tg-accent/45 dark:ring-tg-accent-soft/55'
+                : '';
+
+              return (
+                <div key={msg.id} id={`tg-msg-${msg.id}`}>
+                  {showDateDivider && (
+                    <div className="flex justify-center my-3 select-none">
+                      <span className="text-[11.5px] font-medium text-[#86868b] dark:text-tg-subtle">
+                        {formatTGDatePill(msg.received_at)}
+                      </span>
+                    </div>
+                  )}
+
+                  {showUnreadDivider && <TelegramUnreadDivider count={activeUnreadBanner.count} />}
+
+                  {chatDisplayMode === 'card' ? (
+                    <div
+                      onContextMenu={handleBubbleContextMenu}
+                      onPointerDown={handleBubblePointerDown}
+                      onPointerMove={handleBubblePointerMove}
+                      onPointerUp={cancelTouchLongPress}
+                      onPointerCancel={cancelTouchLongPress}
+                      className={`group/msg relative w-full rounded-[18px] bg-[#f8f8fa] dark:bg-tg-bubble-in border border-black/[0.07] dark:border-white/[0.08] p-4 transition-all duration-300${focusRingClass}`}
+                    >
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          {isOutbound ? (
+                            isOfficialOutbound ? (
+                              <SenderAvatar
+                                address={msg.account_email || msg.from_address || OFFICIAL_FEEDBACK_EMAIL}
+                                name="MailLite"
+                                sizeClass="w-9 h-9 shadow-2xs"
+                                roundedClass="rounded-full"
+                              />
+                            ) : (
+                              <div
+                                className={`w-9 h-9 rounded-full bg-gradient-to-br ${getAvatarGradient(
+                                  avatarSeed
+                                )} text-white font-bold text-xs flex items-center justify-center shrink-0`}
+                              >
+                                {avatarInitials}
+                              </div>
+                            )
+                          ) : (
+                            <SenderAvatar
+                              address={msg.from_address || avatarSeed}
+                              name={isOfficialSender ? 'MailLite' : msg.from_name}
+                              sizeClass="w-9 h-9"
+                              roundedClass={headerMeta.isFeedSender ? 'rounded-[9px]' : 'rounded-full'}
+                              tgFallback={
+                                <div
+                                  className={`w-9 h-9 ${
+                                    headerMeta.isFeedSender ? 'rounded-[9px]' : 'rounded-full'
+                                  } bg-gradient-to-br ${getAvatarGradient(
+                                    avatarSeed
+                                  )} text-white font-bold text-xs flex items-center justify-center shrink-0`}
+                                >
+                                  {avatarInitials}
+                                </div>
+                              }
+                            />
+                          )}
+                          <div className="min-w-0">
+                            <div className="text-[15px] font-bold text-[#1d1d1f] dark:text-tg-text break-words leading-snug">
+                              {isTranslatedOpen && msg.translated_subject
+                                ? msg.translated_subject
+                                : msg.subject || tr('（无主题）', '(No subject)')}
+                            </div>
+                            <div
+                              data-allhub-outbound-account={isOutbound ? msg.account_email : undefined}
+                              className="text-[11.5px] text-[#86868b] dark:text-tg-muted truncate mt-0.5"
+                            >
+                              {isOutbound
+                                ? activeChat.kind === 'sender'
+                                  ? `${
+                                      msg.account_name
+                                        ? `${msg.account_name} <${msg.account_email}>`
+                                        : msg.account_email
+                                    } · ${tr('已发送', 'Sent')}`
+                                  : `${tr('发给', 'To')} ${peerLabel} (${msg.account_email})`
+                                : `${resolvedSenderName || msg.from_address}${
+                                    resolvedSenderName &&
+                                    msg.from_address &&
+                                    resolvedSenderName !== msg.from_address
+                                      ? ` <${msg.from_address}>`
+                                      : ''
+                                  }`}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {accountBadgeNode}
+                          {msg.is_starred && (
+                            <Star className="w-3.5 h-3.5 fill-amber-400 text-amber-400 shrink-0" />
+                          )}
+                          <span className="text-[11px] text-[#86868b] dark:text-tg-subtle tabular-nums">
+                            {formatTGBubbleTime(msg.received_at)}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={handleOpenMenuFromButton}
+                            title={tr('消息操作（也可直接右键卡片）', 'Message actions (or right-click card)')}
+                            className="p-1 rounded-lg text-[#8e8e93] hover:text-[#1d1d1f] hover:bg-black/[0.06] dark:text-tg-subtle dark:hover:text-white dark:hover:bg-white/[0.08] transition-colors cursor-pointer"
+                          >
+                            <MoreHorizontal className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+
+                      {replyTarget && (
+                        <TelegramBubbleReplyQuote
+                          target={replyTarget}
+                          variant="card"
+                          showAccountTag={accounts.length > 1}
+                          onJumpToMessage={handleJumpToMessage}
+                        />
+                      )}
+
+                      <TelegramMessageBody
+                        variant="card"
+                        isOutbound={isOutbound}
+                        msg={msg}
+                        bodyState={bodyState}
+                        expanded={expanded}
+                        hasCachedFullHTML={fullHTMLById[msg.id] !== undefined}
+                        loadingFullContent={Boolean(loadingFullTextIds[msg.id])}
+                        resolvedTheme={resolvedTheme}
+                        allowRemoteImages={allowRemoteImages}
+                        transErr={transErr}
+                        copiedId={copiedId}
+                        onToggleExpand={() => handleExpandText(msg, expanded)}
+                        onContentResize={handleRichContentResize}
+                        onCopyTextWithKey={handleCopyTextWithKey}
+                        onChangeModeOverride={changeModeOverride}
+                        onOpenHTMLModal={() => onOpenHTMLModal(msg)}
+                        onPreviewAttachment={(att) =>
+                          setPreviewTarget({
+                            messageId: msg.id,
+                            attachment: att,
+                            attachments: visibleAttachments,
+                          })
+                        }
+                      />
+                    </div>
+                  ) : isOutbound ? (
+                    /* 对标 zcode + ChatInbox 发件气泡：上方独立右对齐附件/媒体卡片 + 下方柔和蓝底文字气泡 + 右侧贴底个人小头像 */
+                    <div className="group/msg flex flex-col items-end">
+                      {showRecipientHeader && (
+                        <div className="mb-1 pr-9 flex items-center gap-1.5 text-[11px] text-[#86868b] dark:text-tg-subtle">
+                          <span data-allhub-outbound-account={msg.account_email} className="truncate">
+                            {tr(`发给 ${peerLabel}`, `To ${peerLabel}`)}
+                          </span>
+                        </div>
+                      )}
+
+                      <div className="flex items-end justify-end gap-2 max-w-full">
+                        <div className="flex flex-col items-end min-w-0 max-w-full">
+                          {showTextBubble && (
+                            <div
+                              onContextMenu={handleBubbleContextMenu}
+                              onPointerDown={handleBubblePointerDown}
+                              onPointerMove={handleBubblePointerMove}
+                              onPointerUp={cancelTouchLongPress}
+                              onPointerCancel={cancelTouchLongPress}
+                              className={`relative w-fit ${
+                                bodyState.showNativeRich
+                                  ? 'min-w-[256px] sm:min-w-[360px] max-w-[88vw] sm:max-w-[648px] md:max-w-[688px]'
+                                  : 'max-w-[85vw] sm:max-w-[540px]'
+                              } rounded-[18px] bg-tg-bubble-out-light dark:bg-tg-bubble-out px-4 py-2.5 transition-all duration-300${focusRingClass}`}
+                            >
+                              {bubbleShellState.showSubjectHeader && (
+                                <div
+                                  className={`flex items-center justify-between gap-2 ${
+                                    showSubjectDivider
+                                      ? 'mb-1.5 pb-1.5 border-b border-[#14263b]/10 dark:border-white/12'
+                                      : ''
+                                  }`}
+                                >
+                                  <div className="flex items-center gap-1.5 min-w-0">
+                                    <Mail className="w-3.5 h-3.5 text-tg-accent-ink dark:text-tg-accent-soft shrink-0" />
+                                    <span className="text-[14.5px] font-semibold text-[#14263b] dark:text-white leading-snug break-words">
+                                      {isTranslatedOpen && msg.translated_subject
+                                        ? msg.translated_subject
+                                        : msg.subject}
+                                    </span>
+                                  </div>
+                                </div>
+                              )}
+
+                              {replyTarget && (
+                                <TelegramBubbleReplyQuote
+                                  target={replyTarget}
+                                  variant="bubble-out"
+                                  showAccountTag={accounts.length > 1}
+                                  onJumpToMessage={handleJumpToMessage}
+                                />
+                              )}
+
+                              <TelegramMessageBody
+                                variant="bubble"
+                                isOutbound={true}
+                                msg={msg}
+                                bodyState={bodyState}
+                                expanded={expanded}
+                                hasCachedFullHTML={fullHTMLById[msg.id] !== undefined}
+                                loadingFullContent={Boolean(loadingFullTextIds[msg.id])}
+                                resolvedTheme={resolvedTheme}
+                                allowRemoteImages={allowRemoteImages}
+                                transErr={transErr}
+                                copiedId={copiedId}
+                                hideAttachments={true}
+                                onToggleExpand={() => handleExpandText(msg, expanded)}
+                                onContentResize={handleRichContentResize}
+                                onCopyTextWithKey={handleCopyTextWithKey}
+                                onChangeModeOverride={changeModeOverride}
+                                onOpenHTMLModal={() => onOpenHTMLModal(msg)}
+                                onPreviewAttachment={(att) =>
+                                  setPreviewTarget({
+                                    messageId: msg.id,
+                                    attachment: att,
+                                    attachments: visibleAttachments,
+                                  })
+                                }
+                              />
+                            </div>
+                          )}
+
+                          {visibleAttachments.length > 0 && (
+                            <MessageAttachmentTray
+                              messageId={msg.id}
+                              attachments={visibleAttachments}
+                              variant="bubble-tray"
+                              align="end"
+                              className={`${
+                                showTextBubble ? 'mt-1' : ''
+                              } max-w-[85vw] sm:max-w-[540px]`}
+                              standaloneFocusClass={
+                                !showTextBubble ? focusRingClass : ''
+                              }
+                              onContentResize={handleRichContentResize}
+                              onPreviewAttachment={(att) =>
+                                setPreviewTarget({
+                                  messageId: msg.id,
+                                  attachment: att,
+                                  attachments: visibleAttachments,
+                                })
+                              }
+                              onContextMenu={handleBubbleContextMenu}
+                              onPointerDown={handleBubblePointerDown}
+                              onPointerMove={handleBubblePointerMove}
+                              onPointerUp={cancelTouchLongPress}
+                              onPointerCancel={cancelTouchLongPress}
+                            />
+                          )}
+                        </div>
+
+                        {isOfficialOutbound ? (
+                          <div
+                            title={
+                              msg.account_email
+                                ? tr(`发件邮箱: ${msg.account_email}`, `Sent from: ${msg.account_email}`)
+                                : undefined
+                            }
+                            className="shrink-0 mb-0.5"
+                          >
+                            <SenderAvatar
+                              address={msg.account_email || msg.from_address || OFFICIAL_FEEDBACK_EMAIL}
+                              name="MailLite"
+                              sizeClass="w-6.5 h-6.5 shadow-2xs"
+                              roundedClass="rounded-full"
+                            />
+                          </div>
+                        ) : (
+                          <div
+                            title={
+                              msg.account_email
+                                ? tr(`发件邮箱: ${msg.account_email}`, `Sent from: ${msg.account_email}`)
+                                : undefined
+                            }
+                            className={`w-6.5 h-6.5 rounded-full bg-gradient-to-br ${getAvatarGradient(
+                              avatarSeed
+                            )} text-white font-bold text-[10px] flex items-center justify-center shrink-0 mb-0.5 shadow-2xs`}
+                          >
+                            {avatarInitials}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="mt-1 pr-9 py-0.5 flex flex-wrap items-center gap-2 text-[11px] leading-normal text-[#86868b] dark:text-tg-subtle tabular-nums select-none">
+                        {msg.has_html && hasModeOverride && (
+                          <span className="inline-flex items-center gap-1.5">
+                            <TelegramBodyModeSwitcher
+                              variant="bubble"
+                              effectiveBodyMode={bodyState.effectiveBodyMode}
+                              onChangeMode={changeModeOverride}
+                              onOpenHTMLModal={() => onOpenHTMLModal(msg)}
+                            />
+                          </span>
+                        )}
+                        {isTranslatedOpen && (
+                          <button
+                            type="button"
+                            onClick={() => handleToggleBubbleTranslate(msg)}
+                            className="text-[10.5px] leading-[1.35] font-medium text-tg-accent-ink dark:text-tg-accent-soft hover:underline cursor-pointer"
+                          >
+                            {tr('已译 · 原文', 'Translated · Orig')}
+                          </button>
+                        )}
+                        {msg.is_starred && <Star className="w-3 h-3 fill-amber-400 text-amber-400" />}
+                        <span
+                          data-allhub-outbound-account={
+                            !showRecipientHeader ? msg.account_email : undefined
+                          }
+                          title={
+                            accounts.length > 1 && activeChat.kind === 'sender' && msg.account_email
+                              ? tr(`发件邮箱: ${msg.account_email}`, `Sent from: ${msg.account_email}`)
+                              : undefined
+                          }
+                        >
+                          {formatTGBubbleTime(msg.received_at)} · {tr('已发送', 'Sent')}
+                          {accounts.length > 1 && activeChat.kind === 'sender' && msg.account_email
+                            ? ` · ${msg.account_name || msg.account_email.split('@')[0]}`
+                            : ''}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={handleOpenMenuFromButton}
+                          className="md:hidden p-0.5 rounded text-[#8e8e93]"
+                        >
+                          <MoreHorizontal className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    /* 对标 ChatInbox 收件气泡：左下侧对方小头像 + 18px 柔灰圆角气泡 + 外侧左下方时间戳与追踪器防护微标 */
+                    <div className="group/msg flex flex-col items-start">
+                      {showSenderHeader && (
+                        <div className="mb-1 pl-9 flex flex-wrap items-center gap-1.5 text-[11px] font-semibold text-[#6e6e73] dark:text-tg-muted max-w-full">
+                          <span className="truncate">
+                            {isOfficialSender
+                              ? resolvedSenderName
+                              : msg.otp_platform ||
+                                resolvedSenderName ||
+                                tr('未知发件人', 'Unknown sender')}
+                          </span>
+                          {headerMeta.isOTPBot &&
+                            (() => {
+                              const effTTL =
+                                msg.otp_ttl_sec && msg.otp_ttl_sec > 0
+                                  ? msg.otp_ttl_sec
+                                  : 600;
+                              const recvMs = new Date(msg.received_at).getTime();
+                              const remSec = Number.isFinite(recvMs)
+                                ? effTTL - Math.max(0, Math.floor((nowUnixMs - recvMs) / 1000))
+                                : 0;
+                              const fresh = remSec > 0;
+                              const mins = Math.max(1, Math.ceil(remSec / 60));
+                              return (
+                                <>
+                                  <span
+                                    className={`px-1.5 py-0.2 rounded-full text-[10px] font-medium tabular-nums ${
+                                      fresh
+                                        ? 'bg-emerald-500/14 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300'
+                                        : 'bg-black/[0.05] text-[#8e8e93] dark:bg-white/[0.07] dark:text-tg-subtle'
+                                    }`}
+                                  >
+                                    {fresh
+                                      ? tr(`● 有效 · 约 ${mins}m`, `● Fresh · ~${mins}m`)
+                                      : tr('已过有效期', 'Expired')}
+                                  </span>
+                                  {msg.otp_consumed_by && (
+                                    <span className="px-1.5 py-0.2 rounded-full bg-indigo-500/14 text-indigo-700 dark:bg-indigo-500/22 dark:text-indigo-300 text-[10px] font-mono font-medium">
+                                      {tr(
+                                        `🤖 已由 @${msg.otp_consumed_by} 提取`,
+                                        `🤖 Claimed by @${msg.otp_consumed_by}`
+                                      )}
+                                    </span>
+                                  )}
+                                </>
+                              );
+                            })()}
+                        </div>
+                      )}
+
+                      <div className="flex items-end justify-start gap-2 max-w-full">
+                        <SenderAvatar
+                          address={msg.from_address || avatarSeed}
+                          name={isOfficialSender ? 'MailLite' : msg.from_name}
+                          sizeClass="w-6.5 h-6.5 mb-0.5 shadow-2xs"
+                          roundedClass={headerMeta.isFeedSender ? 'rounded-[7px]' : 'rounded-full'}
+                          tgFallback={
+                            <div
+                              className={`w-6.5 h-6.5 ${
+                                headerMeta.isFeedSender ? 'rounded-[7px]' : 'rounded-full'
+                              } bg-gradient-to-br ${getAvatarGradient(
+                                avatarSeed
+                              )} text-white font-bold text-[10px] flex items-center justify-center shrink-0`}
+                            >
+                              {avatarInitials}
+                            </div>
+                          }
+                        />
+
+                        <div className="flex flex-col items-start min-w-0 max-w-full">
+                          {showTextBubble && (
+                            <div
+                              onContextMenu={handleBubbleContextMenu}
+                              onPointerDown={handleBubblePointerDown}
+                              onPointerMove={handleBubblePointerMove}
+                              onPointerUp={cancelTouchLongPress}
+                              onPointerCancel={cancelTouchLongPress}
+                              className={`relative w-fit ${
+                                bodyState.showNativeRich
+                                  ? 'min-w-[256px] sm:min-w-[366px] max-w-[88vw] sm:max-w-[656px] md:max-w-[696px]'
+                                  : msg.otp_code || bodyState.smartActionLink
+                                  ? 'min-w-[250px] sm:min-w-[300px] max-w-[85vw] sm:max-w-[550px]'
+                                  : 'max-w-[85vw] sm:max-w-[550px]'
+                              } rounded-[18px] bg-tg-bubble-in-light dark:bg-tg-bubble-in px-4 py-2.5 transition-all duration-300${focusRingClass}`}
+                            >
+                              {bubbleShellState.showSubjectHeader && (
+                                <div
+                                  className={`flex items-center justify-between gap-2 ${
+                                    showSubjectDivider
+                                      ? 'mb-2 pb-1.5 border-b border-black/[0.07] dark:border-white/[0.09]'
+                                      : ''
+                                  }`}
+                                >
+                                  <div className="flex items-center gap-1.5 min-w-0">
+                                    <Mail className="w-3.5 h-3.5 text-[#6e6e73] dark:text-tg-muted shrink-0" />
+                                    <span className="text-[15px] font-bold text-[#1d1d1f] dark:text-tg-text leading-snug break-words">
+                                      {isTranslatedOpen && msg.translated_subject
+                                        ? msg.translated_subject
+                                        : msg.subject || tr('（无主题）', '(No subject)')}
+                                    </span>
+                                  </div>
+                                </div>
+                              )}
+
+                              {replyTarget && (
+                                <TelegramBubbleReplyQuote
+                                  target={replyTarget}
+                                  variant="bubble-in"
+                                  showAccountTag={accounts.length > 1}
+                                  onJumpToMessage={handleJumpToMessage}
+                                />
+                              )}
+
+                              <TelegramMessageBody
+                                variant="bubble"
+                                isOutbound={false}
+                                msg={msg}
+                                bodyState={bodyState}
+                                expanded={expanded}
+                                hasCachedFullHTML={fullHTMLById[msg.id] !== undefined}
+                                loadingFullContent={Boolean(loadingFullTextIds[msg.id])}
+                                resolvedTheme={resolvedTheme}
+                                allowRemoteImages={allowRemoteImages}
+                                transErr={transErr}
+                                copiedId={copiedId}
+                                hideInlineOTPActions={headerMeta.isOTPBot}
+                                hideAttachments={true}
+                                onToggleExpand={() => handleExpandText(msg, expanded)}
+                                onContentResize={handleRichContentResize}
+                                onCopyTextWithKey={handleCopyTextWithKey}
+                                onChangeModeOverride={changeModeOverride}
+                                onOpenHTMLModal={() => onOpenHTMLModal(msg)}
+                                onPreviewAttachment={(att) =>
+                                  setPreviewTarget({
+                                    messageId: msg.id,
+                                    attachment: att,
+                                    attachments: visibleAttachments,
+                                  })
+                                }
+                              />
+                            </div>
+                          )}
+
+                          {visibleAttachments.length > 0 && (
+                            <MessageAttachmentTray
+                              messageId={msg.id}
+                              attachments={visibleAttachments}
+                              variant="bubble-tray"
+                              align="start"
+                              className={`${
+                                showTextBubble ? 'mt-1' : ''
+                              } max-w-[85vw] sm:max-w-[550px]`}
+                              standaloneFocusClass={
+                                !showTextBubble ? focusRingClass : ''
+                              }
+                              onContentResize={handleRichContentResize}
+                              onPreviewAttachment={(att) =>
+                                setPreviewTarget({
+                                  messageId: msg.id,
+                                  attachment: att,
+                                  attachments: visibleAttachments,
+                                })
+                              }
+                              onContextMenu={handleBubbleContextMenu}
+                              onPointerDown={handleBubblePointerDown}
+                              onPointerMove={handleBubblePointerMove}
+                              onPointerUp={cancelTouchLongPress}
+                              onPointerCancel={cancelTouchLongPress}
+                            />
+                          )}
+
+                          {/* 复刻 Telegram Web A 气泡外置毛玻璃 InlineButtons（一键拷码 + 打开/复制确认链接） */}
+                          {headerMeta.isOTPBot &&
+                            (msg.otp_code ||
+                              bodyState.smartActionLink?.url ||
+                              msg.verify_url) &&
+                            (() => {
+                              const row: BotInlineButton[] = [];
+                              if (msg.otp_code) {
+                                row.push({
+                                  text: msg.otp_consumed_by
+                                    ? tr(
+                                        `📋 复制验证码 ${msg.otp_code}（已由 @${msg.otp_consumed_by} 提取）`,
+                                        `📋 Copy ${msg.otp_code} (@${msg.otp_consumed_by})`
+                                      )
+                                    : tr(
+                                        `📋 复制验证码 ${msg.otp_code}`,
+                                        `📋 Copy OTP ${msg.otp_code}`
+                                      ),
+                                  copy_text: msg.otp_code,
+                                  accent: !msg.otp_consumed_by,
+                                });
+                              }
+                              const linkUrl =
+                                bodyState.smartActionLink?.url || msg.verify_url;
+                              if (linkUrl && /^https?:\/\//i.test(linkUrl)) {
+                                row.push({
+                                  text: tr('🔗 打开确认链接', '🔗 Open Verify Link'),
+                                  url: linkUrl,
+                                });
+                                if (!msg.otp_code) {
+                                  row.push({
+                                    text: tr('📋 复制链接', '📋 Copy Link'),
+                                    copy_text: linkUrl,
+                                  });
+                                }
+                              }
+                              return row.length > 0 ? (
+                                <TelegramInlineButtons
+                                  rows={[row]}
+                                  onCopied={(copiedText) =>
+                                    showBotToast(
+                                      msg.otp_code && copiedText === msg.otp_code
+                                        ? tr(
+                                            `✓ 已复制验证码 ${msg.otp_code}`,
+                                            `✓ Copied OTP ${msg.otp_code}`
+                                          )
+                                        : tr(
+                                            '✓ 已复制确认链接',
+                                            '✓ Copied verification link'
+                                          )
+                                    )
+                                  }
+                                />
+                              ) : null;
+                            })()}
+                        </div>
+                      </div>
+
+                      {/* 气泡外侧左下方元数据条 */}
+                      <div className="mt-1 pl-9 py-0.5 flex flex-wrap items-center gap-2 text-[11px] leading-normal text-[#86868b] dark:text-tg-subtle tabular-nums select-none">
+                        <span>{formatTGBubbleTime(msg.received_at)}</span>
+                        {msg.is_starred && <Star className="w-3 h-3 fill-amber-400 text-amber-400" />}
+
+                        {remoteTrackerCount > 0 && (
+                          <span
+                            title={tr(
+                              `已自动拦截 ${remoteTrackerCount} 处外链图片/追踪像素`,
+                              `Blocked ${remoteTrackerCount} remote images / tracking pixels`
+                            )}
+                            className="inline-flex items-center gap-0.5 text-emerald-600 dark:text-emerald-400"
+                          >
+                            <ShieldCheck className="w-3 h-3" />
+                          </span>
+                        )}
+
+                        {accountBadgeNode}
+
+                        {isTranslatedOpen && (
+                          <button
+                            type="button"
+                            onClick={() => handleToggleBubbleTranslate(msg)}
+                            className="text-[10.5px] leading-[1.35] font-medium text-tg-accent-ink dark:text-tg-accent-soft hover:underline cursor-pointer"
+                          >
+                            {tr('已译 · 原文', 'Translated · Orig')}
+                          </button>
+                        )}
+
+                        {msg.has_html && hasModeOverride && (
+                          <span className="inline-flex items-center gap-1.5">
+                            <TelegramBodyModeSwitcher
+                              variant="bubble"
+                              effectiveBodyMode={bodyState.effectiveBodyMode}
+                              onChangeMode={changeModeOverride}
+                              onOpenHTMLModal={() => onOpenHTMLModal(msg)}
+                            />
+                          </span>
+                        )}
+
+                        <button
+                          type="button"
+                          onClick={handleOpenMenuFromButton}
+                          className="md:hidden p-0.5 rounded text-[#8e8e93]"
+                        >
+                          <MoreHorizontal className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })
+          )}
+
+          {/* 流内 @BotFather & @otp_bot 原地交互卡片流 */}
+          {headerMeta.isOTPBot && botEntries.length > 0 && (
+            <TelegramBotCardStream
+              entries={botEntries}
+              pendingCallbackKey={pendingCallbackKey}
+              onCallback={(cardId, cb) => void handleTriggerBotCallback(cardId, cb)}
+              onToast={showBotToast}
+            />
+          )}
+
+          {/* 对标 ChatInbox 标志性「✦ 等你回复」100% 本地确定性智能待办卡 */}
+          {showWaitingCard && activeChat.kind === 'sender' && (
+            <div className="mt-4 rounded-[14px] bg-[#f8f8fa] dark:bg-tg-dock-dark border border-black/[0.08] dark:border-white/[0.11] px-4 py-3 tg-pop-in">
+              <div className="flex items-center justify-between gap-2 mb-2">
+                <div className="inline-flex items-center gap-1.5">
+                  <Sparkles className="w-3.5 h-3.5 text-tg-accent dark:text-tg-accent-soft" />
+                  <span className="text-[13px] font-bold text-[#1d1d1f] dark:text-tg-text">
+                    {tr('等你回复', 'Waiting on you')}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    dismissWaitingCard(activeChat.senderKey, waitingData.latestInboundId)
+                  }
+                  className="text-xs font-medium text-[#86868b] hover:text-[#1d1d1f] dark:text-tg-subtle dark:hover:text-white transition-colors cursor-pointer"
+                >
+                  {tr('完成', 'Done')}
+                </button>
+              </div>
+
+              <div className="space-y-1.5">
+                {waitingData.items.map((q) => {
+                  const sourceMsg = orderedMessages.find((m) => m.id === q.messageId);
+                  return (
+                    <button
+                      key={q.id}
+                      type="button"
+                      onClick={() => {
+                        if (!IS_LITE_EDITION && sourceMsg) {
+                          handleQuoteReply(sourceMsg);
+                        } else {
+                          handleJumpToMessage(q.messageId);
+                        }
+                      }}
+                      title={
+                        IS_LITE_EDITION
+                          ? tr('点击跳转到对应原邮件', 'Jump to source message')
+                          : tr('点击引用该问题并聚焦回复框', 'Quote & focus reply box')
+                      }
+                      className="w-full py-1 px-2 -mx-2 rounded-lg hover:bg-black/[0.045] dark:hover:bg-white/[0.06] flex items-center justify-between gap-3 text-left transition-colors cursor-pointer group/wq"
+                    >
+                      <span className="text-[13px] text-[#3a3a3c] dark:text-[#d1d1d6] group-hover/wq:text-[#1d1d1f] dark:group-hover/wq:text-white leading-snug">
+                        {q.question}
+                      </span>
+                      <span className="shrink-0 text-[11.5px] text-[#86868b] dark:text-tg-subtle tabular-nums">
+                        {formatTGDatePill(q.receivedAt)}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* 右下角双层浮动导航球栈：未读验证码钥匙圆球 + 回到底部圆球（动态跟随悬浮岛高度避让） */}
+      {(headerMeta.isOTPBot && unreadOTPMessages.length > 0) ||
+      showScrollBottom ||
+      newBelowCount > 0 ? (
+        <div
+          style={{ bottom: `${floatingDockHeight + 10}px` }}
+          className="absolute right-5 z-20 flex flex-col items-center gap-2.5 transition-[bottom] duration-200 ease-out"
+        >
+          {headerMeta.isOTPBot && unreadOTPMessages.length > 0 && (
+            <button
+              type="button"
+              onClick={handleJumpNextUnreadOTP}
+              title={tr(
+                `逐条跳读未读验证码 (${unreadOTPMessages.length})`,
+                `Jump to unread OTP (${unreadOTPMessages.length})`
+              )}
+              className="relative w-9.5 h-9.5 rounded-full bg-gradient-to-br from-emerald-400 to-teal-600 text-white shadow-md flex items-center justify-center hover:scale-105 transition-transform cursor-pointer"
+            >
+              <KeyRound className="w-4 h-4" />
+              <span className="absolute -top-1.5 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-emerald-700 border border-white/30 text-white text-[10px] font-bold flex items-center justify-center tabular-nums">
+                {unreadOTPMessages.length > 99 ? '99+' : unreadOTPMessages.length}
+              </span>
+            </button>
+          )}
+
+          {(showScrollBottom || newBelowCount > 0) && (
+            <button
+              type="button"
+              onClick={() => scrollToBottom(true)}
+              title={tr('回到底部最新消息', 'Jump to latest message')}
+              className="relative w-9.5 h-9.5 rounded-full tg-mac-icon-btn flex items-center justify-center hover:scale-105 transition-transform cursor-pointer"
+            >
+              <ArrowDown className="w-4 h-4" />
+              {newBelowCount > 0 && (
+                <span className="absolute -top-1.5 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-tg-accent text-white text-[10px] font-bold flex items-center justify-center tabular-nums">
+                  {newBelowCount}
+                </span>
+              )}
+            </button>
+          )}
+        </div>
+      ) : null}
+
+      {/* 底部真悬浮毛玻璃输入岛槽位：叠加于消息流之上，滚动时历史消息柔和滑过岛底 */}
+      <div
+        ref={dockSlotRef}
+        className="pointer-events-none absolute inset-x-0 bottom-0 z-20"
+      >
+        {headerMeta.isOTPBot ? (
+          <TelegramBotComposer
+            otpSummary={otpBotSummary}
+            subFilter={otpBotSubFilter}
+            unreadInLoaded={unreadInLoaded}
+            latestOTPMessage={latestOTPMessage}
+            copiedId={copiedId}
+            inspectorOpen={inspectorOpen}
+            busy={botBusy}
+            wizardStep={botWizardStep}
+            wizardHint={botWizardHint}
+            onChangeSubFilter={(next) => onChangeOTPBotSubFilter?.(next)}
+            onSendCommand={(txt) => void handleSendBotCommand(txt)}
+            onCancelWizard={() => {
+              setBotWizardStep('');
+              setBotWizardHint('');
+              setBotWizardDraft({});
+              void handleSendBotCommand('/cancel');
+            }}
+            onCopyTextWithKey={handleCopyTextWithKey}
+            onToggleInspector={onToggleInspector}
+            onMarkChatAllRead={onMarkChatAllRead}
+          />
+        ) : (
+          <TelegramReplyDock
+            activeChat={activeChat} chatIdentity={chatIdentity} headerTitle={headerMeta.headerTitle}
+            isOTPBot={headerMeta.isOTPBot} total={total} unreadInLoaded={unreadInLoaded}
+            currentSenderThread={currentSenderThread} accounts={accounts} orderedMessages={orderedMessages}
+            latestOTPMessage={latestOTPMessage} latestVerifyMessage={latestVerifyMessage}
+            copiedId={copiedId} quotedMsg={quotedMsg} replyInputRef={replyInputRef}
+            inspectorOpen={inspectorOpen} presetSubjectRequest={presetSubjectRequest}
+            onToggleInspector={onToggleInspector}
+            onClearQuotedMsg={() => setQuotedState(null)}
+            onJumpToMessage={handleJumpToMessage}
+            onPreviewQuotedAttachment={(messageId, att) =>
+              setPreviewTarget({
+                messageId,
+                attachment: att,
+                attachments: quotedMsg?.id === messageId ? quotedMsg.attachments : undefined,
+              })
+            }
+            onCopyTextWithKey={handleCopyTextWithKey}
+            onPrefAction={onPrefAction} onMarkChatAllRead={onMarkChatAllRead}
+            onOpenComposeWithDraft={onOpenComposeWithDraft} onSentMessage={onSentMessage}
+          />
+        )}
+      </div>
+
+      {bubbleCtxMenu && (
+        <TelegramMessageContextMenu
+          menu={bubbleCtxMenu}
+          isTranslatedOpen={Boolean(translatedOpenIds[bubbleCtxMenu.msg.id])}
+          isTranslating={Boolean(translatingIds[bubbleCtxMenu.msg.id])}
+          onClose={() => setBubbleCtxMenu(null)}
+          onJumpToReplyTarget={handleJumpToMessage}
+          onQuoteReply={handleQuoteReply}
+          onForward={
+            !IS_LITE_EDITION && onOpenComposeWithDraft
+              ? (target) => void handleForwardMessage(target)
+              : undefined
+          }
+          onCopyText={(txt, toastLabel) => {
+            void copyText(txt).then((ok) => {
+              if (ok) showBotToast(toastLabel);
+            });
+          }}
+          onToggleTranslate={(target) => void handleToggleBubbleTranslate(target)}
+          onOpenHTMLModal={onOpenHTMLModal}
+          onToggleStar={onToggleStar}
+          onToggleRead={onToggleRead}
+          onChangeBodyMode={changeMessageBodyMode}
+          onDelete={onDeleteMessage}
+        />
+      )}
+
+      <AttachmentPreviewModal
+        target={previewTarget}
+        onClose={() => setPreviewTarget(null)}
+      />
+    </main>
+  );
+};

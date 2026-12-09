@@ -1,0 +1,496 @@
+import React, { useMemo } from 'react';
+import {
+  Check, ChevronDown, ChevronUp, Copy, ExternalLink, KeyRound, Link2, Loader2,
+} from 'lucide-react';
+import { type Attachment, type ChatBubbleMessage } from '../../api/client';
+import { MessageAttachmentTray } from '../../components/MessageAttachmentTray';
+import { getProviderDotColor } from '../../components/ProviderBadge';
+import { useI18n } from '../../i18n';
+import type { DefaultMailBodyMode } from '../../mailPrefs';
+import type { ResolvedTheme } from '../../theme';
+import {
+  formatSmartActionButtonLabel,
+  resolveSmartMailActionLink,
+  type SmartMailActionLink,
+} from '../../utils/mailActionLink';
+import { NativeRichMailBody } from '../NativeRichMailBody';
+import { resolveMailRouteDisplay } from '../../utils/mailRouteDisplay';
+import {
+  estimateBubbleVisualLength, normalizeBubbleText, renderLinkedText,
+} from '../tgUtils';
+
+const COLLAPSE_CHAR_LIMIT = 900;
+const COLLAPSE_CHAR_TRIGGER = 1150;
+const COLLAPSE_LINE_LIMIT = 18;
+const COLLAPSE_LINE_TRIGGER = 24;
+const BUBBLE_RICH_COLLAPSE_MAX_PX = 540;
+const BUBBLE_RICH_COLLAPSE_TRIGGER_PX = 680;
+const CARD_RICH_COLLAPSE_MAX_PX = 640;
+const CARD_RICH_COLLAPSE_TRIGGER_PX = 800;
+
+export interface ResolvedMessageBodyState {
+  effectiveBodyMode: DefaultMailBodyMode;
+  isOriginalMode: boolean;
+  activeRichHTML: string;
+  showNativeRich: boolean;
+  rawBody: string;
+  isLongText: boolean;
+  displayedText: string;
+  hasRichExtras: boolean;
+  smartActionLink?: SmartMailActionLink | null;
+}
+
+export function resolveMessageBodyState(params: {
+  msg: ChatBubbleMessage;
+  defaultBodyMode: DefaultMailBodyMode;
+  overrideMode?: DefaultMailBodyMode;
+  isTranslatedOpen: boolean;
+  expanded: boolean;
+  fullText?: string;
+  fullHTML?: string;
+  fullTransHTML?: string;
+}): ResolvedMessageBodyState {
+  const { msg, defaultBodyMode, overrideMode, isTranslatedOpen, expanded, fullText, fullHTML, fullTransHTML } = params;
+
+  const resolvedPlainText = fullText !== undefined ? fullText : msg.text_body;
+  const rawBody = normalizeBubbleText(
+    isTranslatedOpen && msg.translated_body ? msg.translated_body : resolvedPlainText,
+    msg.snippet
+  );
+  const lineCount = rawBody ? rawBody.split('\n').length : 0;
+  const effectiveBodyMode: DefaultMailBodyMode = overrideMode || defaultBodyMode;
+  const isOriginalMode = effectiveBodyMode === 'original';
+
+  const resolvedRichHTML = fullHTML !== undefined ? fullHTML : msg.html_body || '';
+  const resolvedTransHTML = fullTransHTML !== undefined ? fullTransHTML : msg.translated_html || '';
+  const activeRichHTML = isTranslatedOpen
+    ? resolvedTransHTML || (!msg.translated_body ? resolvedRichHTML : '')
+    : resolvedRichHTML;
+
+  const showNativeRich = Boolean(msg.has_html && effectiveBodyMode !== 'plain' && activeRichHTML);
+
+  const visualCharLen = estimateBubbleVisualLength(rawBody);
+  const isLongText = Boolean(
+    visualCharLen > COLLAPSE_CHAR_TRIGGER ||
+      lineCount > COLLAPSE_LINE_TRIGGER ||
+      msg.text_truncated ||
+      (msg.html_truncated && effectiveBodyMode !== 'plain' && !activeRichHTML)
+  );
+
+  const displayedText =
+    isLongText && !expanded
+      ? rawBody.split('\n').slice(0, COLLAPSE_LINE_LIMIT).join('\n').slice(0, COLLAPSE_CHAR_LIMIT).trimEnd()
+      : rawBody;
+
+  const smartActionLink = resolveSmartMailActionLink({
+    verifyUrl: msg.verify_url,
+    subject: msg.subject,
+    htmlBody: msg.html_body,
+    textBody: msg.text_body,
+    direction: msg.direction,
+  });
+
+  const hasRichExtras = Boolean(
+    msg.otp_code || smartActionLink || msg.attachments.length > 0
+  );
+
+  return {
+    effectiveBodyMode,
+    isOriginalMode,
+    activeRichHTML,
+    showNativeRich,
+    rawBody,
+    isLongText,
+    displayedText,
+    hasRichExtras,
+    smartActionLink,
+  };
+}
+
+export const TelegramMessageAccountBadge: React.FC<{
+  msg: ChatBubbleMessage;
+  copied: boolean;
+  onCopy: () => void;
+}> = ({ msg, copied, onCopy }) => {
+  const { tr } = useI18n();
+  const { badgeTooltip } = resolveMailRouteDisplay(msg, tr);
+
+  return (
+    <div className="inline-flex items-center gap-1 shrink-0">
+      {msg.mailbox && msg.mailbox.toUpperCase() !== 'INBOX' && (
+        <span
+          title={tr(`垃圾箱巡检发现 (${msg.mailbox})`, `Found in spam/junk folder (${msg.mailbox})`)}
+          className="px-1.5 py-0.5 rounded-md bg-amber-500/15 text-amber-700 dark:text-amber-300 text-[10px] font-medium"
+        >
+          {tr('垃圾箱', 'Spam')}
+        </span>
+      )}
+      <button
+        type="button"
+        data-allhub-bubble-account={msg.account_email}
+        onClick={onCopy}
+        title={badgeTooltip}
+        className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10.5px] leading-[1.35] font-medium min-w-0 max-w-[185px] transition-colors cursor-pointer ${
+          copied
+            ? 'bg-emerald-600 text-white'
+            : 'bg-slate-100 hover:bg-slate-200/80 dark:bg-tg-elevated dark:hover:bg-tg-hover text-slate-600 dark:text-tg-muted'
+        }`}
+      >
+        {copied ? (
+          <>
+            <Check className="w-2.5 h-2.5 shrink-0" />
+            <span className="truncate leading-[1.35]">{msg.account_email}</span>
+          </>
+        ) : (
+          <>
+            <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${getProviderDotColor(msg.account_provider)}`} />
+            <span className="truncate leading-[1.35]">{msg.account_name || msg.account_email.split('@')[0]}</span>
+          </>
+        )}
+      </button>
+    </div>
+  );
+};
+
+export const TelegramBodyModeSwitcher: React.FC<{
+  variant: 'card' | 'bubble';
+  effectiveBodyMode: DefaultMailBodyMode;
+  onChangeMode: (mode: DefaultMailBodyMode) => void;
+  onOpenHTMLModal: () => void;
+}> = ({ variant, effectiveBodyMode, onChangeMode, onOpenHTMLModal }) => {
+  const { tr } = useI18n();
+
+  if (variant === 'card') {
+    const cardOptions: Array<{ key: DefaultMailBodyMode; label: string }> = [
+      { key: 'original', label: tr('原信排版', 'Original') },
+      { key: 'rich', label: tr('富文本', 'Rich') },
+      { key: 'plain', label: tr('纯文本', 'Plain') },
+    ];
+    return (
+      <div className="mt-2.5 flex flex-wrap items-center gap-2">
+        <div className="inline-flex items-center p-0.5 rounded-full bg-slate-100 dark:bg-tg-elevated text-[11px]">
+          {cardOptions.map((opt) => {
+            const active = effectiveBodyMode === opt.key;
+            return (
+              <button
+                key={opt.key}
+                type="button"
+                onClick={() => onChangeMode(opt.key)}
+                className={`px-2 py-0.5 rounded-full font-medium transition-colors cursor-pointer ${
+                  active
+                    ? 'bg-white dark:bg-tg-hover text-tg-accent-ink dark:text-white shadow-2xs'
+                    : 'text-slate-500 dark:text-tg-muted hover:text-slate-800 dark:hover:text-white'
+                }`}
+              >
+                {opt.label}
+              </button>
+            );
+          })}
+        </div>
+
+        <button
+          type="button"
+          onClick={onOpenHTMLModal}
+          className="inline-flex items-center gap-1 text-xs font-medium text-slate-500 hover:text-tg-accent-ink dark:text-tg-muted dark:hover:text-tg-accent-bright cursor-pointer"
+        >
+          <span>{tr('全屏窗口', 'Full modal')}</span>
+          <ExternalLink className="w-3 h-3" />
+        </button>
+      </div>
+    );
+  }
+
+  const bubbleOptions: Array<{ key: DefaultMailBodyMode; label: string }> = [
+    { key: 'original', label: tr('原信排版', 'Orig') },
+    { key: 'rich', label: tr('富文本', 'Rich') },
+    { key: 'plain', label: tr('纯文本', 'Plain') },
+  ];
+
+  return (
+    <>
+      {bubbleOptions.map((opt) => {
+        const active = effectiveBodyMode === opt.key;
+        return (
+          <button
+            key={opt.key}
+            type="button"
+            onClick={() => onChangeMode(opt.key)}
+            className={`text-[11px] leading-[1.35] transition-colors cursor-pointer ${
+              active
+                ? 'font-semibold text-tg-accent-ink dark:text-tg-accent-bright'
+                : 'font-medium text-slate-400 hover:text-tg-accent-ink dark:text-tg-subtle dark:hover:text-tg-accent-bright hover:underline'
+            }`}
+          >
+            {opt.label}
+          </button>
+        );
+      })}
+      <button
+        type="button"
+        onClick={onOpenHTMLModal}
+        title={tr('在独立大窗口中打开原信排版', 'Open in full modal window')}
+        className="inline-flex items-center gap-0.5 text-[11px] font-medium text-slate-400 hover:text-tg-accent-ink dark:text-tg-subtle dark:hover:text-tg-accent-bright cursor-pointer"
+      >
+        <ExternalLink className="w-2.5 h-2.5" />
+      </button>
+    </>
+  );
+};
+
+interface TelegramMessageBodyProps {
+  variant: 'card' | 'bubble';
+  isOutbound?: boolean;
+  msg: ChatBubbleMessage;
+  bodyState: ResolvedMessageBodyState;
+  expanded: boolean;
+  hasCachedFullHTML: boolean;
+  loadingFullContent: boolean;
+  resolvedTheme: ResolvedTheme;
+  allowRemoteImages: boolean;
+  transErr?: string;
+  copiedId: string | number | null;
+  hideInlineOTPActions?: boolean;
+  /** 气泡模式下附件已外置至文字气泡上方独立托盘，不再在气泡内部重复渲染 */
+  hideAttachments?: boolean;
+  onToggleExpand: () => void;
+  onContentResize: () => void;
+  onCopyTextWithKey: (val: string, key: string | number) => void;
+  onChangeModeOverride: (mode: DefaultMailBodyMode) => void;
+  onOpenHTMLModal: () => void;
+  onPreviewAttachment?: (att: Attachment) => void;
+}
+
+export const TelegramMessageBody: React.FC<TelegramMessageBodyProps> = ({
+  variant, isOutbound = false, msg, bodyState, expanded, hasCachedFullHTML, loadingFullContent,
+  resolvedTheme, allowRemoteImages, transErr, copiedId, hideInlineOTPActions = false,
+  hideAttachments = false, onToggleExpand,
+  onContentResize, onCopyTextWithKey, onChangeModeOverride, onOpenHTMLModal,
+  onPreviewAttachment,
+}) => {
+  const { isEn, tr } = useI18n();
+  const {
+    effectiveBodyMode,
+    isOriginalMode,
+    activeRichHTML,
+    showNativeRich,
+    isLongText,
+    displayedText,
+    smartActionLink: stateActionLink,
+  } = bodyState;
+  const smartActionLink = useMemo(
+    () =>
+      stateActionLink !== undefined
+        ? stateActionLink
+        : resolveSmartMailActionLink({
+            verifyUrl: msg.verify_url,
+            subject: msg.subject,
+            htmlBody: msg.html_body,
+            textBody: msg.text_body,
+            direction: msg.direction,
+          }),
+    [
+      stateActionLink,
+      msg.verify_url,
+      msg.subject,
+      msg.html_body,
+      msg.text_body,
+      msg.direction,
+    ]
+  );
+  const isCard = variant === 'card';
+  const isCopiedOTP = copiedId === msg.id;
+  const isCopiedVerify = copiedId === `verify:${msg.id}`;
+
+  const hasPrecedingBody = Boolean(
+    showNativeRich ||
+      displayedText ||
+      (msg.otp_code && !hideInlineOTPActions) ||
+      (smartActionLink && !hideInlineOTPActions)
+  );
+
+  return (
+    <>
+      {isCard && transErr && (
+        <div className="mt-2 px-2.5 py-1 rounded-lg bg-rose-50 dark:bg-rose-950/40 text-[11px] text-rose-600 dark:text-rose-300">
+          {transErr}
+        </div>
+      )}
+
+      {showNativeRich ? (
+        <div className={isCard ? 'mt-3' : 'my-0.5'}>
+          <NativeRichMailBody
+            messageId={msg.id}
+            html={activeRichHTML}
+            variant={isOriginalMode ? 'original' : 'rich'}
+            attachments={msg.attachments}
+            resolvedTheme={resolvedTheme}
+            allowRemoteImages={allowRemoteImages}
+            expanded={expanded}
+            forceCollapsible={Boolean(msg.html_truncated && !hasCachedFullHTML)}
+            loadingFullContent={loadingFullContent}
+            collapseMaxHeight={isCard ? CARD_RICH_COLLAPSE_MAX_PX : BUBBLE_RICH_COLLAPSE_MAX_PX}
+            collapseTriggerHeight={isCard ? CARD_RICH_COLLAPSE_TRIGGER_PX : BUBBLE_RICH_COLLAPSE_TRIGGER_PX}
+            onToggleExpand={onToggleExpand}
+            onContentResize={onContentResize}
+            expandLabel={tr('展开正文 ▾', 'Expand body ▾')}
+            collapseLabel={tr('收起正文 ▴', 'Collapse ▴')}
+            loadingLabel={tr('加载全文…', 'Loading…')}
+          />
+        </div>
+      ) : (
+        <div className="relative">
+          {displayedText && (
+            <div
+              className={`${
+                isCard
+                  ? 'mt-3 text-[#1d1d1f] dark:text-tg-text'
+                  : isOutbound
+                  ? 'text-[#14263b] dark:text-[#eef5ff]'
+                  : 'text-[#1d1d1f] dark:text-tg-text'
+              } text-[15px] leading-[1.6] whitespace-pre-wrap break-words ${
+                isLongText && !expanded ? 'tg-fade-mask pb-5' : ''
+              }`}
+            >
+              {renderLinkedText(displayedText)}
+            </div>
+          )}
+
+          {isLongText &&
+            (!expanded ? (
+              <div className="pointer-events-none absolute inset-x-0 bottom-0.5 flex items-center justify-center">
+                <button
+                  type="button"
+                  data-allhub-bubble-expand-btn="collapsed"
+                  onClick={onToggleExpand}
+                  aria-expanded={false}
+                  title={
+                    loadingFullContent
+                      ? tr('正在加载全文…', 'Loading full body…')
+                      : tr('展开全文', 'Expand message')
+                  }
+                  aria-label={
+                    loadingFullContent
+                      ? tr('正在加载全文…', 'Loading full body…')
+                      : tr('展开全文', 'Expand message')
+                  }
+                  className="pointer-events-auto w-7 h-7 rounded-full bg-white/95 hover:bg-white dark:bg-[#323236]/95 dark:hover:bg-[#3c3c42] border border-black/[0.09] dark:border-white/[0.14] text-[#48484a] hover:text-[#1d1d1f] dark:text-tg-text shadow-[0_1px_4px_rgba(15,23,42,0.10)] dark:shadow-[0_2px_8px_rgba(0,0,0,0.40)] flex items-center justify-center transition-all hover:scale-[1.04] cursor-pointer select-none"
+                >
+                  {loadingFullContent ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-tg-accent dark:text-tg-accent-soft" />
+                  ) : (
+                    <ChevronDown className="w-3.5 h-3.5 stroke-[2.2]" />
+                  )}
+                </button>
+              </div>
+            ) : (
+              <div className={`${isCard ? 'mt-2' : 'mt-1.5'} flex items-center justify-center`}>
+                <button
+                  type="button"
+                  data-allhub-bubble-expand-btn="expanded"
+                  onClick={onToggleExpand}
+                  aria-expanded={true}
+                  title={tr('收起正文', 'Collapse message')}
+                  aria-label={tr('收起正文', 'Collapse message')}
+                  className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-white/90 hover:bg-white dark:bg-[#323236]/90 dark:hover:bg-[#3c3c42] border border-black/[0.08] dark:border-white/[0.13] text-[11px] font-medium text-[#6e6e73] hover:text-[#1d1d1f] dark:text-tg-muted dark:hover:text-white shadow-2xs transition-colors cursor-pointer select-none"
+                >
+                  <ChevronUp className="w-3 h-3 stroke-[2.2]" />
+                  <span>{tr('收起', 'Collapse')}</span>
+                </button>
+              </div>
+            ))}
+        </div>
+      )}
+
+      {!isCard && transErr && (
+        <div className="mt-1.5 px-2.5 py-1 rounded-lg bg-rose-50 dark:bg-rose-950/40 text-[11px] text-rose-600 dark:text-rose-300">
+          {transErr}
+        </div>
+      )}
+
+      {isCard && msg.has_html && (
+        <TelegramBodyModeSwitcher
+          variant="card"
+          effectiveBodyMode={effectiveBodyMode}
+          onChangeMode={onChangeModeOverride}
+          onOpenHTMLModal={onOpenHTMLModal}
+        />
+      )}
+
+      {msg.otp_code && !hideInlineOTPActions && (
+        <div className="mt-2 rounded-xl overflow-hidden border border-emerald-200/90 dark:border-emerald-800/60 bg-emerald-50/90 dark:bg-emerald-950/45">
+          <div className="px-3 py-1.5 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <KeyRound className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+              <span className="text-[11px] text-emerald-800 dark:text-emerald-300 font-medium">
+                {tr('验证码', 'OTP')}
+              </span>
+            </div>
+            <span className="font-mono text-base font-bold tracking-widest text-emerald-950 dark:text-emerald-100 select-all tabular-nums">
+              {msg.otp_code}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => onCopyTextWithKey(msg.otp_code, msg.id)}
+            className={`w-full py-1.5 text-xs font-semibold flex items-center justify-center gap-1.5 border-t transition-colors cursor-pointer tabular-nums ${
+              isCopiedOTP
+                ? 'bg-emerald-600 text-white border-emerald-600'
+                : 'bg-emerald-500/12 hover:bg-emerald-500/20 text-emerald-800 dark:text-emerald-200 border-emerald-200/80 dark:border-emerald-800/60'
+            }`}
+          >
+            {isCopiedOTP ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+            <span>
+              {isCopiedOTP
+                ? tr(`已复制 ${msg.otp_code}`, `Copied ${msg.otp_code}`)
+                : tr(`复制验证码 ${msg.otp_code}`, `Copy OTP ${msg.otp_code}`)}
+            </span>
+          </button>
+        </div>
+      )}
+
+      {smartActionLink && !hideInlineOTPActions && (
+        <div className="mt-2 grid grid-cols-5 gap-1.5">
+          <a
+            href={smartActionLink.url}
+            target="_blank"
+            rel="noopener noreferrer"
+            title={smartActionLink.url}
+            className="col-span-3 py-1.5 px-2.5 rounded-xl bg-tg-accent/12 hover:bg-tg-accent/20 dark:bg-tg-accent/25 dark:hover:bg-tg-accent/35 text-tg-accent-ink dark:text-tg-accent-bright text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors min-w-0"
+          >
+            <Link2 className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">
+              {smartActionLink.isVerify
+                ? tr('打开确认链接', 'Verify Link')
+                : formatSmartActionButtonLabel(smartActionLink, isEn)}
+            </span>
+            <ExternalLink className="w-3 h-3 shrink-0 opacity-80" />
+          </a>
+
+          <button
+            type="button"
+            onClick={() => onCopyTextWithKey(smartActionLink.url, `verify:${msg.id}`)}
+            className={`col-span-2 py-1.5 px-2 rounded-xl text-xs font-semibold flex items-center justify-center gap-1 transition-colors cursor-pointer ${
+              isCopiedVerify
+                ? 'bg-emerald-600 text-white'
+                : 'bg-slate-100 hover:bg-slate-200/80 dark:bg-tg-elevated dark:hover:bg-tg-hover text-slate-700 dark:text-slate-200'
+            }`}
+          >
+            {isCopiedVerify ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+            <span>{isCopiedVerify ? tr('已复制', 'Copied') : tr('复制链接', 'Copy Link')}</span>
+          </button>
+        </div>
+      )}
+
+      {!hideAttachments && msg.attachments.length > 0 && (
+        <MessageAttachmentTray
+          messageId={msg.id}
+          attachments={msg.attachments}
+          variant="card-inline"
+          className={hasPrecedingBody ? 'mt-3' : 'mt-1.5'}
+          onContentResize={onContentResize}
+          onPreviewAttachment={onPreviewAttachment}
+        />
+      )}
+    </>
+  );
+};

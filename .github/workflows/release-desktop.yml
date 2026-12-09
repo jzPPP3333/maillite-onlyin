@@ -1,0 +1,189 @@
+name: Release Desktop (Wails v3 · MailLite OnlyIn)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Manual build version tag (leave empty to auto-read from cmd/mailbox-hub/main.go)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  build-macos:
+    name: macOS (arm64 + x64)
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: web/package-lock.json
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: 'go.mod'
+          check-latest: true
+      - name: Install frontend dependencies & build web bundle
+        working-directory: web
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+      - name: Build macOS .app bundles and .dmg installers
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+        run: |
+          VER="${REF_NAME}"
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            VER="${INPUT_VERSION}"
+            if [ -z "${VER}" ]; then
+              VER="$(sed -n 's/^var version = "\(v[^"]*\)"/\1/p' cmd/mailbox-hub/main.go | head -n 1)"
+            fi
+          fi
+          for arch in arm64 amd64; do
+            SKIP_WEB_BUILD=1 sh ./scripts/build-desktop-macos.sh "${arch}" "${VER}" --dmg
+          done
+          ls -lh desktop/dist/*.dmg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-macos-onlyin
+          path: desktop/dist/*.dmg
+
+  build-windows:
+    name: Windows (x64)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: web/package-lock.json
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: 'go.mod'
+          check-latest: true
+      - name: Ensure NSIS (makensis) is installed
+        shell: pwsh
+        run: |
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue) -and -not (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe") -and -not (Test-Path "C:\Program Files\NSIS\makensis.exe")) {
+            choco install nsis -y --no-progress
+          }
+          foreach ($dir in @("C:\Program Files (x86)\NSIS", "C:\Program Files\NSIS")) {
+            if (Test-Path "$dir\makensis.exe") {
+              "$dir" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+              break
+            }
+          }
+      - name: Install frontend dependencies
+        working-directory: web
+        run: npm ci --no-audit --no-fund
+      - name: Install wails3 CLI
+        run: go install github.com/wailsapp/wails/v3/cmd/wails3@v3.1.0
+      - name: Build Windows NSIS Setup & Portable ZIP
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+        run: |
+          $ver = $env:REF_NAME
+          if ($env:EVENT_NAME -eq "workflow_dispatch") {
+            $ver = $env:INPUT_VERSION
+            if ([string]::IsNullOrWhiteSpace($ver)) {
+              $mainGo = Get-Content -Raw -Path "cmd/mailbox-hub/main.go"
+              if ($mainGo -match '(?m)^var\s+version\s*=\s*"(v[^"]+)"') { $ver = $Matches[1] }
+            }
+          }
+          ./scripts/package-desktop-windows.ps1 -Edition lite -Version $ver
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-windows-onlyin
+          path: |
+            desktop/dist/*-windows-x64-setup.exe
+            desktop/dist/*-windows-x64-portable.zip
+
+  build-linux:
+    name: Linux (amd64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: web/package-lock.json
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: 'go.mod'
+          check-latest: true
+      - name: Install GTK4 & WebKitGTK 6.0 system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-4-dev libwebkitgtk-6.0-dev pkg-config
+      - name: Install frontend dependencies
+        working-directory: web
+        run: npm ci --no-audit --no-fund
+      - name: Build Linux .deb and Portable Tarball
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+        run: |
+          VER="${REF_NAME}"
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            VER="${INPUT_VERSION}"
+            if [ -z "${VER}" ]; then
+              VER="$(sed -n 's/^var version = "\(v[^"]*\)"/\1/p' cmd/mailbox-hub/main.go | head -n 1)"
+            fi
+          fi
+          sh ./scripts/package-desktop-linux.sh "${VER}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-linux-onlyin
+          path: |
+            desktop/dist/*.deb
+            desktop/dist/*-portable.tar.gz
+
+  publish-desktop-release:
+    name: Publish Desktop Artifacts & Checksums
+    needs: [build-macos, build-windows, build-linux]
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.version != '')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: desktop-artifacts
+          merge-multiple: true
+      - name: Generate Desktop SHA-256 Checksums
+        working-directory: desktop-artifacts
+        run: |
+          sha256sum * > SHA256SUMS-desktop.txt
+          cat SHA256SUMS-desktop.txt
+      - name: Attach Desktop Packages to GitHub Release
+        uses: softprops/action-gh-release@c95fe1489396fe8a9eb87c0abf8aa5b2ef267fda
+        with:
+          tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref_name }}
+          files: |
+            desktop-artifacts/*.dmg
+            desktop-artifacts/*.exe
+            desktop-artifacts/*.zip
+            desktop-artifacts/*.deb
+            desktop-artifacts/*.tar.gz
+            desktop-artifacts/SHA256SUMS-desktop.txt

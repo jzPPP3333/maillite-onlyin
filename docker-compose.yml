@@ -1,0 +1,17 @@
+services:
+  maillite-onlyin:
+    image: ghcr.io/jzppp3333/maillite-onlyin:latest
+    build:
+      context: .
+    container_name: maillite-onlyin
+    restart: unless-stopped
+    ports:
+      - "18888:18888"
+    environment:
+      - TZ=Asia/Shanghai
+      - MAILBOX_ACCESS_PIN=${MAILBOX_ACCESS_PIN:?请先设置环境变量 MAILBOX_ACCESS_PIN（例如 MAILBOX_ACCESS_PIN=你的安全口令 docker compose up -d）}
+      - MAILBOX_MASTER_KEY=${MAILBOX_MASTER_KEY:-}
+      - PUID=${PUID:-}
+      - PGID=${PGID:-}
+    volumes:
+      - ./data:/data

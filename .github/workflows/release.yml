@@ -1,0 +1,85 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  release-onlyin:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository with full tag history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify release tag anchor & doc tone
+        run: |
+          SRC_VER="$(sed -n 's/^var version = "\(v[^"]*\)"/\1/p' cmd/mailbox-hub/main.go | head -n 1)"
+          if [ "${SRC_VER}" != "${GITHUB_REF_NAME}" ]; then
+            echo "Error: git tag (${GITHUB_REF_NAME}) does not match cmd/mailbox-hub/main.go (${SRC_VER})" >&2
+            exit 1
+          fi
+          sh ./scripts/bump-version.sh --check
+          sh ./scripts/check-doc-tone.sh
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: web
+        run: npm ci --no-audit --no-fund
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: 'go.mod'
+          check-latest: true
+
+      - name: Run unit tests & build cross-platform CLI binaries
+        run: |
+          make test
+          make release VERSION=${GITHUB_REF_NAME}
+
+      - name: Audit zero non-IMAP outbound symbols & package archives
+        working-directory: dist
+        run: |
+          for bin in maillite-onlyin-*; do
+            if strings "$bin" | grep -Eq "(translate\.google|api\.telegram\.org|api\.day\.app|net/smtp)"; then
+              echo "ERROR: $bin contains unexpected outbound symbols!" >&2
+              exit 1
+            fi
+          done
+          for target in darwin-arm64 darwin-amd64 linux-amd64 linux-arm64; do
+            tar -czf maillite-onlyin-${GITHUB_REF_NAME}-${target}.tar.gz maillite-onlyin-${target}
+          done
+          zip -q maillite-onlyin-${GITHUB_REF_NAME}-windows-amd64.zip maillite-onlyin-windows-amd64.exe
+          sha256sum *.tar.gz *.zip > SHA256SUMS.txt
+
+      - name: Render Homebrew Formula & validate release notes
+        run: |
+          sh ./scripts/render-homebrew-formula.sh "${GITHUB_REF_NAME}" dist/SHA256SUMS.txt dist
+          sh ./scripts/extract-release-notes.sh "${GITHUB_REF_NAME}" > dist/RELEASE_NOTES.md
+          sh ./scripts/check-doc-tone.sh dist/RELEASE_NOTES.md
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          body_path: dist/RELEASE_NOTES.md
+          files: |
+            dist/maillite-onlyin-*.tar.gz
+            dist/maillite-onlyin-*.zip
+            dist/SHA256SUMS.txt
+            dist/maillite-onlyin.rb
+          generate_release_notes: false
