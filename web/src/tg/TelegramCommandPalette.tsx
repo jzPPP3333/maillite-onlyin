@@ -7,6 +7,8 @@ import {
   Code2,
   Columns3,
   Copy,
+  EyeOff,
+  FileKey2,
   FolderPlus,
   Image as ImageIcon,
   KeyRound,
@@ -28,6 +30,7 @@ import {
   Settings,
   ShieldCheck,
   SlidersHorizontal,
+  Sparkles,
   SquarePen,
   Sun,
   Users,
@@ -51,15 +54,24 @@ import {
   GitHubIcon,
 } from '../components/GitHubIcon';
 import { IS_LITE_EDITION } from '../edition';
+import { usePrivacyMask } from '../hooks/usePrivacyMask';
 import { useUpdateAvailability } from '../hooks/useUpdateAvailability';
+import { useTGSeamStyle } from '../hooks/useTGSeamStyle';
+import { useWallpaper } from '../hooks/useWallpaper';
 import { useI18n } from '../i18n';
 import { useMailDisplayPrefs } from '../mailPrefs';
 import { openExternalUrl } from '../platform/bridge';
 import type { ResolvedTheme } from '../theme';
+import { TG_SEAM_AUTO_OPTIONS, TG_SEAM_OPTIONS } from '../utils/tgSeamPrefs';
+import { resolveBuiltinPreset } from '../utils/wallpaperPrefs';
 import {
   cycleAttachmentThumbHeightPreset,
   resolveAttachmentThumbPresetKey,
 } from '../utils/attachmentPreview';
+import {
+  cycleBubbleMaxHeightPreset,
+  resolveBubbleMaxHeightPresetKey,
+} from '../utils/bubbleHeight';
 import {
   formatUpdateBadgeHint,
   formatUpdateShortLabel,
@@ -109,6 +121,7 @@ interface TelegramCommandPaletteProps {
   onToggleTheme: () => void;
   onOpenCompose?: () => void;
   onOpenAddAccount?: () => void;
+  onOpenBackupAccount?: () => void;
   onEditAccount?: (acc: Account) => void;
   onOpenSettings?: () => void;
   onOpenUpdates?: () => void;
@@ -125,7 +138,7 @@ interface PaletteEntry {
   run: () => void | Promise<void>;
 }
 
-export const TelegramCommandPalette: React.FC<TelegramCommandPaletteProps> = ({
+const TelegramCommandPaletteInner: React.FC<TelegramCommandPaletteProps> = ({
   open,
   senders,
   channels,
@@ -150,6 +163,7 @@ export const TelegramCommandPalette: React.FC<TelegramCommandPaletteProps> = ({
   onToggleTheme,
   onOpenCompose,
   onOpenAddAccount,
+  onOpenBackupAccount,
   onEditAccount,
   onOpenSettings,
   onOpenUpdates,
@@ -163,10 +177,29 @@ export const TelegramCommandPalette: React.FC<TelegramCommandPaletteProps> = ({
     defaultBodyMode,
     allowRemoteImages,
     attachmentThumbHeight,
+    bubbleMaxHeight,
+    collapseLongBubbles,
     setDefaultBodyMode,
     setAllowRemoteImages,
     setAttachmentThumbHeight,
+    setBubbleMaxHeight,
+    setCollapseLongBubbles,
   } = useMailDisplayPrefs();
+  const { seamStyle, setSeamStyle, autoMode, setAutoMode } = useTGSeamStyle();
+  const {
+    enabled: privacyEnabled,
+    scope: privacyScope,
+    style: privacyStyle,
+    toggleEnabled: togglePrivacyEnabled,
+    cycleScope: cyclePrivacyScope,
+    toggleStyle: togglePrivacyStyle,
+  } = usePrivacyMask();
+  const {
+    prefs: wallpaperPrefs,
+    active: wallpaperActive,
+    cycleNextWallpaper,
+    toggleWallpaperEnabled,
+  } = useWallpaper();
   const inputRef = useRef<HTMLInputElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
   const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -740,6 +773,66 @@ export const TelegramCommandPalette: React.FC<TelegramCommandPaletteProps> = ({
         },
       },
       {
+        id: 'cmd-bubble-max-height',
+        keywords:
+          'bubble height collapse expand long message max height 气泡 高度 最大高度 折叠 展开 长邮件',
+        title: (() => {
+          const preset = resolveBubbleMaxHeightPresetKey(bubbleMaxHeight);
+          const presetLabelZh =
+            preset === 'compact'
+              ? '小'
+              : preset === 'standard'
+              ? '中'
+              : preset === 'large'
+              ? '大'
+              : '自定义';
+          const presetLabelEn =
+            preset === 'compact'
+              ? 'Small'
+              : preset === 'standard'
+              ? 'Medium'
+              : preset === 'large'
+              ? 'Large'
+              : 'Custom';
+          return tr(
+            `切换消息气泡最大高度（当前：${bubbleMaxHeight}px · ${presetLabelZh}）`,
+            `Cycle Message Bubble Max Height (Current: ${bubbleMaxHeight}px · ${presetLabelEn})`
+          );
+        })(),
+        subtitle: tr(
+          '在小 (320px)、中 (540px)、大 (840px) 间切换，或在系统设置中精确自定义高度',
+          'Cycle between Small (320px), Medium (540px), and Large (840px), or customize in Settings'
+        ),
+        icon: <MessageSquare className="w-4 h-4 text-tg-accent" />,
+        run: () => {
+          if (!collapseLongBubbles) setCollapseLongBubbles(true);
+          setBubbleMaxHeight(cycleBubbleMaxHeightPreset(bubbleMaxHeight));
+          onClose();
+        },
+      },
+      {
+        id: 'cmd-toggle-collapse-long-bubbles',
+        keywords:
+          'expand full body collapse long message bubble 展开 完整 正文 折叠 长邮件 开关',
+        title: collapseLongBubbles
+          ? tr('切换为默认展开完整正文（关闭自动折叠）', 'Always Expand Long Message Bodies')
+          : tr('恢复默认折叠超长正文', 'Enable Auto-collapse for Long Bodies'),
+        subtitle: collapseLongBubbles
+          ? tr(
+              `当前超出 ${bubbleMaxHeight}px 会自动折叠；开启后长邮件直接完整展示`,
+              `Currently collapses bodies taller than ${bubbleMaxHeight}px; turn off to always show full text`
+            )
+          : tr(
+              `当前已完整展示长正文；开启后恢复按 ${bubbleMaxHeight}px 自动折叠`,
+              `Currently showing full long bodies; re-enable to collapse at ${bubbleMaxHeight}px`
+            ),
+        icon: <MessageSquare className="w-4 h-4 text-tg-accent" />,
+        run: () => {
+          setCollapseLongBubbles(!collapseLongBubbles);
+          onClose();
+        },
+      },
+      {
         id: 'cmd-sync-all',
         keywords: 'sync refresh 同步 刷新 收信',
         title: tr('立即同步全部邮箱', 'Sync All Mailboxes Now'),
@@ -750,6 +843,162 @@ export const TelegramCommandPalette: React.FC<TelegramCommandPaletteProps> = ({
         icon: <RefreshCw className="w-4 h-4 text-emerald-500" />,
         run: () => {
           onSyncAll();
+          onClose();
+        },
+      },
+      {
+        id: 'cmd-cycle-wallpaper',
+        keywords:
+          'wallpaper background backdrop image glass acrylic 壁纸 背景 换图 磨砂 微透 毛玻璃 画布',
+        title: (() => {
+          const curDesc = !wallpaperActive
+            ? tr('纯净无图', 'None')
+            : wallpaperPrefs.sourceKind === 'custom'
+            ? tr('自定义图片', 'Custom Image')
+            : (() => {
+                const p = resolveBuiltinPreset(wallpaperPrefs.presetId);
+                return tr(p.nameZh, p.nameEn);
+              })();
+          return tr(
+            `切换背景壁纸（当前：${curDesc}）`,
+            `Cycle Background Wallpaper (Current: ${curDesc})`
+          );
+        })(),
+        subtitle: tr(
+          '在已上传的本地壁纸、内置精选渐变与纯净默认间循环切换，或在系统设置中上传新图',
+          'Cycle through uploaded wallpapers, curated presets & pure canvas, or upload in Settings'
+        ),
+        icon: <Sparkles className="w-4 h-4 text-violet-500" />,
+        run: () => {
+          void cycleNextWallpaper();
+          onClose();
+        },
+      },
+      {
+        id: 'cmd-toggle-wallpaper',
+        keywords:
+          'wallpaper toggle enable disable off pure 壁纸 开关 开启 关闭 纯净 背景',
+        title: wallpaperActive
+          ? tr('关闭背景壁纸（恢复纯净默认画布）', 'Disable Wallpaper (Pure Default Canvas)')
+          : tr('开启背景壁纸（微透磨砂模式）', 'Enable Background Wallpaper (Subtle Tint)'),
+        subtitle: tr(
+          '一键在微透壁纸氛围与纯净无壁纸界面间切换',
+          'Quickly toggle between subtle wallpaper ambiance and solid default canvas'
+        ),
+        icon: <ImageIcon className="w-4 h-4 text-indigo-500" />,
+        run: () => {
+          toggleWallpaperEnabled();
+          onClose();
+        },
+      },
+      {
+        id: 'cmd-toggle-privacy-mask',
+        keywords:
+          'privacy mask blur redact screenshot record share hide 隐私 屏蔽 打码 模糊 涂抹 截屏 录屏 分享',
+        title: privacyEnabled
+          ? tr('关闭隐私屏蔽模式', 'Disable Privacy Shield')
+          : tr('开启隐私屏蔽模式（截屏 / 录屏分享）', 'Enable Privacy Shield (Screenshot / Record)'),
+        subtitle: tr(
+          `快捷键 Alt+P · 当前：${
+            privacyScope === 'full' ? '全部内容' : '仅身份与验证码'
+          } / ${privacyStyle === 'blur' ? '柔雾模糊' : '安全涂抹'}`,
+          `Shortcut Alt+P · Current: ${
+            privacyScope === 'full' ? 'Full Content' : 'Identity & OTP'
+          } / ${privacyStyle === 'blur' ? 'Soft Blur' : 'Solid Redact'}`
+        ),
+        icon: <EyeOff className="w-4 h-4 text-emerald-500" />,
+        run: () => {
+          togglePrivacyEnabled();
+          onClose();
+        },
+      },
+      {
+        id: 'cmd-cycle-privacy-scope',
+        keywords:
+          'privacy scope identity full blur redact 隐私 范围 仅身份 全部内容 模糊 涂抹',
+        title:
+          privacyScope === 'full'
+            ? tr('隐私屏蔽切换为「仅遮身份与验证码」', 'Privacy Shield: Switch to Identity & OTP Only')
+            : tr('隐私屏蔽切换为「全部内容遮蔽」', 'Privacy Shield: Switch to Full Content Mask'),
+        subtitle: tr(
+          '按 Alt+Shift+P 也可快速切换范围，或在系统设置中切换柔雾/涂抹风格',
+          'Also press Alt+Shift+P to switch scope, or change Blur/Redact style in Settings'
+        ),
+        icon: <ShieldCheck className="w-4 h-4 text-emerald-500" />,
+        run: () => {
+          cyclePrivacyScope();
+          onClose();
+        },
+      },
+      {
+        id: 'cmd-toggle-privacy-style',
+        keywords:
+          'privacy style blur redact solid bar 隐私 风格 柔雾 模糊 安全 涂抹 遮罩条',
+        title:
+          privacyStyle === 'blur'
+            ? tr('隐私遮蔽风格切换为「安全涂抹条」', 'Privacy Style: Switch to Solid Redact')
+            : tr('隐私遮蔽风格切换为「柔雾模糊」', 'Privacy Style: Switch to Soft Blur'),
+        subtitle: tr(
+          '柔雾适合录屏展示质感，涂抹条防止去模糊还原',
+          'Soft Blur preserves UI aesthetics for video; Solid Redact blocks de-blurring'
+        ),
+        icon: <Sparkles className="w-4 h-4 text-emerald-500" />,
+        run: () => {
+          togglePrivacyStyle();
+          onClose();
+        },
+      },
+      {
+        id: 'cmd-cycle-seam',
+        keywords:
+          'seam border island floating atmospheric split 分栏 交界 边框 双岛 悬浮 渐融',
+        title: (() => {
+          const cur =
+            TG_SEAM_OPTIONS.find((o) => o.key === seamStyle) ||
+            TG_SEAM_OPTIONS[0];
+          return tr(
+            `切换分栏交界衔接样式（当前：${cur.shortZh}）`,
+            `Cycle Pane Seam Style (Current: ${cur.shortEn})`
+          );
+        })(),
+        subtitle: tr(
+          '在 1 渐融无界、2 悬浮左岛、4 对称双岛与 0 经典细线间循环（Alt+1/2/4/0）',
+          'Cycle between 1 Seamless, 2 Floating Rail, 4 Twin Islands & 0 Classic (Alt+1/2/4/0)'
+        ),
+        icon: <Columns3 className="w-4 h-4 text-sky-500" />,
+        run: () => {
+          const idx = TG_SEAM_OPTIONS.findIndex((o) => o.key === seamStyle);
+          const next =
+            TG_SEAM_OPTIONS[(idx + 1 + TG_SEAM_OPTIONS.length) % TG_SEAM_OPTIONS.length];
+          setSeamStyle(next.key);
+          onClose();
+        },
+      },
+      {
+        id: 'cmd-cycle-seam-auto',
+        keywords:
+          'seam auto switch launch daily adaptive 自动切换 分栏 交界 每日 启动 智能',
+        title: (() => {
+          const cur =
+            TG_SEAM_AUTO_OPTIONS.find((o) => o.key === autoMode) ||
+            TG_SEAM_AUTO_OPTIONS[0];
+          return tr(
+            `切换分栏交界自动模式（当前：${cur.shortZh}）`,
+            `Cycle Pane Seam Auto Mode (Current: ${cur.shortEn})`
+          );
+        })(),
+        subtitle: tr(
+          '在 关闭、每次启动、每日一换 与 智能适配 间循环',
+          'Cycle between Off, On Launch, Daily & Adaptive'
+        ),
+        icon: <Columns3 className="w-4 h-4 text-sky-500" />,
+        run: () => {
+          const idx = TG_SEAM_AUTO_OPTIONS.findIndex((o) => o.key === autoMode);
+          const next =
+            TG_SEAM_AUTO_OPTIONS[
+              (idx + 1 + TG_SEAM_AUTO_OPTIONS.length) % TG_SEAM_AUTO_OPTIONS.length
+            ];
+          setAutoMode(next.key);
           onClose();
         },
       },
@@ -840,6 +1089,28 @@ export const TelegramCommandPalette: React.FC<TelegramCommandPaletteProps> = ({
               run: () => {
                 onClose();
                 onOpenAddAccount();
+              },
+            },
+            {
+              id: 'cmd-backup-account',
+              keywords:
+                'backup export import migrate encrypted mlbak 备份 导出 导入 迁移 加密 恢复 还原',
+              title: tr(
+                '导出 / 导入邮箱口令加密备份包 (.mlbak)',
+                'Export / Import Encrypted Mailbox Backup (.mlbak)'
+              ),
+              subtitle: tr(
+                '一键备份或迁移邮箱配置、授权码、Outlook OAuth2 刷新令牌、代理及 /tg 分组',
+                'Back up or restore mailbox configs, app passwords, OAuth2 tokens, proxies & /tg folders'
+              ),
+              icon: <FileKey2 className="w-4 h-4 text-blue-500" />,
+              run: () => {
+                onClose();
+                if (onOpenBackupAccount) {
+                  onOpenBackupAccount();
+                } else {
+                  onOpenAddAccount();
+                }
               },
             },
           ]
@@ -1036,12 +1307,26 @@ export const TelegramCommandPalette: React.FC<TelegramCommandPaletteProps> = ({
     defaultBodyMode,
     allowRemoteImages,
     attachmentThumbHeight,
+    bubbleMaxHeight,
+    collapseLongBubbles,
     isEn,
     tr,
     toggleLang,
     setDefaultBodyMode,
     setAllowRemoteImages,
     setAttachmentThumbHeight,
+    setBubbleMaxHeight,
+    setCollapseLongBubbles,
+    wallpaperPrefs,
+    wallpaperActive,
+    cycleNextWallpaper,
+    toggleWallpaperEnabled,
+    privacyEnabled,
+    privacyScope,
+    privacyStyle,
+    togglePrivacyEnabled,
+    cyclePrivacyScope,
+    togglePrivacyStyle,
     onClose,
     onSelectChat,
     onSelectCustomFolder,
@@ -1226,10 +1511,28 @@ export const TelegramCommandPalette: React.FC<TelegramCommandPaletteProps> = ({
                   >
                     {entry.icon}
                     <div className="min-w-0 flex-1">
-                      <div className="text-xs font-semibold truncate">
+                      <div
+                        data-privacy={
+                          entry.section === 'otp'
+                            ? 'otp'
+                            : entry.section === 'threads'
+                            ? 'identity'
+                            : entry.section === 'messages'
+                            ? 'content'
+                            : undefined
+                        }
+                        className="text-xs font-semibold truncate"
+                      >
                         {entry.title}
                       </div>
                       <div
+                        data-privacy={
+                          entry.section === 'otp' || entry.section === 'messages'
+                            ? 'identity'
+                            : entry.section === 'threads'
+                            ? 'content'
+                            : undefined
+                        }
                         className={`text-[11px] truncate mt-0.5 ${
                           active
                             ? 'text-white/85'
@@ -1271,3 +1574,13 @@ export const TelegramCommandPalette: React.FC<TelegramCommandPaletteProps> = ({
     </div>
   );
 };
+
+// 关闭态零开销拦截：避免左栏开合或列表变更时在后台重算全量联系人、频道与指令列表
+export const TelegramCommandPalette: React.FC<TelegramCommandPaletteProps> =
+  React.memo(
+    (props) => {
+      if (!props.open) return null;
+      return <TelegramCommandPaletteInner {...props} />;
+    },
+    (prev, next) => !prev.open && !next.open
+  );

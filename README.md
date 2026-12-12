@@ -82,7 +82,7 @@ brew services start maillite-onlyin
 
 手动下载压缩包直接运行：
 ```bash
-tar -xzf maillite-onlyin-v1.3.8-darwin-arm64.tar.gz && chmod +x maillite-onlyin-darwin-arm64
+tar -xzf maillite-onlyin-v1.3.12-darwin-arm64.tar.gz && chmod +x maillite-onlyin-darwin-arm64
 xattr -cr maillite-onlyin-darwin-arm64
 ./maillite-onlyin-darwin-arm64 serve --open
 ```

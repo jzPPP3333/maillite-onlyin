@@ -243,7 +243,7 @@ export const TelegramBotComposer: React.FC<TelegramBotComposerProps> = ({
       ref={containerRef}
       className="pointer-events-none tg-floating-dock-veil px-3 sm:px-6 pt-5 pb-[calc(1.25rem+env(safe-area-inset-bottom,0px))] sm:pb-[calc(1.5rem+env(safe-area-inset-bottom,0px))] shrink-0 relative z-20"
     >
-      <div className="pointer-events-auto max-w-[760px] mx-auto relative">
+      <div className="pointer-events-auto tg-dock-shrinkable-island relative">
         {/* 上弹斜杠指令匹配菜单 */}
         {popupVisible && (
           <div className="absolute left-0 right-0 sm:right-auto sm:w-[460px] bottom-full mb-2 rounded-2xl bg-white/96 dark:bg-tg-panel/96 backdrop-blur-xl border border-black/[0.09] dark:border-white/[0.12] shadow-xl overflow-hidden select-none">
@@ -303,7 +303,7 @@ export const TelegramBotComposer: React.FC<TelegramBotComposerProps> = ({
           </div>
         )}
 
-        <div className="rounded-[24px] tg-floating-island border border-black/[0.09] dark:border-white/[0.13] focus-within:border-tg-accent/40 dark:focus-within:border-tg-accent-soft/45 px-3.5 py-2.5 space-y-2">
+        <div className="rounded-[24px] tg-floating-island border border-black/[0.09] dark:border-white/[0.13] focus-within:border-tg-accent/50 dark:focus-within:border-tg-accent-soft/55 px-3.5 py-2.5 space-y-2">
           {/* 向导状态提示条 或 快捷筛选与操作胶囊坞 */}
           {wizardStep ? (
             <div className="flex items-center justify-between gap-2 px-1 text-[11.5px]">
@@ -423,6 +423,7 @@ export const TelegramBotComposer: React.FC<TelegramBotComposerProps> = ({
                 {onToggleInspector && (
                   <button
                     type="button"
+                    data-tg-inspector-toggle="1"
                     onClick={onToggleInspector}
                     className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-medium border transition-colors cursor-pointer ${
                       inspectorOpen

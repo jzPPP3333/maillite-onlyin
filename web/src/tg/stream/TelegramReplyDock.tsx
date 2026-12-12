@@ -35,6 +35,7 @@ interface TelegramReplyDockProps {
   latestVerifyMessage: ChatBubbleMessage | null;
   copiedId: string | number | null;
   quotedMsg: ChatBubbleMessage | null;
+  quotedSelectionNonce?: number;
   replyInputRef: React.RefObject<HTMLTextAreaElement | null>;
   inspectorOpen?: boolean;
   presetSubjectRequest?: { text: string; nonce: number } | null;

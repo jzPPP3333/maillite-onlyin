@@ -4,16 +4,30 @@ import {
   TG_OTP_PILL_FRESH_WINDOW_MS,
   TG_PINNED_SCROLL_SEAM_RAMP_PX,
   TG_PINNED_STRIP_COLLAPSED_KEY,
+  buildPinnedFoldToggleTitle,
   buildPinnedStripToggleTitle,
+  computeContainerNearestScrollOffset,
+  computeOTPPillExpireDelayMs,
+  computePinnedScrollMorphProgress,
+  computePinnedScrollMorphRange,
   computePinnedScrollSeamProgress,
+  evaluatePinnedScrollMorphVisuals,
+  isOTPTimestampFresh,
   parsePinnedStripCollapsed,
   partitionPinnedDialogs,
+  resolveActivePinnedScrollHost,
   resolvePinnedDialogsWheelForwardDelta,
+  resolvePinnedMorphIdleSettleTarget,
+  resolvePinnedScrollAutoCompact,
   resolvePinnedStripWheelHandoff,
+  resolveSelectionScrollSyncScope,
+  scrollChildIntoContainerNearest,
   serializePinnedStripCollapsed,
+  shouldDismissPinnedScrollPeek,
   shouldPinDialogsDock,
   shouldShowDynamicOTPPill,
   shouldShowPinnedStripRail,
+  stepPinnedMorphFollower,
 } from '../src/utils/tgPinnedStripState.ts';
 
 function assert(cond: unknown, msg: string): void {
@@ -133,11 +147,15 @@ const enTr = (_zh: string, en: string) => en;
   );
 }
 
-// 4. 灵动岛验证码胶囊激活条件
+// 4. 灵动岛验证码胶囊激活条件（严格限定 15 分钟内新验证码，超 15 分钟即使未读也不变验证码）
 {
   const now = Date.parse('2026-12-09T12:00:00Z');
   const freshAt = new Date(now - 2 * 60 * 1000).toISOString();
+  const exactBoundaryAt = new Date(now - TG_OTP_PILL_FRESH_WINDOW_MS).toISOString();
+  const justExpiredAt = new Date(now - TG_OTP_PILL_FRESH_WINDOW_MS - 1).toISOString();
   const staleAt = new Date(now - TG_OTP_PILL_FRESH_WINDOW_MS - 60_000).toISOString();
+  const slightClockAheadAt = new Date(now + 2 * 60 * 1000).toISOString();
+  const farFutureAt = new Date(now + 10 * 60 * 1000).toISOString();
 
   assert(
     TG_DISMISSED_OTP_PILL_ID_KEY === 'mh_tg_dismissed_otp_pill_id',
@@ -148,12 +166,12 @@ const enTr = (_zh: string, en: string) => en;
       lastMessageId: 10,
       lastOtpCode: '849206',
       unreadCount: 1,
-      lastReceivedAt: staleAt,
+      lastReceivedAt: freshAt,
       dismissedMessageId: 0,
       pinnedStripCollapsed: true,
       nowMs: now,
     }) === true,
-    '存在未读验证码且置顶栏收起时应变形为验证码灵动岛'
+    '15 分钟内的新鲜未读验证码且置顶栏收起时应变形为验证码灵动岛'
   );
   assert(
     shouldShowDynamicOTPPill({
@@ -165,20 +183,75 @@ const enTr = (_zh: string, en: string) => en;
       pinnedStripCollapsed: true,
       nowMs: now,
     }) === true,
-    '15 分钟内的新鲜验证码未消费时应激活灵动岛'
+    '15 分钟内的新鲜验证码未点击复制/关闭时应激活灵动岛'
   );
   assert(
     shouldShowDynamicOTPPill({
       lastMessageId: 10,
       lastOtpCode: '849206',
-      unreadCount: 0,
+      unreadCount: 1,
+      lastReceivedAt: exactBoundaryAt,
+      dismissedMessageId: 0,
+      pinnedStripCollapsed: true,
+      nowMs: now,
+    }) === true,
+    '恰好满 15 分钟整点边界内仍应有效'
+  );
+  assert(
+    shouldShowDynamicOTPPill({
+      lastMessageId: 10,
+      lastOtpCode: '849206',
+      unreadCount: 1,
+      lastReceivedAt: justExpiredAt,
+      dismissedMessageId: 0,
+      pinnedStripCollapsed: true,
+      nowMs: now,
+    }) === false &&
+      shouldShowDynamicOTPPill({
+        lastMessageId: 10,
+        lastOtpCode: '849206',
+        unreadCount: 3,
+        lastReceivedAt: staleAt,
+        dismissedMessageId: 0,
+        pinnedStripCollapsed: true,
+        nowMs: now,
+      }) === false,
+    '未读但时间超过 15 分钟的验证码绝不能自动变成验证码胶囊'
+  );
+  assert(
+    shouldShowDynamicOTPPill({
+      lastMessageId: 10,
+      lastOtpCode: '849206',
+      unreadCount: 1,
       lastReceivedAt: staleAt,
       dismissedMessageId: 0,
       pinnedStripCollapsed: true,
       isLiveArrival: true,
       nowMs: now,
-    }) === true,
-    '运行中实时新到达的验证码应立即激活灵动岛'
+    }) === false,
+    '切换邮箱或历史同步回填触发的旧验证码（超过 15 分钟）也不得变成验证码胶囊'
+  );
+  assert(
+    shouldShowDynamicOTPPill({
+      lastMessageId: 10,
+      lastOtpCode: '849206',
+      unreadCount: 1,
+      lastReceivedAt: '',
+      dismissedMessageId: 0,
+      pinnedStripCollapsed: true,
+      nowMs: now,
+    }) === false,
+    '缺少有效接收时间戳时不得凭历史未读数误变成验证码胶囊'
+  );
+  assert(
+    isOTPTimestampFresh(slightClockAheadAt, now) === true &&
+      isOTPTimestampFresh(farFutureAt, now) === false,
+    '应容忍轻微发件端时钟快几分钟，但拒绝异常遥远未来时间戳'
+  );
+  assert(
+    computeOTPPillExpireDelayMs(freshAt, now) === 13 * 60 * 1000 + 50 &&
+      computeOTPPillExpireDelayMs(staleAt, now) === 0,
+    '应准确计算距离 15 分钟过期的剩余自动退场延迟毫秒数'
   );
   assert(
     shouldShowDynamicOTPPill({
@@ -190,7 +263,7 @@ const enTr = (_zh: string, en: string) => en;
       pinnedStripCollapsed: true,
       nowMs: now,
     }) === false,
-    '已经点击复制或关闭过的旧验证码不应重复弹出'
+    '已经点击复制或关闭过的验证码不应重复弹出'
   );
   assert(
     shouldShowDynamicOTPPill({
@@ -203,18 +276,6 @@ const enTr = (_zh: string, en: string) => en;
       nowMs: now,
     }) === false,
     '置顶栏已展开时不重复显示验证码灵动岛'
-  );
-  assert(
-    shouldShowDynamicOTPPill({
-      lastMessageId: 10,
-      lastOtpCode: '849206',
-      unreadCount: 0,
-      lastReceivedAt: staleAt,
-      dismissedMessageId: 0,
-      pinnedStripCollapsed: true,
-      nowMs: now,
-    }) === false,
-    '超过 15 分钟且已读的陈旧验证码不应主动打扰'
   );
 }
 
@@ -263,81 +324,157 @@ const enTr = (_zh: string, en: string) => en;
   );
 }
 
-// 6. 置顶对话框超过 6 个自动折叠与展开状态切片
+// 6. 置顶对话框达到 4 个才自动折叠与展开状态切片
 {
   assert(
-    TG_MAX_VISIBLE_PINNED_DIALOGS === 6,
-    '置顶对话框直显上限应为 6 个'
+    TG_MAX_VISIBLE_PINNED_DIALOGS === 3,
+    '置顶对话框直显上限应为 3 个（达到 4 个才自动折叠）'
   );
 
   const makeItems = (count: number) =>
     Array.from({ length: count }, (_, i) => ({
       sender_key: `p${i + 1}@example.com`,
-      unread_count: i >= 6 ? i - 5 : 0, // p7: 1 未读, p8: 2 未读
+      sender_name: `Pinned ${i + 1}`,
+      unread_count: i >= 3 ? i - 2 : 0, // p4: 1 未读, p5: 2 未读, p6: 3 未读
+      is_muted: i === 3, // p4 设为静音，p5/p6 未静音
     }));
 
-  // <= 6 个：全部直显且不渲染折叠条
-  const six = partitionPinnedDialogs(makeItems(6), false, 'p6@example.com');
-  assert(six.shouldShowFoldToggle === false, '恰好 6 个置顶时不应出现折叠条');
-  assert(six.isCollapsed === false, '恰好 6 个置顶时不应折叠');
-  assert(six.visibleItems.length === 6, '恰好 6 个置顶时应全部直显');
-  assert(six.hiddenCount === 0, '恰好 6 个置顶时隐藏数应为 0');
+  // <= 3 个（1 个、2 个、3 个）：全部直显且不渲染折叠条
+  const one = partitionPinnedDialogs(makeItems(1), false, 'p1@example.com');
+  assert(
+    one.shouldShowFoldToggle === false && one.isCollapsed === false,
+    '1 个置顶时不应出现折叠条'
+  );
 
-  // > 6 个（例如 8 个）且未展开：默认折叠为前 6 个，统计隐藏未读与选中命中
-  const eightCollapsed = partitionPinnedDialogs(
-    makeItems(8),
+  const two = partitionPinnedDialogs(makeItems(2), false, 'p2@example.com');
+  assert(
+    two.shouldShowFoldToggle === false && two.isCollapsed === false,
+    '2 个置顶时不应出现折叠条'
+  );
+
+  const three = partitionPinnedDialogs(makeItems(3), false, 'p3@example.com');
+  assert(three.shouldShowFoldToggle === false, '恰好 3 个置顶时不应出现折叠条');
+  assert(three.isCollapsed === false, '恰好 3 个置顶时不应折叠');
+  assert(three.visibleItems.length === 3, '恰好 3 个置顶时应全部直显');
+  assert(three.hiddenCount === 0, '恰好 3 个置顶时隐藏数应为 0');
+
+  // 恰好 4 个（达到 4 个折叠阈值）且隐藏项为静音：默认折叠为前 3 个，隐藏 1 个静音未读
+  const fourCollapsed = partitionPinnedDialogs(
+    makeItems(4),
     false,
-    'p8@example.com'
+    'p4@example.com'
   );
   assert(
-    eightCollapsed.shouldShowFoldToggle === true,
-    '超过 6 个置顶时应显示折叠/展开切换条'
-  );
-  assert(eightCollapsed.isCollapsed === true, '超过 6 个置顶默认应处于折叠态');
-  assert(
-    eightCollapsed.visibleItems.length === 6 &&
-      eightCollapsed.visibleItems[5].sender_key === 'p6@example.com',
-    '折叠态应仅直显前 6 个置顶对话框'
-  );
-  assert(eightCollapsed.hiddenCount === 2, '8 个置顶折叠时隐藏数量应为 2');
-  assert(
-    eightCollapsed.hiddenUnreadCount === 3,
-    '应准确汇总被折叠置顶会话的未读总数 (1 + 2 = 3)'
+    fourCollapsed.shouldShowFoldToggle === true &&
+      fourCollapsed.isCollapsed === true &&
+      fourCollapsed.visibleItems.length === 3 &&
+      fourCollapsed.hiddenCount === 1,
+    '达到 4 个置顶时应自动折叠为前 3 个 + 其余 1 个'
   );
   assert(
-    eightCollapsed.hasHiddenActiveSelection === true,
-    '当当前选中会话位于被折叠的第 7+ 项时应标记命中'
+    fourCollapsed.hiddenUnreadCount === 1 &&
+      fourCollapsed.hiddenUnmutedUnreadCount === 0,
+    '仅静音置顶有未读时，总未读为 1 且未静音未读应为 0'
   );
 
-  const eightActiveVisible = partitionPinnedDialogs(
-    makeItems(8),
+  // >= 4 个（例如 6 个）且未展开：默认折叠为前 3 个，统计隐藏未读与选中命中
+  const sixCollapsed = partitionPinnedDialogs(
+    makeItems(6),
     false,
-    'p2@example.com'
+    'p6@example.com'
   );
   assert(
-    eightActiveVisible.hasHiddenActiveSelection === false,
-    '当前选中会话位于前 6 个直显项内时不应误报隐藏选中'
+    sixCollapsed.shouldShowFoldToggle === true,
+    '达到 4 个及以上置顶时应显示折叠/展开切换条'
+  );
+  assert(
+    sixCollapsed.isCollapsed === true,
+    '达到 4 个及以上置顶默认应处于折叠态'
+  );
+  assert(
+    sixCollapsed.visibleItems.length === 3 &&
+      sixCollapsed.visibleItems[2].sender_key === 'p3@example.com',
+    '折叠态应直显前 3 个置顶对话框'
+  );
+  assert(sixCollapsed.hiddenCount === 3, '6 个置顶折叠时隐藏数量应为 3');
+  assert(
+    sixCollapsed.hiddenUnreadCount === 6 &&
+      sixCollapsed.hiddenUnmutedUnreadCount === 5,
+    '应准确汇总被折叠置顶会话的总未读数 (1+2+3=6) 与未静音未读数 (2+3=5)'
+  );
+  assert(
+    sixCollapsed.hasHiddenActiveSelection === true,
+    '当当前选中会话位于被折叠的第 4+ 项时应标记命中'
   );
 
-  // > 6 个且用户点击展开：展示全部 8 个，保留收起入口
-  const eightExpanded = partitionPinnedDialogs(
-    makeItems(8),
+  const sixActiveVisible = partitionPinnedDialogs(
+    makeItems(6),
+    false,
+    'p3@example.com'
+  );
+  assert(
+    sixActiveVisible.hasHiddenActiveSelection === false,
+    '当前选中会话位于前 3 个直显项内时不应误报隐藏选中'
+  );
+
+  // >= 4 个且用户点击展开：展示全部 6 个，保留收起入口
+  const sixExpanded = partitionPinnedDialogs(
+    makeItems(6),
     true,
-    'p8@example.com'
+    'p6@example.com'
   );
   assert(
-    eightExpanded.shouldShowFoldToggle === true &&
-      eightExpanded.isCollapsed === false,
+    sixExpanded.shouldShowFoldToggle === true &&
+      sixExpanded.isCollapsed === false,
     '展开态仍应保留收起切换条'
   );
   assert(
-    eightExpanded.visibleItems.length === 8,
-    '展开态应渲染全部 8 个置顶对话框'
+    sixExpanded.visibleItems.length === 6,
+    '展开态应渲染全部 6 个置顶对话框'
   );
   assert(
-    eightExpanded.hiddenUnreadCount === 0 &&
-      eightExpanded.hasHiddenActiveSelection === false,
+    sixExpanded.hiddenUnreadCount === 0 &&
+      sixExpanded.hiddenUnmutedUnreadCount === 0 &&
+      sixExpanded.hasHiddenActiveSelection === false,
     '展开态无隐藏项，不应重复显示隐藏未读角标或隐藏选中点'
+  );
+
+  // 折叠/展开条悬停名单摘要（中英双语 + 超 4 项截断）
+  const foldTitleZh = buildPinnedFoldToggleTitle({
+    isCollapsed: true,
+    hiddenItems: sixCollapsed.hiddenItems,
+    hiddenCount: sixCollapsed.hiddenCount,
+    tr: zhTr,
+  });
+  assert(
+    foldTitleZh.includes('展开其余 3 个置顶会话：') &&
+      foldTitleZh.includes('Pinned 4 (1 未读)') &&
+      foldTitleZh.includes('Pinned 6 (3 未读)'),
+    '折叠态中文悬停提示应列出被隐藏的置顶联系人名称与未读数'
+  );
+
+  const manyCollapsed = partitionPinnedDialogs(makeItems(9), false);
+  const foldTitleEnTrunc = buildPinnedFoldToggleTitle({
+    isCollapsed: true,
+    hiddenItems: manyCollapsed.hiddenItems,
+    hiddenCount: manyCollapsed.hiddenCount,
+    tr: enTr,
+  });
+  assert(
+    foldTitleEnTrunc.includes('Show 6 more pinned chats: ') &&
+      foldTitleEnTrunc.includes('+2 more'),
+    '隐藏项超过 4 个时英文悬停提示应优雅截断并提示剩余数量'
+  );
+
+  const collapseTitleZh = buildPinnedFoldToggleTitle({
+    isCollapsed: false,
+    hiddenItems: [],
+    hiddenCount: 3,
+    tr: zhTr,
+  });
+  assert(
+    collapseTitleZh.includes('仅保留前 3 个常驻'),
+    '展开态悬停提示应说明收起后仅保留前 3 个置顶常驻'
   );
 }
 
@@ -410,7 +547,7 @@ const enTr = (_zh: string, en: string) => en;
       pinnedScrollHeight: 240,
       pinnedClientHeight: 240,
     }) === 60,
-    '1~6 个置顶对话框无内部滚动条时应直接转发纵向滑动至下方普通会话列表'
+    '折叠态或无内部滚动条时应直接转发纵向滑动至下方普通会话列表'
   );
   assert(
     resolvePinnedDialogsWheelForwardDelta({
@@ -429,6 +566,396 @@ const enTr = (_zh: string, en: string) => en;
       pinnedClientHeight: 400,
     }) === 60,
     '展开态多置顶内部滚到底后继续下滑应接力滚动下方普通会话列表'
+  );
+}
+
+// 8. 置顶舞台可见滚动宿主隔离 & 零冒泡局部容器滚动（防止横向置顶栏展开时点击第 2+ 个置顶滚偏裁切舞台）
+{
+  assert(
+    resolveActivePinnedScrollHost({
+      pinnedRailOpen: true,
+      showPinnedDialogs: false,
+    }) === 'strip',
+    '横向置顶栏展开时应锁定为 strip 宿主，禁止对底层隐藏纵向置顶列表触发滚动'
+  );
+  assert(
+    resolveActivePinnedScrollHost({
+      pinnedRailOpen: false,
+      showPinnedDialogs: true,
+    }) === 'dialogs',
+    '纵向置顶对话框可见时应路由至 dialogs 宿主'
+  );
+  assert(
+    resolveActivePinnedScrollHost({
+      pinnedRailOpen: false,
+      showPinnedDialogs: false,
+    }) === 'main',
+    '无置顶固定舞台时应路由至 main 主滚动列表'
+  );
+
+  assert(
+    computeContainerNearestScrollOffset({
+      currentScroll: 0,
+      containerStart: 100,
+      containerSize: 120,
+      contentScrollSize: 120,
+      targetStart: 160,
+      targetSize: 58,
+      paddingPx: 4,
+    }) === null,
+    '无溢出容器应返回 null，不产生任何滚动偏移'
+  );
+
+  assert(
+    computeContainerNearestScrollOffset({
+      currentScroll: 40,
+      containerStart: 100,
+      containerSize: 200,
+      contentScrollSize: 600,
+      targetStart: 130,
+      targetSize: 56,
+      paddingPx: 4,
+    }) === null,
+    '目标完全处于可视区间内时不应改动滚动位置'
+  );
+
+  assert(
+    computeContainerNearestScrollOffset({
+      currentScroll: 20,
+      containerStart: 100,
+      containerSize: 200,
+      contentScrollSize: 600,
+      targetStart: 270,
+      targetSize: 60,
+      paddingPx: 4,
+    }) === 54,
+    '超出容器底边时应仅局部下滚至恰好完整露出底边 + padding (20 + (330 - 296) = 54)'
+  );
+
+  assert(
+    computeContainerNearestScrollOffset({
+      currentScroll: 80,
+      containerStart: 100,
+      containerSize: 200,
+      contentScrollSize: 600,
+      targetStart: 76,
+      targetSize: 56,
+      paddingPx: 4,
+    }) === 52,
+    '超出容器顶边时应仅局部上滚至恰好露出顶边 + padding (80 - (104 - 76) = 52)'
+  );
+
+  const outerPinnedDockStage = { scrollTop: 0 };
+  const innerListContainer = {
+    scrollTop: 0,
+    scrollLeft: 0,
+    scrollHeight: 500,
+    scrollWidth: 320,
+    clientHeight: 200,
+    clientWidth: 320,
+    getBoundingClientRect: () => ({ top: 110, left: 0, width: 320, height: 200 }),
+  };
+  const belowFoldTarget = {
+    getBoundingClientRect: () => ({ top: 280, left: 0, width: 304, height: 58 }),
+  };
+  const didScroll = scrollChildIntoContainerNearest(
+    innerListContainer,
+    belowFoldTarget,
+    'y',
+    6
+  );
+  assert(
+    didScroll === true &&
+      innerListContainer.scrollTop === 34 &&
+      outerPinnedDockStage.scrollTop === 0,
+    'scrollChildIntoContainerNearest 应仅更新目标滚动容器 scrollTop，绝不污染外层舞台'
+  );
+}
+
+// 9. 下滑自动缩略为「胶囊底微缩圆圈头像坞」的双阈值迟滞、短列表防震荡保护与半途临时展开窥视
+{
+  // 位于列表顶部时保持完整置顶对话框
+  assert(
+    resolvePinnedScrollAutoCompact({
+      hasPinnedDialogsDock: true,
+      scrollTop: 0,
+      scrollHeight: 1600,
+      clientHeight: 520,
+      currentlyCompact: false,
+      expandedDockHeight: 146,
+      compactDockHeight: 50,
+    }) === false,
+    'scrollTop = 0 时应保持完整置顶对话框展开态'
+  );
+
+  // 轻微滑动未达 36px 进入阈值时不误触发缩略
+  assert(
+    resolvePinnedScrollAutoCompact({
+      hasPinnedDialogsDock: true,
+      scrollTop: 22,
+      scrollHeight: 1600,
+      clientHeight: 520,
+      currentlyCompact: false,
+      expandedDockHeight: 146,
+      compactDockHeight: 50,
+    }) === false,
+    '未达到 36px 迟滞上限前不触发缩略'
+  );
+
+  // 下滑达到/超过 36px 且剩余可滚余量充足时，自动缩略为胶囊底圆圈头像坞
+  assert(
+    resolvePinnedScrollAutoCompact({
+      hasPinnedDialogsDock: true,
+      scrollTop: 42,
+      scrollHeight: 1600,
+      clientHeight: 520,
+      currentlyCompact: false,
+      expandedDockHeight: 146,
+      compactDockHeight: 50,
+    }) === true,
+    '下滑超过 36px 且可滚余量充足时应自动缩略为圆圈胶囊坞'
+  );
+
+  // 已处于缩略态时，上滑至迟滞区间 (8px < scrollTop < 36px) 保持稳定不翻转，滑回 <= 8px 才还原完整对话框
+  assert(
+    resolvePinnedScrollAutoCompact({
+      hasPinnedDialogsDock: true,
+      scrollTop: 18,
+      scrollHeight: 1600,
+      clientHeight: 616,
+      currentlyCompact: true,
+      expandedDockHeight: 146,
+      compactDockHeight: 50,
+    }) === true,
+    '已缩略态在迟滞带内 (18px) 应保持稳定不回弹'
+  );
+  assert(
+    resolvePinnedScrollAutoCompact({
+      hasPinnedDialogsDock: true,
+      scrollTop: 6,
+      scrollHeight: 1600,
+      clientHeight: 616,
+      currentlyCompact: true,
+      expandedDockHeight: 146,
+      compactDockHeight: 50,
+    }) === false,
+    '上滑回到顶部 <= 8px 时应自动还原完整置顶对话框'
+  );
+
+  // 临界短列表保护：展开态仅超出 70px，若缩高 96px 会使列表不足一屏导致 scrollTop 被钳制归零，必须拦截不缩略
+  assert(
+    resolvePinnedScrollAutoCompact({
+      hasPinnedDialogsDock: true,
+      scrollTop: 48,
+      scrollHeight: 590,
+      clientHeight: 520,
+      currentlyCompact: false,
+      expandedDockHeight: 146,
+      compactDockHeight: 50,
+    }) === false,
+    '短列表缩略后可滚余量不足时应保持完整置顶对话框，杜绝高度收缩回弹震荡'
+  );
+
+  // 半途点击展开临时窥视置顶卡片后：小幅抖动不关闭，继续下滑 >= 28px 或回顶自动恢复圆圈胶囊坞
+  assert(
+    shouldDismissPinnedScrollPeek({
+      scrollTop: 128,
+      peekAnchorScrollTop: 120,
+    }) === false,
+    '临时展开窥视后微幅滑动 8px 不应立即关闭'
+  );
+  assert(
+    shouldDismissPinnedScrollPeek({
+      scrollTop: 152,
+      peekAnchorScrollTop: 120,
+    }) === true,
+    '临时展开窥视后继续下滑超过 28px 应自动重新收拢回圆圈胶囊坞'
+  );
+  assert(
+    shouldDismissPinnedScrollPeek({
+      scrollTop: 4,
+      peekAnchorScrollTop: 120,
+    }) === true,
+    '滚回列表顶部时应清除临时窥视锚点'
+  );
+}
+
+// 10. 单滚动流连续物理交接进度、相位错峰无重影曲线、帧率无关阻尼追随与停滚自愈
+{
+  // 1 个置顶（~72px）与 3 个置顶+折叠条（~221px）的自适应交接区间
+  const oneRange = computePinnedScrollMorphRange(72, 52);
+  assert(
+    oneRange.startPx >= 10 && oneRange.endPx > oneRange.startPx && oneRange.endPx <= 60,
+    '1 个置顶时应在 scrollTop > 10 后才开始交接，并在滚过尾端前完成切换'
+  );
+  const threeRange = computePinnedScrollMorphRange(221, 52);
+  assert(
+    threeRange.startPx === 161 && threeRange.endPx === 205,
+    '3 个置顶（221px）时应在底边滑入顶部 60px -> 16px 区间 [161, 205] 连续交接'
+  );
+
+  assert(
+    computePinnedScrollMorphProgress({
+      hasPinnedDialogsDock: true,
+      scrollTop: 0,
+      dialogsHeight: 221,
+      capsuleHeight: 52,
+    }) === 0 &&
+      computePinnedScrollMorphProgress({
+        hasPinnedDialogsDock: true,
+        scrollTop: 120,
+        dialogsHeight: 221,
+        capsuleHeight: 52,
+      }) === 0,
+    '尚未滑入交接带时交接进度必须恒为 0（完整清晰置顶对话框）'
+  );
+
+  const midP = computePinnedScrollMorphProgress({
+    hasPinnedDialogsDock: true,
+    scrollTop: 183,
+    dialogsHeight: 221,
+    capsuleHeight: 52,
+  });
+  assert(
+    Math.abs(midP - 0.5) < 0.01,
+    '滑至交接带正中 (183px) 时连续进度应平滑接近 0.5'
+  );
+
+  assert(
+    computePinnedScrollMorphProgress({
+      hasPinnedDialogsDock: true,
+      scrollTop: 260,
+      dialogsHeight: 221,
+      capsuleHeight: 52,
+    }) === 1,
+    '滑出交接带后交接进度应饱和为 1（悬浮胶囊完全接管）'
+  );
+
+  // 相位错峰无重影验证
+  const atStart = evaluatePinnedScrollMorphVisuals(0);
+  assert(
+    atStart.dialogsOpacity === 1 &&
+      atStart.capsuleOpacity === 0 &&
+      atStart.capsuleInteractive === false &&
+      atStart.semanticCompact === false,
+    'p=0 时应纯显示置顶对话框且胶囊完全不可交互'
+  );
+
+  const atQuarter = evaluatePinnedScrollMorphVisuals(0.25);
+  assert(
+    atQuarter.dialogsOpacity < 1 && atQuarter.capsuleOpacity === 0,
+    'p=0.25 时置顶对话框先柔和淡出，胶囊尚未介入（零重影）'
+  );
+
+  const atTwoThirds = evaluatePinnedScrollMorphVisuals(0.65);
+  assert(
+    atTwoThirds.dialogsOpacity === 0 &&
+      atTwoThirds.capsuleOpacity > 0.7 &&
+      atTwoThirds.capsuleInteractive === true,
+    'p=0.65 时置顶对话框已退净，胶囊平滑接管并恢复可点击交互'
+  );
+
+  const atEnd = evaluatePinnedScrollMorphVisuals(1);
+  assert(
+    atEnd.dialogsOpacity === 0 &&
+      atEnd.capsuleOpacity === 1 &&
+      atEnd.capsuleTranslateYPx === 0 &&
+      atEnd.capsuleScale === 1 &&
+      atEnd.semanticCompact === true,
+    'p=1 时悬浮胶囊应 100% 落位且语义切换为紧凑态'
+  );
+
+  // 帧率无关追随器：120Hz (2×8ms) 与 60Hz (1×16ms) 推进幅度应严格一致
+  const step60 = stepPinnedMorphFollower({ current: 0, target: 1, deltaMs: 16 });
+  const half120 = stepPinnedMorphFollower({ current: 0, target: 1, deltaMs: 8 });
+  const step120 = stepPinnedMorphFollower({
+    current: half120.value,
+    target: 1,
+    deltaMs: 8,
+  });
+  assert(
+    Math.abs(step60.value - step120.value) < 0.001 && !step60.settled,
+    '帧率无关追随器在 60Hz 与 120Hz 下推进曲线应严格一致，且高速跳变时不单帧瞬闪'
+  );
+
+  // 停滚自愈端点判定
+  assert(
+    resolvePinnedMorphIdleSettleTarget(0) === null &&
+      resolvePinnedMorphIdleSettleTarget(1) === null &&
+      resolvePinnedMorphIdleSettleTarget(0.32) === 0 &&
+      resolvePinnedMorphIdleSettleTarget(0.55) === 1,
+    '停滚卡在交接带中间时应向最近端点 (0/1) 自愈，端点态返回 null'
+  );
+
+  // 顶部悬浮胶囊避让留白（startPaddingPx）
+  assert(
+    computeContainerNearestScrollOffset({
+      currentScroll: 240,
+      containerStart: 100,
+      containerSize: 400,
+      contentScrollSize: 1200,
+      targetStart: 120,
+      targetSize: 56,
+      paddingPx: 6,
+      startPaddingPx: 56,
+    }) === 204,
+    '键盘向上选中被悬浮胶囊遮住半截的普通行时，应按 startPaddingPx=56 露出完整行 (240 - (156 - 120) = 204)'
+  );
+}
+
+// 14. 回归测试：左栏上下滑动触发置顶胶囊交接（pinnedRailOpen / showPinnedDialogs 翻转）时严禁篡改主列表 scrollTop
+{
+  // 场景 A：选中下方普通会话后向上滑动到顶部，置顶条从胶囊切回展开对话框（selectionChanged=false, pinnedRailOpenChanged=true, host='dialogs'）
+  const scrollUpToTop = resolveSelectionScrollSyncScope({
+    selectionChanged: false,
+    pinnedDialogsExpandedChanged: false,
+    pinnedRailOpenChanged: true,
+    host: 'dialogs',
+  });
+  assert(
+    scrollUpToTop.allowMainListScroll === false &&
+      scrollUpToTop.allowPinnedDialogsScroll === false &&
+      scrollUpToTop.allowStripScroll === false,
+    '向上滑动到顶部触发置顶条切回展开态时，不得滚动主列表将用户强拽回下方选中会话'
+  );
+
+  // 场景 B：选中上方普通会话后向下滑动切入胶囊态（selectionChanged=false, pinnedRailOpenChanged=true, host='strip'）
+  const scrollDownIntoCapsule = resolveSelectionScrollSyncScope({
+    selectionChanged: false,
+    pinnedDialogsExpandedChanged: false,
+    pinnedRailOpenChanged: true,
+    host: 'strip',
+  });
+  assert(
+    scrollDownIntoCapsule.allowMainListScroll === false &&
+      scrollDownIntoCapsule.allowStripScroll === true,
+    '向下滑入胶囊态时只允许水平对齐胶囊内选中头像，严禁滚动主列表回顶'
+  );
+
+  // 场景 C：点击展开其余置顶会话（selectionChanged=false, pinnedDialogsExpandedChanged=true, host='dialogs'）
+  const expandPinnedFold = resolveSelectionScrollSyncScope({
+    selectionChanged: false,
+    pinnedDialogsExpandedChanged: true,
+    pinnedRailOpenChanged: false,
+    host: 'dialogs',
+  });
+  assert(
+    expandPinnedFold.allowMainListScroll === false &&
+      expandPinnedFold.allowPinnedDialogsScroll === true,
+    '展开置顶折叠区时仅允许置顶托盘内部对齐，不得拉动主列表'
+  );
+
+  // 场景 D：键盘/搜索真正切换选中会话（selectionChanged=true）
+  const keyboardSwitch = resolveSelectionScrollSyncScope({
+    selectionChanged: true,
+    pinnedDialogsExpandedChanged: false,
+    pinnedRailOpenChanged: false,
+    host: 'strip',
+  });
+  assert(
+    keyboardSwitch.allowMainListScroll === true &&
+      keyboardSwitch.allowStripScroll === true,
+    '真正切换选中会话时应正常滚入主列表或置顶胶囊可视区'
   );
 }
 

@@ -4,7 +4,7 @@
 #
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/jzPPP3333/maillite-onlyin/main/install.sh | sh
-#   curl -fsSL https://raw.githubusercontent.com/jzPPP3333/maillite-onlyin/main/install.sh | sh -s -- --version v1.3.8 --dir ~/.local/bin
+#   curl -fsSL https://raw.githubusercontent.com/jzPPP3333/maillite-onlyin/main/install.sh | sh -s -- --version v1.3.12 --dir ~/.local/bin
 
 set -eu
 
@@ -28,7 +28,7 @@ EOF
 while [ $# -gt 0 ]; do
   case "$1" in
     --version|-v)
-      [ $# -ge 2 ] || { echo "Error: --version requires a value (e.g. v1.3.8)" >&2; exit 1; }
+      [ $# -ge 2 ] || { echo "Error: --version requires a value (e.g. v1.3.12)" >&2; exit 1; }
       VERSION="$2"
       shift 2
       ;;

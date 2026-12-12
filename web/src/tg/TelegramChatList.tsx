@@ -1,16 +1,21 @@
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { startTransition, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   Archive,
+  ArrowLeft,
   ChevronDown,
   ChevronRight,
   Code2,
   KeyRound,
   Loader2,
+  PanelLeft,
+  PanelLeftOpen,
   Receipt,
+  Search,
   ShieldCheck,
   SlidersHorizontal,
   Sparkles,
+  SquarePen,
   Users,
 } from 'lucide-react';
 import type {
@@ -27,21 +32,45 @@ import type {
   TGSceneKey,
 } from '../api/client';
 import { IS_LITE_EDITION } from '../edition';
+import {
+  useListDrumScroll,
+  useMiniRailDockDrum,
+} from '../hooks/useVerticalDockDrum';
+import { useUpdateAvailability } from '../hooks/useUpdateAvailability';
 import { useI18n } from '../i18n';
 import type { ResolvedTheme, ThemeMode } from '../theme';
 import { parseAccountConnectionError } from '../utils/accountError';
+import { formatUpdateBadgeHint } from '../utils/updateAvailability';
 import {
   isOfficialFeedbackEmail,
   shouldHideFeedbackBotForOfficialSelf,
 } from '../utils/officialFeedback';
 import { shouldAutoLoadNextOnScroll } from '../utils/pagination';
 import {
+  PANE_COLLAPSE_FLIP_EVENT,
+  PANE_TRANSITION_SETTLED_EVENT,
+  type PaneCollapseFlipDetail,
+  finishPaneCollapseTransition,
+  isPaneTransitioning,
+  markQuietPaneScrolling,
+} from '../utils/paneMotionCoordinator';
+import {
+  TG_MAX_VISIBLE_PINNED_DIALOGS,
+  buildPinnedFoldToggleTitle,
   buildPinnedStripToggleTitle,
+  computePinnedScrollMorphProgress,
+  computePinnedScrollMorphRange,
   computePinnedScrollSeamProgress,
+  evaluatePinnedScrollMorphVisuals,
   partitionPinnedDialogs,
-  resolvePinnedDialogsWheelForwardDelta,
+  resolveActivePinnedScrollHost,
+  resolvePinnedMorphIdleSettleTarget,
+  resolveSelectionScrollSyncScope,
+  scrollChildIntoContainerNearest,
+  shouldDismissPinnedScrollPeek,
   shouldPinDialogsDock,
   shouldShowPinnedStripRail,
+  stepPinnedMorphFollower,
 } from '../utils/tgPinnedStripState';
 import {
   TelegramChannelRow,
@@ -54,6 +83,7 @@ import { TelegramChatTopBar } from './chatlist/TelegramChatTopBar';
 import { TelegramPinnedStrip } from './chatlist/TelegramPinnedStrip';
 import {
   TG_SCENE_ORDER,
+  cleanPreviewText,
   formatSceneLabel,
   getAvatarGradient,
   getThreadTimeBucket,
@@ -101,9 +131,12 @@ interface TelegramChatListProps {
   sseConnected: boolean;
   themeMode: ThemeMode;
   resolvedTheme: ResolvedTheme;
+  desktopCollapsed?: boolean;
+  expandedWidthPx?: number | null;
   pinnedStripCollapsed?: boolean;
   onTogglePinnedStrip?: () => void;
   onToggleSidebar?: () => void;
+  onExpandSidebar?: () => void;
   onChangeViewMode: (mode: TGViewMode) => void;
   onChangeFolder: (folder: TGFolderFilter) => void;
   onChangeActiveFolder: (folderId: number) => void;
@@ -120,6 +153,7 @@ interface TelegramChatListProps {
   onOpenTriage: () => void;
   onRefreshTriage?: () => void;
   onSelectChat: (chat: ActiveChatTarget) => void;
+  onPrefetchChat?: (chat: ActiveChatTarget) => void;
   onLoadMoreThreads?: (manual?: boolean) => void;
   onPrefAction: (senderKey: string, action: TGPrefAction) => void;
   onMarkSenderRead: (senderKey: string) => void;
@@ -165,9 +199,12 @@ export const TelegramChatList: React.FC<TelegramChatListProps> = ({
   sseConnected,
   themeMode,
   resolvedTheme,
+  desktopCollapsed = false,
+  expandedWidthPx = null,
   pinnedStripCollapsed = true,
   onTogglePinnedStrip,
   onToggleSidebar,
+  onExpandSidebar,
   onChangeViewMode,
   onChangeFolder,
   onChangeActiveFolder,
@@ -184,6 +221,7 @@ export const TelegramChatList: React.FC<TelegramChatListProps> = ({
   onOpenTriage,
   onRefreshTriage,
   onSelectChat,
+  onPrefetchChat,
   onLoadMoreThreads,
   onPrefAction,
   onMarkSenderRead,
@@ -200,19 +238,51 @@ export const TelegramChatList: React.FC<TelegramChatListProps> = ({
   onSwitchClassic,
 }) => {
   const { tr } = useI18n();
+  const updateState = useUpdateAvailability();
+  const updateHint = formatUpdateBadgeHint(updateState, tr);
   const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
   const [swipedKey, setSwipedKey] = useState<string | null>(null);
   const listScrollRef = useRef<HTMLDivElement | null>(null);
   const scrollSeamHostRef = useRef<HTMLDivElement | null>(null);
-  const pinnedDockRef = useRef<HTMLDivElement | null>(null);
+  const desktopCollapsedRef = useRef(desktopCollapsed);
+  desktopCollapsedRef.current = desktopCollapsed;
+  const capsuleOverlayRef = useRef<HTMLDivElement | null>(null);
+  const capsuleVeilRef = useRef<HTMLDivElement | null>(null);
+  const stripCardRef = useRef<HTMLDivElement | null>(null);
+  const pinnedFlowSlotRef = useRef<HTMLDivElement | null>(null);
   const pinnedRowsRef = useRef<HTMLDivElement | null>(null);
+  const pinnedDialogsMotionRef = useRef<HTMLDivElement | null>(null);
   const pinnedListScrollRef = useRef<HTMLDivElement | null>(null);
   const loadMoreSentinelRef = useRef<HTMLDivElement | null>(null);
-  const [pinnedStripHeight, setPinnedStripHeight] = useState(0);
-  const [pinnedRowsHeight, setPinnedRowsHeight] = useState(0);
+  const [pinnedStripHeight, setPinnedStripHeight] = useState(52);
+  const pinnedStripHeightRef = useRef(52);
+  pinnedStripHeightRef.current = pinnedStripHeight;
+  const pinnedFlowHeightRef = useRef(0);
+  const hasPinnedDialogsDockRef = useRef(false);
+  const [scrollAutoCompact, setScrollAutoCompact] = useState(false);
+  const scrollAutoCompactRef = useRef(false);
+  scrollAutoCompactRef.current = scrollAutoCompact;
+  const [scrollPeekAnchor, setScrollPeekAnchor] = useState<number | null>(null);
+  const scrollPeekAnchorRef = useRef<number | null>(null);
+  scrollPeekAnchorRef.current = scrollPeekAnchor;
   const [pinnedDialogsExpanded, setPinnedDialogsExpanded] = useState(false);
   const onLoadMoreThreadsRef = useRef(onLoadMoreThreads);
   onLoadMoreThreadsRef.current = onLoadMoreThreads;
+
+  // 单滚动流连续物理交接状态（纯 ref + rAF 零 React 重渲染驱动 GPU 合成层）
+  const lastScrollTopRef = useRef(0);
+  const morphVisualPRef = useRef(0);
+  const morphTargetPRef = useRef(0);
+  const morphRafRef = useRef(0);
+  const morphLastTsRef = useRef(0);
+  const morphIdleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const isAutoScrollMorphActiveRef = useRef(false);
+  const isPinnedPeekingRef = useRef(false);
+  const manualStripOpenRef = useRef(false);
+  const onTogglePinnedStripRef = useRef(onTogglePinnedStrip);
+  onTogglePinnedStripRef.current = onTogglePinnedStrip;
+  const pinnedStripCollapsedRef = useRef(pinnedStripCollapsed);
+  pinnedStripCollapsedRef.current = pinnedStripCollapsed;
 
   const effectiveTotalSenders = totalSenders ?? senders.length;
   const canLoadMoreThreads =
@@ -237,23 +307,291 @@ export const TelegramChatList: React.FC<TelegramChatListProps> = ({
     }
   });
 
-  // 切换列表过滤范围或排序模式时回到顶部
-  const syncScrollSeamProgress = (scrollTop: number) => {
-    const seamHost = scrollSeamHostRef.current;
-    if (!seamHost) return;
-    const p = computePinnedScrollSeamProgress(scrollTop);
-    seamHost.style.setProperty('--tg-seam-progress', String(p));
-  };
+  const collapsedSceneKey = Object.keys(collapsedScenes)
+    .filter((k) => collapsedScenes[k])
+    .sort()
+    .join(',');
+  const drumDockDepsKey = `${viewMode}:${folder}:${activeFolderId}:${groupSortMode}:${viewingArchived}:${accountScopeId}:${senders.length}:${pinnedSenders.length}:${channels.length}:${collapsedSceneKey}`;
+
+  // 展开态主列表：仅启用方案 1 顶底微距曲面滚筒景深（平直阅读无行放大）
+  useListDrumScroll(listScrollRef, drumDockDepsKey, !desktopCollapsed);
+
+  // 收起态窄轨：启用微距垂直 macOS 程序坞（1.22x）+ 顶底滚筒 + 高速滚动防抖阻尼 + 毛玻璃跟随胶囊（复用同一单轨滚动容器零双列表重影）
+  const {
+    railShellRef: tgRailShellRef,
+    handleDockMouseMove: handleTgDockMouseMove,
+    handleDockMouseLeave: handleTgDockMouseLeave,
+    dismissDockPreview: dismissTgDockPreview,
+    renderDockTooltipPortal: renderTgDockTooltipPortal,
+  } = useMiniRailDockDrum({
+    collapsed: desktopCollapsed,
+    depsKey: drumDockDepsKey,
+    externalScrollRef: listScrollRef,
+    onReachBottom:
+      viewMode === 'sender' &&
+      canLoadMoreThreads &&
+      !loadingMoreThreads &&
+      !loadMoreThreadsFailed
+        ? () => onLoadMoreThreads?.(false)
+        : undefined,
+  });
+
+  const prefersReducedMotionNow = () =>
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  const stopPinnedMorphLoop = useCallback(() => {
+    if (morphRafRef.current !== 0) {
+      cancelAnimationFrame(morphRafRef.current);
+      morphRafRef.current = 0;
+    }
+    if (morphIdleTimerRef.current !== null) {
+      clearTimeout(morphIdleTimerRef.current);
+      morphIdleTimerRef.current = null;
+    }
+  }, []);
+
+  const clearPinnedMorphInlineStyles = useCallback(() => {
+    const stripEl = stripCardRef.current;
+    if (stripEl) {
+      stripEl.style.opacity = '';
+      stripEl.style.transform = '';
+      stripEl.style.visibility = '';
+      stripEl.style.pointerEvents = '';
+      stripEl.style.willChange = '';
+    }
+    const dlgEl = pinnedDialogsMotionRef.current;
+    if (dlgEl) {
+      dlgEl.style.opacity = '';
+      dlgEl.style.transform = '';
+      dlgEl.style.pointerEvents = '';
+      dlgEl.style.willChange = '';
+    }
+  }, []);
+
+  const applyPinnedMorphVisualsToDom = useCallback(
+    (progress: number, isAnimating = false, forceAutoMorph = false) => {
+      const veilEl = capsuleVeilRef.current;
+      const overlayEl = capsuleOverlayRef.current;
+
+      if (!forceAutoMorph && !isAutoScrollMorphActiveRef.current) {
+        clearPinnedMorphInlineStyles();
+        if (veilEl) {
+          if (manualStripOpenRef.current && !desktopCollapsedRef.current) {
+            const st = listScrollRef.current?.scrollTop ?? 0;
+            veilEl.style.opacity = String(computePinnedScrollSeamProgress(st));
+          } else {
+            veilEl.style.opacity = '0';
+          }
+        }
+        return;
+      }
+
+      const v = evaluatePinnedScrollMorphVisuals(progress);
+      const stripEl = stripCardRef.current;
+      if (stripEl) {
+        if (v.capsuleOpacity <= 0.002) {
+          stripEl.style.opacity = '0';
+          stripEl.style.transform = 'translate3d(0, -10px, 0) scale(0.962)';
+          stripEl.style.visibility = 'hidden';
+          stripEl.style.pointerEvents = 'none';
+          stripEl.style.willChange = isAnimating ? 'transform, opacity' : '';
+        } else {
+          stripEl.style.opacity = String(v.capsuleOpacity);
+          stripEl.style.transform =
+            v.capsuleOpacity >= 0.998
+              ? 'translate3d(0, 0, 0) scale(1)'
+              : `translate3d(0, ${v.capsuleTranslateYPx}px, 0) scale(${v.capsuleScale})`;
+          stripEl.style.visibility = 'visible';
+          stripEl.style.pointerEvents = v.capsuleInteractive ? 'auto' : 'none';
+          stripEl.style.willChange = isAnimating ? 'transform, opacity' : '';
+        }
+      }
+
+      if (veilEl) {
+        veilEl.style.opacity = String(v.veilOpacity);
+      }
+
+      const dlgEl = pinnedDialogsMotionRef.current;
+      if (dlgEl) {
+        if (isPinnedPeekingRef.current || progress <= 0.002) {
+          dlgEl.style.opacity = '';
+          dlgEl.style.transform = '';
+          dlgEl.style.pointerEvents = '';
+          dlgEl.style.willChange = '';
+        } else {
+          dlgEl.style.opacity = String(v.dialogsOpacity);
+          dlgEl.style.transform =
+            v.dialogsOpacity <= 0.002
+              ? 'translate3d(0, -6px, 0) scale(0.968)'
+              : `translate3d(0, ${v.dialogsTranslateYPx}px, 0) scale(${v.dialogsScale})`;
+          dlgEl.style.pointerEvents = v.dialogsOpacity < 0.25 ? 'none' : '';
+          dlgEl.style.willChange = isAnimating ? 'transform, opacity' : '';
+        }
+      }
+
+      if (overlayEl && !isPinnedPeekingRef.current) {
+        const nextMode = v.semanticCompact ? 'capsule-auto' : 'dialogs';
+        if (overlayEl.getAttribute('data-dock-mode') !== nextMode) {
+          overlayEl.setAttribute('data-dock-mode', nextMode);
+        }
+      }
+
+      if (
+        !isPinnedPeekingRef.current &&
+        v.semanticCompact !== scrollAutoCompactRef.current
+      ) {
+        scrollAutoCompactRef.current = v.semanticCompact;
+        startTransition(() => {
+          setScrollAutoCompact(v.semanticCompact);
+        });
+      }
+    },
+    [clearPinnedMorphInlineStyles]
+  );
+
+  const schedulePinnedMorphTick = useCallback(() => {
+    if (morphRafRef.current !== 0) return;
+    morphLastTsRef.current =
+      typeof performance !== 'undefined' ? performance.now() : Date.now();
+
+    const tick = (nowTs: number) => {
+      morphRafRef.current = 0;
+      const dt = Math.max(1, nowTs - morphLastTsRef.current);
+      morphLastTsRef.current = nowTs;
+
+      const step = stepPinnedMorphFollower({
+        current: morphVisualPRef.current,
+        target: morphTargetPRef.current,
+        deltaMs: dt,
+      });
+      morphVisualPRef.current = step.value;
+      applyPinnedMorphVisualsToDom(step.value, !step.settled);
+
+      if (!step.settled && isAutoScrollMorphActiveRef.current) {
+        morphRafRef.current = requestAnimationFrame(tick);
+      }
+    };
+
+    morphRafRef.current = requestAnimationFrame(tick);
+  }, [applyPinnedMorphVisualsToDom]);
+
+  const drivePinnedMorphTo = useCallback(
+    (targetProgress: number, immediate = false) => {
+      morphTargetPRef.current = targetProgress;
+      if (immediate || prefersReducedMotionNow()) {
+        if (morphRafRef.current !== 0) {
+          cancelAnimationFrame(morphRafRef.current);
+          morphRafRef.current = 0;
+        }
+        const snapped = prefersReducedMotionNow()
+          ? targetProgress >= 0.5
+            ? 1
+            : 0
+          : targetProgress;
+        morphVisualPRef.current = snapped;
+        applyPinnedMorphVisualsToDom(snapped, false);
+        return;
+      }
+      if (Math.abs(morphVisualPRef.current - targetProgress) <= 0.0025) {
+        morphVisualPRef.current = targetProgress;
+        applyPinnedMorphVisualsToDom(targetProgress, false);
+        return;
+      }
+      schedulePinnedMorphTick();
+    },
+    [applyPinnedMorphVisualsToDom, schedulePinnedMorphTick]
+  );
+
+  const syncScrollMorphFromElement = useCallback(
+    (el: HTMLDivElement, immediate = false) => {
+      if (desktopCollapsedRef.current || isPaneTransitioning()) return;
+
+      if (!isAutoScrollMorphActiveRef.current) {
+        if (manualStripOpenRef.current && capsuleVeilRef.current) {
+          capsuleVeilRef.current.style.opacity = String(
+            computePinnedScrollSeamProgress(el.scrollTop)
+          );
+        }
+        return;
+      }
+
+      const dialogsH =
+        pinnedFlowHeightRef.current ||
+        pinnedRowsRef.current?.offsetHeight ||
+        140;
+      const capsuleH = pinnedStripHeightRef.current || 52;
+      const rawP = computePinnedScrollMorphProgress({
+        hasPinnedDialogsDock: hasPinnedDialogsDockRef.current,
+        scrollTop: el.scrollTop,
+        dialogsHeight: dialogsH,
+        capsuleHeight: capsuleH,
+      });
+
+      if (scrollPeekAnchorRef.current !== null) {
+        const range = computePinnedScrollMorphRange(dialogsH, capsuleH);
+        const backNearTop = el.scrollTop <= range.startPx;
+        if (
+          backNearTop ||
+          shouldDismissPinnedScrollPeek({
+            scrollTop: el.scrollTop,
+            peekAnchorScrollTop: scrollPeekAnchorRef.current,
+          })
+        ) {
+          scrollPeekAnchorRef.current = null;
+          isPinnedPeekingRef.current = false;
+          setScrollPeekAnchor(null);
+          drivePinnedMorphTo(rawP, immediate);
+        } else {
+          drivePinnedMorphTo(0, immediate);
+        }
+        return;
+      }
+
+      drivePinnedMorphTo(rawP, immediate);
+
+      if (morphIdleTimerRef.current !== null) {
+        clearTimeout(morphIdleTimerRef.current);
+        morphIdleTimerRef.current = null;
+      }
+      if (!immediate) {
+        const settleTarget = resolvePinnedMorphIdleSettleTarget(rawP);
+        if (settleTarget !== null) {
+          morphIdleTimerRef.current = setTimeout(() => {
+            morphIdleTimerRef.current = null;
+            if (
+              !isAutoScrollMorphActiveRef.current ||
+              isPinnedPeekingRef.current
+            ) {
+              return;
+            }
+            drivePinnedMorphTo(settleTarget, false);
+          }, 115);
+        }
+      }
+    },
+    [drivePinnedMorphTo]
+  );
 
   useEffect(() => {
+    stopPinnedMorphLoop();
     if (listScrollRef.current) {
       listScrollRef.current.scrollTop = 0;
     }
+    lastScrollTopRef.current = 0;
     if (pinnedListScrollRef.current) {
       pinnedListScrollRef.current.scrollTop = 0;
     }
-    syncScrollSeamProgress(0);
+    morphVisualPRef.current = 0;
+    morphTargetPRef.current = 0;
+    scrollAutoCompactRef.current = false;
+    scrollPeekAnchorRef.current = null;
+    isPinnedPeekingRef.current = false;
+    setScrollAutoCompact(false);
+    setScrollPeekAnchor(null);
     setPinnedDialogsExpanded(false);
+    applyPinnedMorphVisualsToDom(0, false);
   }, [
     viewMode,
     folder,
@@ -261,7 +599,15 @@ export const TelegramChatList: React.FC<TelegramChatListProps> = ({
     groupSortMode,
     viewingArchived,
     accountScopeId,
+    stopPinnedMorphLoop,
+    applyPinnedMorphVisualsToDom,
   ]);
+
+  useEffect(() => {
+    return () => {
+      stopPinnedMorphLoop();
+    };
+  }, [stopPinnedMorphLoop]);
 
   // 键盘 J/K 或 Alt+↑/↓ 切换对话时保持选中项在滚动视口内可见，并自然衔接底部自动加载
   const activeSelectionKey =
@@ -273,25 +619,7 @@ export const TelegramChatList: React.FC<TelegramChatListProps> = ({
       ? `channel:${activeChat.accountId}`
       : 'otp_bot';
 
-  useEffect(() => {
-    if (!activeSelectionKey) return;
-    const pinnedScrollEl = pinnedListScrollRef.current;
-    if (pinnedScrollEl && pinnedScrollEl.clientHeight > 0) {
-      const pinnedSelected = pinnedScrollEl.querySelector<HTMLElement>(
-        '[data-tg-selected="1"]'
-      );
-      if (pinnedSelected) {
-        pinnedSelected.scrollIntoView({ block: 'nearest' });
-        return;
-      }
-    }
-    const rootEl = listScrollRef.current;
-    if (!rootEl || rootEl.clientHeight <= 0) return;
-    const selectedEl = rootEl.querySelector<HTMLElement>(
-      '[data-tg-selected="1"]'
-    );
-    selectedEl?.scrollIntoView({ block: 'nearest' });
-  }, [activeSelectionKey, pinnedDialogsExpanded]);
+    // 实际滚动同步移至 pinnedRailOpen / showPinnedDialogs 计算之后，严格隔离隐藏融转层
 
   // 底部哨兵观察器：覆盖常规滚动、高分屏首屏未满及场景分组折叠后高度收缩的自动加载
   useEffect(() => {
@@ -332,31 +660,19 @@ export const TelegramChatList: React.FC<TelegramChatListProps> = ({
     collapsedScenes,
   ]);
 
-  const forwardVerticalWheelToMainList = (deltaY: number) => {
+  const forwardVerticalWheelToMainList = useCallback((deltaY: number) => {
     if (!deltaY) return;
     const el = listScrollRef.current;
     if (!el || el.scrollHeight <= el.clientHeight + 1) return;
     el.scrollTop += deltaY;
-    syncScrollSeamProgress(el.scrollTop);
-  };
-
-  const handlePinnedDialogsWheel = (e: React.WheelEvent<HTMLDivElement>) => {
-    const innerEl = pinnedListScrollRef.current;
-    const forward = resolvePinnedDialogsWheelForwardDelta({
-      deltaY: e.deltaY,
-      pinnedScrollTop: innerEl?.scrollTop ?? 0,
-      pinnedScrollHeight: innerEl?.scrollHeight ?? 0,
-      pinnedClientHeight: innerEl?.clientHeight ?? 0,
-    });
-    if (forward !== 0) {
-      forwardVerticalWheelToMainList(forward);
-    }
-  };
+  }, []);
 
   const handleListScroll = () => {
     const el = listScrollRef.current;
     if (!el) return;
-    syncScrollSeamProgress(el.scrollTop);
+    lastScrollTopRef.current = el.scrollTop;
+    markQuietPaneScrolling(el);
+    syncScrollMorphFromElement(el, false);
     if (
       shouldAutoLoadNextOnScroll({
         scrollTop: el.scrollTop,
@@ -384,13 +700,13 @@ export const TelegramChatList: React.FC<TelegramChatListProps> = ({
     };
   }, [ctxMenu]);
 
-  const openContextMenu = (e: React.MouseEvent, thread: SenderThread) => {
+  const openContextMenu = useCallback((e: React.MouseEvent, thread: SenderThread) => {
     e.preventDefault();
     e.stopPropagation();
     const x = Math.min(e.clientX, window.innerWidth - 236);
     const y = Math.max(12, Math.min(e.clientY, window.innerHeight - 380));
     setCtxMenu({ x, y, thread });
-  };
+  }, []);
 
   const toggleSceneCollapse = (scene: TGSceneKey) => {
     setCollapsedScenes((prev) => {
@@ -435,14 +751,20 @@ export const TelegramChatList: React.FC<TelegramChatListProps> = ({
     pinnedSendersCount: pinnedSenders.length,
   });
 
-  const pinnedRailOpen = canShowPinnedRail && !pinnedStripCollapsed;
-
-  // 仅在首帧绘制完成后激活 CSS transition，避免刷新页面时闪播过渡；后续点击切换零延迟走合成层与容器平滑插值
+  // 首屏数据落定并完成首帧静态排版后再激活高度/变形 CSS transition，消除进页/刷新时置顶区从 0px 推挤列表的抽屉残帧
   const [genieReady, setGenieReady] = useState(false);
   useEffect(() => {
-    const raf = requestAnimationFrame(() => setGenieReady(true));
-    return () => cancelAnimationFrame(raf);
-  }, []);
+    if (genieReady) return;
+    if (loading && senders.length === 0 && channels.length === 0) return;
+    let raf2 = 0;
+    const raf1 = requestAnimationFrame(() => {
+      raf2 = requestAnimationFrame(() => setGenieReady(true));
+    });
+    return () => {
+      cancelAnimationFrame(raf1);
+      cancelAnimationFrame(raf2);
+    };
+  }, [genieReady, loading, senders.length, channels.length]);
 
   const pinnedStripToggleTitle = useMemo(
     () =>
@@ -506,7 +828,7 @@ export const TelegramChatList: React.FC<TelegramChatListProps> = ({
     [senders]
   );
 
-  // 纵向置顶对话框固定吸顶：在常规时间序列表下像顶部置顶栏一样常驻顶部不随列表滚走，超过 6 项自动折叠
+  // 单轨原位架构：纵向置顶对话框在展开与窄轨收起态全程常驻原位（仅在窄轨态隐去托盘外框并将同一列头像平滑水平居中），彻底消除双列表错位重影与拖出空白
   const hasPinnedDialogsDock = shouldPinDialogsDock({
     viewMode,
     viewingArchived,
@@ -515,12 +837,109 @@ export const TelegramChatList: React.FC<TelegramChatListProps> = ({
     pinnedRowsCount: pinnedRowsInList.length,
     isInitialEmptyLoading: loading && senders.length === 0,
   });
+  hasPinnedDialogsDockRef.current = hasPinnedDialogsDock;
 
   useEffect(() => {
-    if (pinnedRowsInList.length <= 6 && pinnedDialogsExpanded) {
-      setPinnedDialogsExpanded(false);
+    if (!hasPinnedDialogsDock) {
+      if (scrollAutoCompact) setScrollAutoCompact(false);
+      if (scrollPeekAnchor !== null) setScrollPeekAnchor(null);
+    }
+  }, [hasPinnedDialogsDock, scrollAutoCompact, scrollPeekAnchor]);
+
+  const canMountCapsuleDock = canShowPinnedRail || hasPinnedDialogsDock;
+  const manualStripOpen = canShowPinnedRail && !pinnedStripCollapsed;
+  const isPinnedPeeking =
+    hasPinnedDialogsDock &&
+    pinnedStripCollapsed &&
+    scrollPeekAnchor !== null;
+  const isAutoScrollMorphActive =
+    !desktopCollapsed && hasPinnedDialogsDock && !manualStripOpen;
+  manualStripOpenRef.current = manualStripOpen;
+  isPinnedPeekingRef.current = isPinnedPeeking;
+  isAutoScrollMorphActiveRef.current = isAutoScrollMorphActive;
+
+  const autoCapsuleOpen =
+    hasPinnedDialogsDock && scrollAutoCompact && !isPinnedPeeking;
+  // 展开态下胶囊栏的显隐意图（与侧栏收起态正交分离：收起态由外层 .tg-capsule-overlay 在 Frame 0 同步淡隐/淡现）
+  const expandedPinnedRailOpen = manualStripOpen || autoCapsuleOpen;
+  const pinnedRailOpen = !desktopCollapsed && expandedPinnedRailOpen;
+  const effectiveStripCollapsed = !pinnedRailOpen;
+
+  const handleTogglePinnedDockMode = useCallback(() => {
+    const isCollapsedPref = pinnedStripCollapsedRef.current;
+    const isAutoCompact = scrollAutoCompactRef.current;
+    const peekAnchor = scrollPeekAnchorRef.current;
+    const hasDialogs = hasPinnedDialogsDockRef.current;
+
+    if (hasDialogs && isAutoCompact && peekAnchor === null && isCollapsedPref) {
+      const listEl = listScrollRef.current;
+      const curScrollTop = listEl?.scrollTop ?? 0;
+      const dialogsH =
+        pinnedFlowHeightRef.current ||
+        pinnedRowsRef.current?.offsetHeight ||
+        180;
+      // 距顶部近在咫尺时直接丝滑滚回顶部展开原位对话框；身处列表深处时原地悬浮窥视，不丢失阅读位置
+      if (listEl && curScrollTop <= dialogsH + 24) {
+        listEl.scrollTo({
+          top: 0,
+          behavior: prefersReducedMotionNow() ? 'auto' : 'smooth',
+        });
+        return;
+      }
+      scrollPeekAnchorRef.current = curScrollTop;
+      isPinnedPeekingRef.current = true;
+      setScrollPeekAnchor(curScrollTop);
+      drivePinnedMorphTo(0, false);
+      return;
+    }
+
+    if (hasDialogs && isAutoCompact && peekAnchor !== null && isCollapsedPref) {
+      scrollPeekAnchorRef.current = null;
+      isPinnedPeekingRef.current = false;
+      setScrollPeekAnchor(null);
+      drivePinnedMorphTo(1, false);
+      return;
+    }
+
+    // 从手动常驻置顶栏切回置顶对话框时，若列表已滚至深处则同步激活原地窥视，确保立即可见
+    if (!isCollapsedPref && hasDialogs) {
+      const listEl = listScrollRef.current;
+      const curScrollTop = listEl?.scrollTop ?? 0;
+      const dialogsH =
+        pinnedFlowHeightRef.current ||
+        pinnedRowsRef.current?.offsetHeight ||
+        180;
+      if (listEl && curScrollTop > 24 && curScrollTop <= dialogsH + 24) {
+        listEl.scrollTo({
+          top: 0,
+          behavior: prefersReducedMotionNow() ? 'auto' : 'smooth',
+        });
+      } else if (curScrollTop > dialogsH + 24) {
+        scrollAutoCompactRef.current = true;
+        setScrollAutoCompact(true);
+        scrollPeekAnchorRef.current = curScrollTop;
+        isPinnedPeekingRef.current = true;
+        setScrollPeekAnchor(curScrollTop);
+      }
+    }
+
+    onTogglePinnedStripRef.current?.();
+  }, [drivePinnedMorphTo]);
+
+  useEffect(() => {
+    if (pinnedRowsInList.length <= TG_MAX_VISIBLE_PINNED_DIALOGS) {
+      if (pinnedDialogsExpanded) {
+        setPinnedDialogsExpanded(false);
+      }
     }
   }, [pinnedRowsInList.length, pinnedDialogsExpanded]);
+
+  const handleTogglePinnedDialogsFold = () => {
+    if (pinnedDialogsExpanded && pinnedListScrollRef.current) {
+      pinnedListScrollRef.current.scrollTop = 0;
+    }
+    setPinnedDialogsExpanded((prev) => !prev);
+  };
 
   const activeSenderKey =
     activeChat?.kind === 'sender' ? activeChat.senderKey : '';
@@ -535,68 +954,428 @@ export const TelegramChatList: React.FC<TelegramChatListProps> = ({
     [pinnedRowsInList, pinnedDialogsExpanded, activeSenderKey]
   );
 
-  const showPinnedDialogs = hasPinnedDialogsDock && !pinnedRailOpen;
+  const showPinnedDialogs =
+    hasPinnedDialogsDock && (!pinnedRailOpen || isPinnedPeeking);
+  const pinnedStripSenders = useMemo(
+    () =>
+      hasPinnedDialogsDock && pinnedRowsInList.length > 0
+        ? pinnedRowsInList
+        : pinnedSenders,
+    [hasPinnedDialogsDock, pinnedRowsInList, pinnedSenders]
+  );
+
+  const pinnedPreviewDots = useMemo(() => {
+    const dots: Array<{ gradient: string; pulse?: boolean }> = [
+      {
+        gradient: 'from-emerald-400 to-teal-500',
+        pulse: otpBot.unread_count > 0,
+      },
+    ];
+    const extra = pinnedSenders
+      .filter((p) => !showFeedbackBot || !isOfficialFeedbackEmail(p.sender_key))
+      .slice(0, 2);
+    for (const p of extra) {
+      dots.push({ gradient: getAvatarGradient(p.sender_key) });
+    }
+    const fallbacks = [
+      'from-sky-400 to-blue-500',
+      'from-violet-400 to-indigo-500',
+    ];
+    let fi = 0;
+    while (dots.length < 3) {
+      dots.push({ gradient: fallbacks[fi++] });
+    }
+    return dots;
+  }, [otpBot.unread_count, pinnedSenders, showFeedbackBot]);
+
+  const prevSelectionScrollSyncRef = useRef<{
+    selectionKey: string;
+    pinnedDialogsExpanded: boolean;
+    pinnedRailOpen: boolean;
+  }>({
+    selectionKey: '',
+    pinnedDialogsExpanded: false,
+    pinnedRailOpen: false,
+  });
+
+  useEffect(() => {
+    const prev = prevSelectionScrollSyncRef.current;
+    const selectionChanged = prev.selectionKey !== activeSelectionKey;
+    const pinnedDialogsExpandedChanged =
+      prev.pinnedDialogsExpanded !== pinnedDialogsExpanded;
+    const pinnedRailOpenChanged = prev.pinnedRailOpen !== pinnedRailOpen;
+    prevSelectionScrollSyncRef.current = {
+      selectionKey: activeSelectionKey,
+      pinnedDialogsExpanded,
+      pinnedRailOpen,
+    };
+
+    if (!activeSelectionKey) return;
+
+    const host = resolveActivePinnedScrollHost({
+      pinnedRailOpen,
+      showPinnedDialogs,
+    });
+    const scope = resolveSelectionScrollSyncScope({
+      selectionChanged,
+      pinnedDialogsExpandedChanged,
+      pinnedRailOpenChanged,
+      host,
+    });
+
+    if (scope.allowStripScroll) {
+      const stripScrollEl = capsuleOverlayRef.current?.querySelector<HTMLElement>(
+        '[data-tg-strip-scroll="1"]'
+      );
+      const stripSelected = stripScrollEl?.querySelector<HTMLElement>(
+        '[data-tg-strip-selected="1"]'
+      );
+      if (stripScrollEl && stripSelected) {
+        scrollChildIntoContainerNearest(stripScrollEl, stripSelected, 'x', 12);
+        return;
+      }
+    } else if (scope.allowPinnedDialogsScroll) {
+      const pinnedScrollEl = pinnedListScrollRef.current;
+      if (pinnedScrollEl && pinnedScrollEl.clientHeight > 0) {
+        const pinnedSelected = pinnedScrollEl.querySelector<HTMLElement>(
+          '[data-tg-selected="1"]'
+        );
+        if (pinnedSelected) {
+          scrollChildIntoContainerNearest(
+            pinnedScrollEl,
+            pinnedSelected,
+            'y',
+            4
+          );
+          return;
+        }
+      }
+    }
+
+    // 仅在选中会话本身变化时才允许自动滚动主列表，避免上下滑动触发置顶胶囊交接或展开置顶托盘时将左栏强拽回下方选中项
+    if (!scope.allowMainListScroll) return;
+
+    const rootEl = listScrollRef.current;
+    if (!rootEl || rootEl.clientHeight <= 0) return;
+    // 若胶囊栏正吸顶悬浮，只定位普通会话列表内的选中行，避免把流顶已滑出的置顶行强拉回顶
+    const selectedEl = pinnedRailOpen
+      ? rootEl.querySelector<HTMLElement>(
+          '[data-tg-main-stream="1"] [data-tg-selected="1"]'
+        )
+      : rootEl.querySelector<HTMLElement>('[data-tg-selected="1"]');
+    const topSafePad = pinnedRailOpen
+      ? (pinnedStripHeightRef.current || 52) + 6
+      : 6;
+    if (
+      selectedEl &&
+      scrollChildIntoContainerNearest(rootEl, selectedEl, 'y', 6, topSafePad)
+    ) {
+      syncScrollMorphFromElement(rootEl, false);
+    }
+  }, [
+    activeSelectionKey,
+    pinnedDialogsExpanded,
+    pinnedRailOpen,
+    showPinnedDialogs,
+    syncScrollMorphFromElement,
+  ]);
+
+  // 退场保帧：从有置顶邮箱切向 0 置顶邮箱时保留退场行 DOM 随折叠网格同步上收淡出，消除黑洞塌陷
+  const [exitingPinned, setExitingPinned] = useState<{
+    partition: typeof pinnedPartition;
+    scopeId: number;
+  } | null>(null);
+  const lastLivePinnedRef = useRef<{
+    partition: typeof pinnedPartition;
+    scopeId: number;
+  } | null>(null);
 
   useLayoutEffect(() => {
-    if (!canShowPinnedRail) {
+    if (hasPinnedDialogsDock) {
+      lastLivePinnedRef.current = {
+        partition: pinnedPartition,
+        scopeId: accountScopeId,
+      };
+      if (exitingPinned !== null) {
+        setExitingPinned(null);
+      }
+      return;
+    }
+    if (genieReady && lastLivePinnedRef.current) {
+      const snap = lastLivePinnedRef.current;
+      lastLivePinnedRef.current = null;
+      setExitingPinned(snap);
+      const timer = setTimeout(() => {
+        setExitingPinned(null);
+      }, 300);
+      return () => clearTimeout(timer);
+    }
+    lastLivePinnedRef.current = null;
+  }, [hasPinnedDialogsDock, pinnedPartition, accountScopeId, genieReady, exitingPinned]);
+
+  const effectivePinned = hasPinnedDialogsDock
+    ? { partition: pinnedPartition, scopeId: accountScopeId }
+    : exitingPinned;
+  const shouldMountPinnedDialogs = Boolean(
+    effectivePinned && effectivePinned.partition.visibleItems.length > 0
+  );
+
+  // 主会话列表双缓冲叠化状态：切换 accountScopeId 新数据到达时，旧快照原位柔和消融、新列表同帧微浮叠化
+  const currentMainRowsRef = useRef<{ rows: SenderThread[]; scopeId: number }>({
+    rows: [],
+    scopeId: accountScopeId,
+  });
+  if (viewMode === 'sender') {
+    currentMainRowsRef.current = {
+      rows: (hasPinnedDialogsDock ? unpinnedRowsInList : senders).slice(0, 8),
+      scopeId: accountScopeId,
+    };
+  }
+  const prevScopeIdForAnimRef = useRef<number>(accountScopeId);
+  const pendingScopeSnapshotRef = useRef<{
+    rows: SenderThread[];
+    scopeId: number;
+  } | null>(null);
+  const [leavingStreamSnapshot, setLeavingStreamSnapshot] = useState<{
+    rows: SenderThread[];
+    scopeId: number;
+  } | null>(null);
+  const [streamEnterEpoch, setStreamEnterEpoch] = useState(0);
+  const leavingStreamTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null
+  );
+
+  useLayoutEffect(() => {
+    if (prevScopeIdForAnimRef.current !== accountScopeId) {
+      prevScopeIdForAnimRef.current = accountScopeId;
+      if (genieReady && viewMode === 'sender') {
+        pendingScopeSnapshotRef.current = currentMainRowsRef.current;
+        const guard = setTimeout(() => {
+          pendingScopeSnapshotRef.current = null;
+        }, 450);
+        return () => clearTimeout(guard);
+      }
+    }
+  }, [accountScopeId, genieReady, viewMode]);
+
+  useLayoutEffect(() => {
+    const pending = pendingScopeSnapshotRef.current;
+    if (!pending) return;
+    pendingScopeSnapshotRef.current = null;
+    if (pending.rows.length > 0) {
+      setLeavingStreamSnapshot(pending);
+      if (leavingStreamTimerRef.current) {
+        clearTimeout(leavingStreamTimerRef.current);
+      }
+      leavingStreamTimerRef.current = setTimeout(() => {
+        setLeavingStreamSnapshot(null);
+        leavingStreamTimerRef.current = null;
+      }, 190);
+    }
+    setStreamEnterEpoch((n) => n + 1);
+  }, [senders]);
+
+  useEffect(() => {
+    return () => {
+      if (leavingStreamTimerRef.current) {
+        clearTimeout(leavingStreamTimerRef.current);
+      }
+    };
+  }, []);
+
+  // 测量悬浮胶囊高度（仅用于手动常驻置顶栏模式时的流顶精确留白，绝不在滚动期间修改高度）
+  useLayoutEffect(() => {
+    if (!canMountCapsuleDock) {
       setPinnedStripHeight(0);
       return;
     }
-    const dockEl = pinnedDockRef.current;
-    const stripEl = dockEl?.querySelector<HTMLElement>(
-      '[data-tg-pinned-strip="1"]'
-    );
+    const stripEl = stripCardRef.current;
     if (!stripEl) return;
     const measure = () => {
       const h = stripEl.offsetHeight;
       if (h > 0) {
+        pinnedStripHeightRef.current = h;
         setPinnedStripHeight((prev) => (prev === h ? prev : h));
       }
     };
     measure();
     if (typeof ResizeObserver === 'undefined') return;
-    const ro = new ResizeObserver(measure);
+    let pendingAfterPane = false;
+    const onPaneSettled = () => {
+      if (!pendingAfterPane) return;
+      pendingAfterPane = false;
+      measure();
+    };
+    window.addEventListener(PANE_TRANSITION_SETTLED_EVENT, onPaneSettled);
+    const ro = new ResizeObserver(() => {
+      if (isPaneTransitioning()) {
+        pendingAfterPane = true;
+        return;
+      }
+      measure();
+    });
     ro.observe(stripEl);
-    return () => ro.disconnect();
-  }, [
-    canShowPinnedRail,
-    viewMode,
-    showFeedbackBot,
-    otpBot.last_otp_code,
-    visiblePinnedSendersCount,
-  ]);
+    return () => {
+      window.removeEventListener(PANE_TRANSITION_SETTLED_EVENT, onPaneSettled);
+      ro.disconnect();
+    };
+  }, [canMountCapsuleDock]);
 
+  // 轻量缓存流内置顶对话框自然高度至纯 ref（0 React 重渲染），供连续交接进度实时读取
   useLayoutEffect(() => {
-    if (!hasPinnedDialogsDock) {
-      setPinnedRowsHeight(0);
+    if (!hasPinnedDialogsDock || manualStripOpen) {
+      if (!hasPinnedDialogsDock) {
+        pinnedFlowHeightRef.current = 0;
+      }
       return;
     }
     const el = pinnedRowsRef.current;
     if (!el) return;
-    const measure = () => {
+    let pendingAfterPane = false;
+    const updateFlowHeight = () => {
       const h = el.offsetHeight;
-      setPinnedRowsHeight((prev) => (prev === h ? prev : h));
+      if (h > 0) {
+        pinnedFlowHeightRef.current = h;
+        if (listScrollRef.current && isAutoScrollMorphActiveRef.current) {
+          syncScrollMorphFromElement(listScrollRef.current, true);
+        }
+      }
     };
-    measure();
-    if (typeof ResizeObserver === 'undefined') return;
-    const ro = new ResizeObserver(measure);
-    ro.observe(el);
-    return () => ro.disconnect();
+    // 侧栏开合过渡期严禁在 commitLayoutEffects 同步读取 offsetHeight 触发全文档强制回流，顺延至过渡落定帧补测
+    if (isPaneTransitioning()) {
+      pendingAfterPane = true;
+    } else {
+      updateFlowHeight();
+    }
+    const onPaneSettled = () => {
+      if (!pendingAfterPane) return;
+      pendingAfterPane = false;
+      updateFlowHeight();
+    };
+    window.addEventListener(PANE_TRANSITION_SETTLED_EVENT, onPaneSettled);
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(() => {
+        if (isPaneTransitioning()) {
+          pendingAfterPane = true;
+          return;
+        }
+        updateFlowHeight();
+      });
+      ro.observe(el);
+    }
+    return () => {
+      window.removeEventListener(PANE_TRANSITION_SETTLED_EVENT, onPaneSettled);
+      ro?.disconnect();
+    };
   }, [
     hasPinnedDialogsDock,
-    pinnedPartition.visibleItems.length,
-    pinnedPartition.shouldShowFoldToggle,
-    pinnedPartition.isCollapsed,
+    manualStripOpen,
+    desktopCollapsed,
+    pinnedRowsInList.length,
+    pinnedDialogsExpanded,
+    syncScrollMorphFromElement,
   ]);
 
-  const pinnedDockTargetHeight = pinnedRailOpen
-    ? pinnedStripHeight || 63
-    : showPinnedDialogs
-    ? pinnedRowsHeight
-    : 0;
+  // 当折叠态 / 手动模式 / 窥视态切换时同步刷新连续交接合成层，避免内联 style 残留
+  useLayoutEffect(() => {
+    if (!isAutoScrollMorphActive) {
+      stopPinnedMorphLoop();
+      morphVisualPRef.current = 0;
+      morphTargetPRef.current = 0;
+      // 侧栏开合过渡期仅清理内联合成层样式，不读取 scrollTop 避免触发强制同步回流
+      if (isPaneTransitioning()) {
+        clearPinnedMorphInlineStyles();
+        if (capsuleVeilRef.current) {
+          capsuleVeilRef.current.style.opacity = '0';
+        }
+      } else {
+        applyPinnedMorphVisualsToDom(0, false);
+      }
+      return;
+    }
+    if (isPinnedPeeking) {
+      drivePinnedMorphTo(0, false);
+      return;
+    }
+    if (isPaneTransitioning()) {
+      const onSettled = () => {
+        const curEl = listScrollRef.current;
+        if (curEl && isAutoScrollMorphActiveRef.current && !isPinnedPeekingRef.current) {
+          syncScrollMorphFromElement(curEl, true);
+        }
+      };
+      window.addEventListener(PANE_TRANSITION_SETTLED_EVENT, onSettled, { once: true });
+      return () => {
+        window.removeEventListener(PANE_TRANSITION_SETTLED_EVENT, onSettled);
+      };
+    }
+    const el = listScrollRef.current;
+    if (el) {
+      syncScrollMorphFromElement(el, true);
+    } else {
+      applyPinnedMorphVisualsToDom(0, false);
+    }
+  }, [
+    isAutoScrollMorphActive,
+    isPinnedPeeking,
+    manualStripOpen,
+    desktopCollapsed,
+    stopPinnedMorphLoop,
+    clearPinnedMorphInlineStyles,
+    applyPinnedMorphVisualsToDom,
+    drivePinnedMorphTo,
+    syncScrollMorphFromElement,
+  ]);
 
-  const useAutoPinnedDockHeight =
-    showPinnedDialogs && pinnedRowsHeight === 0;
+  // 侧栏点击收起/展开 Frame 0 同步钩子：在 0ms 即随侧栏宽度动画同步切换置顶胶囊与流内置顶对话框，彻底消除落定后二次变换
+  useEffect(() => {
+    const onCollapseFlip = (evt: Event) => {
+      const detail = (evt as CustomEvent<PaneCollapseFlipDetail>).detail;
+      if (!detail || detail.side !== 'left') return;
+      if (detail.nextCollapsed) {
+        stopPinnedMorphLoop();
+        const dlgEl = pinnedDialogsMotionRef.current;
+        if (dlgEl) {
+          dlgEl.style.opacity = '';
+          dlgEl.style.transform = '';
+          dlgEl.style.pointerEvents = '';
+          dlgEl.style.willChange = '';
+        }
+        return;
+      }
+      // 展开侧栏 Frame 0：零强制回流（复用缓存 lastScrollTopRef / pinnedFlowHeightRef）立即就位胶囊合成层
+      if (manualStripOpenRef.current) {
+        if (capsuleVeilRef.current) {
+          capsuleVeilRef.current.style.opacity = String(
+            computePinnedScrollSeamProgress(lastScrollTopRef.current)
+          );
+        }
+        return;
+      }
+      if (hasPinnedDialogsDockRef.current && !isPinnedPeekingRef.current) {
+        const dialogsH = pinnedFlowHeightRef.current || 140;
+        const capsuleH = pinnedStripHeightRef.current || 52;
+        const rawP = computePinnedScrollMorphProgress({
+          hasPinnedDialogsDock: true,
+          scrollTop: lastScrollTopRef.current,
+          dialogsHeight: dialogsH,
+          capsuleHeight: capsuleH,
+        });
+        morphVisualPRef.current = rawP;
+        morphTargetPRef.current = rawP;
+        applyPinnedMorphVisualsToDom(rawP, false, true);
+      }
+    };
+    window.addEventListener(PANE_COLLAPSE_FLIP_EVENT, onCollapseFlip);
+    return () => {
+      window.removeEventListener(PANE_COLLAPSE_FLIP_EVENT, onCollapseFlip);
+    };
+  }, [stopPinnedMorphLoop, applyPinnedMorphVisualsToDom]);
+
+  const expandedManualSpacerHeight = manualStripOpen
+    ? Math.max(0, (pinnedStripHeight || 52) - 6)
+    : 0;
 
   // 计算智能场景 5 大可折叠分组（scene 模式）
   const sceneGroups = useMemo(() => {
@@ -661,12 +1440,17 @@ export const TelegramChatList: React.FC<TelegramChatListProps> = ({
     }
   };
 
-  const renderSenderRowItem = (item: SenderThread) => {
+  const renderSenderRowItem = (
+    item: SenderThread,
+    scopeIdOverride = accountScopeId
+  ) => {
     const selected =
       activeChat?.kind === 'sender' &&
       activeChat.senderKey === item.sender_key;
     const primaryFolder =
-      activeFolderId === 0 && item.folder_ids && item.folder_ids.length > 0
+      activeFolderId === 0 &&
+      item.folder_ids &&
+      item.folder_ids.length > 0
         ? folderMap.get(item.folder_ids[0])
         : undefined;
 
@@ -678,9 +1462,11 @@ export const TelegramChatList: React.FC<TelegramChatListProps> = ({
         isSwiped={swipedKey === item.sender_key}
         primaryFolder={primaryFolder}
         groupSortMode={groupSortMode}
+        accounts={accounts}
         accountsCount={accounts.length}
-        accountScopeId={accountScopeId}
+        accountScopeId={scopeIdOverride}
         onSelectChat={onSelectChat}
+        onPrefetchChat={onPrefetchChat}
         onSwipeChange={setSwipedKey}
         onOpenContextMenu={openContextMenu}
         onMarkSenderRead={onMarkSenderRead}
@@ -689,9 +1475,93 @@ export const TelegramChatList: React.FC<TelegramChatListProps> = ({
     );
   };
 
+  const otpSelected = activeChat?.kind === 'otp_bot';
+  const showRailOtpShortcut = otpBot.total_count > 0 || accounts.length > 0;
+  const hasSidebarToggle = Boolean(onToggleSidebar || onExpandSidebar);
+
   return (
-    <aside className="w-full md:w-[344px] lg:w-[356px] shrink-0 h-full bg-tg-sidebar-light dark:bg-tg-panel border-r border-black/[0.08] dark:border-white/[0.09] flex flex-col select-none relative safe-area-top">
-      <TelegramChatTopBar
+    <>
+      <aside
+        ref={tgRailShellRef as React.RefObject<HTMLElement>}
+        onMouseMove={handleTgDockMouseMove}
+        onMouseLeave={handleTgDockMouseLeave}
+        onTransitionEnd={(e) => {
+          if (e.target === e.currentTarget && e.propertyName === 'width') {
+            finishPaneCollapseTransition('left');
+          }
+        }}
+        onClickCapture={() => {
+          if (desktopCollapsed) dismissTgDockPreview();
+        }}
+        data-collapsed={desktopCollapsed ? '1' : '0'}
+        data-motion-ready={genieReady ? '1' : '0'}
+        style={
+          expandedWidthPx
+            ? ({ '--mh-tg-left-w': `${expandedWidthPx}px` } as React.CSSProperties)
+            : undefined
+        }
+        className="tg-left-pane-shell shrink-0 h-full bg-tg-sidebar-light dark:bg-tg-panel border-r border-black/[0.08] dark:border-white/[0.09] select-none safe-area-top"
+      >
+        {/* 右缘同底色光学羽化帷幕 */}
+        <div
+          aria-hidden="true"
+          className="pane-right-feather-veil tg-pane-feather-veil"
+        />
+
+        {/* iPhone Duo 折叠磨砂半透明光学玻璃雾面层：仅在收缩/拖出过渡走廊升起，融化双舞台切换接缝，两端静止态严格归零 */}
+        <div
+          aria-hidden="true"
+          className="pane-duo-frosted-veil tg-duo-frosted-veil"
+        />
+
+        {/* 顶层常驻收合锚点按钮：悬浮于磨砂雾面层之上始终清晰锐利，双图标随折叠过半丝滑叠化 */}
+        {hasSidebarToggle && (
+          <button
+            type="button"
+            data-tg-sidebar-toggle="1"
+            onClick={(e) => {
+              e.stopPropagation();
+              const liveCollapsed = tgRailShellRef.current
+                ? tgRailShellRef.current.dataset.collapsed === '1'
+                : desktopCollapsed;
+              if (liveCollapsed) {
+                onExpandSidebar?.();
+              } else {
+                onToggleSidebar?.();
+              }
+            }}
+            title={
+              desktopCollapsed
+                ? updateHint
+                  ? `${tr('展开会话边栏 (Alt+B)', 'Expand chat sidebar (Alt+B)')} · ${updateHint}`
+                  : tr('展开会话边栏 (Alt+B)', 'Expand chat sidebar (Alt+B)')
+                : tr('收起为窄轨 (Alt+B)', 'Collapse to mini rail (Alt+B)')
+            }
+            aria-label={
+              desktopCollapsed
+                ? tr('展开会话边栏', 'Expand chat sidebar')
+                : tr('收起为窄轨', 'Collapse to mini rail')
+            }
+            className="tg-top-collapse-anchor hidden md:flex rounded-full tg-mac-icon-btn items-center justify-center cursor-pointer desktop-no-drag"
+          >
+            <span className="pane-anchor-icon-collapse inline-flex items-center justify-center">
+              <PanelLeft className="w-3.5 h-3.5" />
+            </span>
+            <span className="pane-anchor-icon-expand inline-flex items-center justify-center">
+              <PanelLeftOpen className="w-3.5 h-3.5" />
+            </span>
+            {desktopCollapsed && updateState.hasUpdate && (
+              <span
+                aria-hidden="true"
+                data-update-dot="1"
+                className="pointer-events-none absolute top-0.5 right-0.5 w-2 h-2 rounded-full bg-tg-accent dark:bg-tg-accent-soft ring-[1.5px] ring-white dark:ring-tg-panel"
+              />
+            )}
+          </button>
+        )}
+
+        <div className="tg-left-morph-stage flex flex-col h-full w-full relative">
+          <TelegramChatTopBar
         viewMode={viewMode}
         categoryCounts={categoryCounts}
         folder={folder}
@@ -710,32 +1580,16 @@ export const TelegramChatList: React.FC<TelegramChatListProps> = ({
         sseConnected={sseConnected}
         themeMode={themeMode}
         resolvedTheme={resolvedTheme}
-        canShowPinnedStrip={canShowPinnedRail}
-        pinnedStripCollapsed={pinnedStripCollapsed}
+        canShowPinnedStrip={canMountCapsuleDock}
+        pinnedStripCollapsed={effectiveStripCollapsed}
         pinnedStripToggleTitle={pinnedStripToggleTitle}
         otpBot={otpBot}
-        pinnedPreviewDots={(() => {
-          const dots: Array<{ gradient: string; pulse?: boolean }> = [
-            {
-              gradient: 'from-emerald-400 to-teal-500',
-              pulse: otpBot.unread_count > 0,
-            },
-          ];
-          const extra = pinnedSenders
-            .filter((p) => !showFeedbackBot || !isOfficialFeedbackEmail(p.sender_key))
-            .slice(0, 2);
-          for (const p of extra) {
-            dots.push({ gradient: getAvatarGradient(p.sender_key) });
-          }
-          const fallbacks = ['from-sky-400 to-blue-500', 'from-violet-400 to-indigo-500'];
-          let fi = 0;
-          while (dots.length < 3) {
-            dots.push({ gradient: fallbacks[fi++] });
-          }
-          return dots;
-        })()}
-        onTogglePinnedStrip={onTogglePinnedStrip}
+        desktopCollapsed={desktopCollapsed}
+        hideCollapseAnchor
+        pinnedPreviewDots={pinnedPreviewDots}
+        onTogglePinnedStrip={handleTogglePinnedDockMode}
         onToggleSidebar={onToggleSidebar}
+        onExpandSidebar={onExpandSidebar}
         onChangeViewMode={onChangeViewMode}
         onChangeFolder={onChangeFolder}
         onChangeActiveFolder={onChangeActiveFolder}
@@ -761,153 +1615,381 @@ export const TelegramChatList: React.FC<TelegramChatListProps> = ({
         onSwitchClassic={onSwitchClassic}
       />
 
-      {/* 顶部常驻置顶区（置顶栏 ↔ 置顶对话框原位融转，固定吸顶不随下方普通列表滚走）+ 会话主滚动列表 */}
-      <div
-        data-genie-ready={genieReady ? '1' : '0'}
-        data-morph-mode={
-          canShowPinnedRail && hasPinnedDialogsDock ? 'swap' : 'slide'
-        }
-        className="tg-genie-stage flex-1 min-h-0 flex flex-col relative overflow-hidden"
-      >
-        {(canShowPinnedRail || hasPinnedDialogsDock) && (
-          <div
-            ref={pinnedDockRef}
-            data-tg-pinned-dock="1"
-            data-dock-open={pinnedRailOpen || showPinnedDialogs ? '1' : '0'}
-            style={
-              useAutoPinnedDockHeight
-                ? undefined
-                : { height: `${pinnedDockTargetHeight}px` }
-            }
-            className="tg-pinned-dock-stage relative shrink-0 overflow-hidden"
-          >
-            {canShowPinnedRail && (
-              <TelegramPinnedStrip
-                viewMode={viewMode}
-                otpBot={otpBot}
-                pinnedSenders={pinnedSenders}
-                showFeedbackBot={showFeedbackBot}
-                feedbackUnreadCount={feedbackUnreadCount}
-                activeChat={activeChat}
-                open={pinnedRailOpen}
-                onToggleCollapse={onTogglePinnedStrip}
-                onSelectChat={onSelectChat}
-                onOpenContextMenu={openContextMenu}
-                onForwardVerticalWheel={forwardVerticalWheelToMainList}
-              />
-            )}
-
-            {hasPinnedDialogsDock && (
-              <div
-                ref={pinnedRowsRef}
-                onWheel={handlePinnedDialogsWheel}
-                data-tg-pinned-dialogs="1"
-                data-pinned-rows-visible={showPinnedDialogs ? '1' : '0'}
-                aria-hidden={!showPinnedDialogs}
-                className={`tg-pinned-rows-group ${
-                  useAutoPinnedDockHeight
-                    ? 'relative w-full'
-                    : 'absolute inset-x-0 top-0'
-                } z-10 bg-tg-sidebar-light dark:bg-tg-panel`}
-              >
+      {/* 窄轨顶部快捷槽位（与展开态第二行 .tg-subbar-collapse-grid 同频反向互补伸缩，保持下方头像列垂直坐标守恒零跳变） */}
+      {(viewingArchived || showRailOtpShortcut) && (
+        <div
+          aria-hidden={!desktopCollapsed || undefined}
+          inert={!desktopCollapsed || undefined}
+          className="tg-rail-otp-collapse-grid hidden md:grid shrink-0"
+        >
+          <div className="tg-rail-otp-collapse-inner">
+            <div className="tg-rail-otp-slot-row pt-1 pb-0.5 flex items-center">
+              {viewingArchived ? (
                 <div
-                  ref={pinnedListScrollRef}
-                  className={`px-2 overflow-x-hidden overflow-y-auto space-y-0.5 ${
-                    pinnedPartition.shouldShowFoldToggle &&
-                    !pinnedPartition.isCollapsed
-                      ? 'max-h-[min(520px,54vh)]'
-                      : 'max-h-[min(368px,50vh)]'
-                  }`}
+                  data-dock-slot="1"
+                  data-dock-title={tr('返回聊天列表', 'Back to chats')}
+                  data-dock-sub={tr('退出归档会话夹视图', 'Exit Archived Chats')}
+                  className="tg-rail-otp-anchor-slot"
                 >
-                  {pinnedPartition.visibleItems.map((item, idx) => (
-                    <div
-                      key={item.sender_key}
-                      style={
-                        { '--row-idx': Math.min(5, idx) } as React.CSSProperties
-                      }
-                      className="tg-pinned-row-item"
-                    >
-                      {renderSenderRowItem(item)}
-                    </div>
-                  ))}
-                </div>
-
-                {pinnedPartition.shouldShowFoldToggle && (
                   <button
                     type="button"
-                    data-tg-pinned-fold-toggle="1"
-                    aria-expanded={!pinnedPartition.isCollapsed}
-                    onClick={() => setPinnedDialogsExpanded((prev) => !prev)}
-                    className="w-full px-[18px] py-1.5 flex items-center justify-between gap-2 text-[11.5px] font-medium bg-[#e7e8ee]/90 hover:bg-[#dfe1e9] dark:bg-[#323338]/95 dark:hover:bg-[#3a3b42] text-[#515154] hover:text-[#1d1d1f] dark:text-tg-muted dark:hover:text-white border-t border-black/[0.05] dark:border-white/[0.06] transition-colors cursor-pointer"
+                    data-dock-item="1"
+                    onClick={() => onToggleArchivedView(false)}
+                    aria-label={tr('返回聊天列表', 'Back to chats')}
+                    className="w-12 h-12 rounded-[14px] hover:bg-black/[0.055] dark:hover:bg-white/[0.08] text-[#1d1d1f] dark:text-tg-text flex items-center justify-center transition-colors cursor-pointer"
                   >
-                    <span className="inline-flex items-center gap-1.5 min-w-0">
-                      <ChevronDown
-                        className={`w-3.5 h-3.5 shrink-0 text-[#86868b] dark:text-tg-subtle transition-transform duration-200 ${
-                          pinnedPartition.isCollapsed ? '' : 'rotate-180'
-                        }`}
-                      />
-                      <span className="truncate">
-                        {pinnedPartition.isCollapsed
-                          ? tr(
-                              `展开其余 ${pinnedPartition.hiddenCount} 个置顶会话`,
-                              `Show ${pinnedPartition.hiddenCount} more pinned`
-                            )
-                          : tr('折叠置顶会话', 'Collapse pinned chats')}
-                      </span>
-                    </span>
-
-                    {(pinnedPartition.hasHiddenActiveSelection ||
-                      pinnedPartition.hiddenUnreadCount > 0) && (
-                      <span className="inline-flex items-center gap-1.5 shrink-0">
-                        {pinnedPartition.hasHiddenActiveSelection && (
-                          <span
-                            title={tr(
-                              '当前打开的会话位于折叠置顶中',
-                              'Active chat is in folded pinned items'
-                            )}
-                            className="w-1.5 h-1.5 rounded-full bg-tg-accent dark:bg-tg-accent-soft"
-                          />
-                        )}
-                        {pinnedPartition.hiddenUnreadCount > 0 && (
-                          <span className="min-w-[18px] h-[17px] px-1.5 rounded-full bg-tg-accent text-white text-[10.5px] font-semibold flex items-center justify-center tabular-nums">
-                            {pinnedPartition.hiddenUnreadCount > 99
-                              ? '99+'
-                              : pinnedPartition.hiddenUnreadCount}
-                          </span>
-                        )}
+                    <ArrowLeft className="w-4 h-4" />
+                  </button>
+                </div>
+              ) : (
+                <div
+                  data-dock-slot="1"
+                  data-dock-title={tr('验证码速递 Bot', 'OTP Express Bot')}
+                  data-dock-badge={
+                    otpBot.unread_count > 0
+                      ? tr(`${otpBot.unread_count} 未读`, `${otpBot.unread_count} unread`)
+                      : otpBot.last_otp_code
+                      ? `[${otpBot.last_otp_code}]`
+                      : undefined
+                  }
+                  data-dock-sub={
+                    otpBot.last_subject
+                      ? cleanPreviewText(otpBot.last_subject)
+                      : tr('跨邮箱实时聚合一次性验证码', 'Real-time OTP codes across mailboxes')
+                  }
+                  className="tg-rail-otp-anchor-slot"
+                >
+                  <button
+                    type="button"
+                    data-dock-item="1"
+                    onPointerDown={(e) => {
+                      if (e.button === 0 && !otpSelected) {
+                        onPrefetchChat?.({ kind: 'otp_bot' });
+                      }
+                    }}
+                    onClick={() => onSelectChat({ kind: 'otp_bot' })}
+                    aria-label={tr('验证码速递 Bot', 'OTP Express Bot')}
+                    className={`group relative w-12 h-12 rounded-[14px] flex items-center justify-center shrink-0 transition-colors cursor-pointer ${
+                      otpSelected
+                        ? 'bg-emerald-500/16 dark:bg-emerald-500/24 ring-1 ring-emerald-500/45 dark:ring-emerald-400/50'
+                        : 'hover:bg-black/[0.055] dark:hover:bg-white/[0.08]'
+                    }`}
+                  >
+                    <div className="w-10.5 h-10.5 rounded-full bg-gradient-to-br from-emerald-400 to-teal-600 flex items-center justify-center text-white shadow-2xs">
+                      <KeyRound className="w-4.5 h-4.5" />
+                    </div>
+                    {otpBot.unread_count > 0 && (
+                      <span className="pointer-events-none absolute top-0.5 right-0.5 min-w-[17px] h-[17px] px-1 rounded-full bg-emerald-600 text-white text-[10px] font-bold flex items-center justify-center tabular-nums border-[1.5px] border-tg-sidebar-light dark:border-tg-panel shadow-2xs">
+                        {otpBot.unread_count > 99 ? '99+' : otpBot.unread_count}
                       </span>
                     )}
                   </button>
-                )}
-              </div>
-            )}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 单滚动流置顶架构：流内置顶对话框与普通会话同轨 1:1 自然滑动 + 顶层悬浮毛玻璃胶囊连续 GPU 物理交接（0 重排、0 跳移、0 重影） */}
+      <div
+        data-genie-ready={genieReady ? '1' : '0'}
+        data-morph-mode={
+          canMountCapsuleDock && hasPinnedDialogsDock ? 'swap' : 'slide'
+        }
+        className="tg-genie-stage w-full min-w-0 max-w-full flex-1 min-h-0 flex flex-col relative overflow-hidden"
+      >
+        {/* 顶层绝对定位悬浮胶囊层（不占文档流高度，滚动交接 100% 纯 GPU transform/opacity，绝不引发下方列表重排与跳移） */}
+        {canMountCapsuleDock && (
+          <div
+            ref={capsuleOverlayRef}
+            data-tg-capsule-overlay="1"
+            data-dock-mode={
+              manualStripOpen
+                ? 'capsule-manual'
+                : autoCapsuleOpen
+                ? 'capsule-auto'
+                : showPinnedDialogs
+                ? 'dialogs'
+                : 'closed'
+            }
+            className="tg-capsule-overlay pointer-events-none absolute inset-x-0 top-0 z-25"
+          >
+            <div
+              ref={capsuleVeilRef}
+              aria-hidden="true"
+              className="tg-capsule-top-veil pointer-events-none absolute inset-x-0 top-0"
+            />
+            <TelegramPinnedStrip
+              stripRootRef={stripCardRef}
+              scrollDriven={isAutoScrollMorphActive}
+              viewMode={viewMode}
+              otpBot={otpBot}
+              pinnedSenders={pinnedStripSenders}
+              showQuickBots={
+                activeFolderId === 0 &&
+                accountScopeId === 0 &&
+                folder === 'all'
+              }
+              showFeedbackBot={showFeedbackBot}
+              feedbackUnreadCount={feedbackUnreadCount}
+              hasExpandableDialogs={hasPinnedDialogsDock}
+              autoCompacted={hasPinnedDialogsDock && pinnedStripCollapsed}
+              activeChat={activeChat}
+              open={expandedPinnedRailOpen}
+              ariaHidden={!pinnedRailOpen}
+              onToggleCollapse={handleTogglePinnedDockMode}
+              onSelectChat={onSelectChat}
+              onPrefetchChat={onPrefetchChat}
+              onOpenContextMenu={openContextMenu}
+              onForwardVerticalWheel={forwardVerticalWheelToMainList}
+            />
           </div>
         )}
 
-        {/* 会话主滚动列表 + 顶部交界动态羽化衔接帷幕（静止态清透微边，滚动态平滑转化余弦渐隐与悬浮纵深微影） */}
+        {/* 唯一全高主滚动列表（clientHeight 恒定不变，彻底消除 height 动画导致的 ResizeObserver 与全树重排风暴） */}
         <div
           ref={scrollSeamHostRef}
           data-pinned-dock-active={
             pinnedRailOpen || showPinnedDialogs ? '1' : '0'
           }
-          className="tg-scroll-seam-host relative flex-1 min-h-0 flex flex-col"
+          className="tg-scroll-seam-host w-full min-w-0 max-w-full relative flex-1 min-h-0 flex flex-col"
         >
-          <div
-            aria-hidden="true"
-            data-tg-pinned-hairline="1"
-            className="tg-pinned-dock-hairline pointer-events-none absolute inset-x-0 top-0 h-px z-20"
-          />
-          <div
-            aria-hidden="true"
-            data-tg-scroll-seam="1"
-            className="tg-pinned-scroll-seam pointer-events-none absolute inset-x-0 top-0 h-[26px] z-10"
-          />
+          {leavingStreamSnapshot && leavingStreamSnapshot.rows.length > 0 && (
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-x-0 top-0 bottom-0 overflow-hidden px-2 pt-1.5 space-y-0.5 z-[4] tg-scope-stream-leaving"
+            >
+              {leavingStreamSnapshot.rows.map((item) =>
+                renderSenderRowItem(item, leavingStreamSnapshot.scopeId)
+              )}
+            </div>
+          )}
 
           <div
             ref={listScrollRef}
             onScroll={handleListScroll}
-            className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden px-2 pt-1.5 pb-[calc(4rem+env(safe-area-inset-bottom,0px))] space-y-0.5"
+            className="tg-pane-list-scroll pane-quiet-scrollbar w-full min-w-0 max-w-full flex-1 min-h-0 overflow-y-auto overflow-x-hidden px-2 pt-1.5 pb-[calc(4rem+env(safe-area-inset-bottom,0px))]"
           >
+            <div className="tg-pane-list-clip w-full min-w-0 max-w-full">
+              <div className="tg-pane-list-track">
+                {/* 手动常驻置顶栏留白占位：仅在手动展开胶囊态时撑出胶囊高度，侧栏收起/展开时由 CSS 在 Frame 0 同步过渡至 0px */}
+                {canMountCapsuleDock && (
+                  <div
+                    aria-hidden="true"
+                    data-tg-capsule-spacer="1"
+                    style={
+                      {
+                        '--tg-capsule-spacer-h': `${expandedManualSpacerHeight}px`,
+                      } as React.CSSProperties
+                    }
+                    className="tg-capsule-flow-spacer shrink-0"
+                  />
+                )}
+
+                {/* 流内置顶对话框（与普通会话同轨自然上滑，支持半途点击灵动岛原地 sticky 悬浮窥视与窄轨同轴居中） */}
+                {shouldMountPinnedDialogs && effectivePinned && (() => {
+                  const basePinnedItems =
+                    effectivePinned.partition.visibleItems.slice(
+                      0,
+                      TG_MAX_VISIBLE_PINNED_DIALOGS
+                    );
+                  const extraPinnedItems = effectivePinned.partition.isCollapsed
+                    ? effectivePinned.partition.hiddenItems
+                    : effectivePinned.partition.visibleItems.slice(
+                        TG_MAX_VISIBLE_PINNED_DIALOGS
+                      );
+                  const hasUrgentHiddenUnread =
+                    effectivePinned.partition.hiddenUnmutedUnreadCount > 0;
+                  const expandedFlowGridOpen =
+                    hasPinnedDialogsDock && !manualStripOpen;
+                  const flowGridOpen =
+                    hasPinnedDialogsDock && (desktopCollapsed || !manualStripOpen);
+
+                  return (
+                    <div
+                      ref={pinnedFlowSlotRef}
+                      data-tg-pinned-dock="1"
+                      data-has-pinned-dock={hasPinnedDialogsDock ? '1' : '0'}
+                      data-dock-open={flowGridOpen ? '1' : '0'}
+                      data-dock-mode={
+                        manualStripOpen
+                          ? 'capsule-manual'
+                          : autoCapsuleOpen
+                          ? 'capsule-auto'
+                          : flowGridOpen
+                          ? 'dialogs'
+                          : 'closed'
+                      }
+                      data-pinned-grid-open={expandedFlowGridOpen ? '1' : '0'}
+                      data-pinned-peek={isPinnedPeeking ? '1' : '0'}
+                      className="tg-pinned-flow-grid"
+                    >
+                      <div className="tg-pinned-flow-grid-inner">
+                        <div
+                          ref={pinnedRowsRef}
+                          data-tg-pinned-dialogs="1"
+                          data-pinned-rows-visible={flowGridOpen ? '1' : '0'}
+                          aria-hidden={!flowGridOpen || (autoCapsuleOpen && !desktopCollapsed)}
+                          inert={!flowGridOpen || (autoCapsuleOpen && !desktopCollapsed) || undefined}
+                          className="tg-pinned-rows-group -mx-[3px] pb-1.5"
+                        >
+                          <div
+                            ref={pinnedDialogsMotionRef}
+                            className="tg-pinned-dialogs-motion"
+                          >
+                            <div className="tg-pinned-tray-card rounded-[13px] p-[2px] flex flex-col overflow-hidden">
+                              <div
+                                ref={pinnedListScrollRef}
+                                onScroll={(e) => markQuietPaneScrolling(e.currentTarget)}
+                                className={`pane-quiet-scrollbar flex-1 min-h-0 overflow-x-hidden ${
+                                  effectivePinned.partition.shouldShowFoldToggle &&
+                                  !effectivePinned.partition.isCollapsed
+                                    ? 'overflow-y-auto max-h-[min(420px,48vh)]'
+                                    : 'overflow-y-hidden'
+                                }`}
+                              >
+                                <div className="space-y-0.5">
+                                  {basePinnedItems.map((item) => (
+                                    <div
+                                      key={item.sender_key}
+                                      className="tg-pinned-row-item"
+                                    >
+                                      {renderSenderRowItem(item, effectivePinned.scopeId)}
+                                    </div>
+                                  ))}
+                                </div>
+
+                                {extraPinnedItems.length > 0 && (
+                                  <div
+                                    data-expanded={
+                                      !effectivePinned.partition.isCollapsed ? '1' : '0'
+                                    }
+                                    aria-hidden={
+                                      effectivePinned.partition.isCollapsed || undefined
+                                    }
+                                    inert={
+                                      effectivePinned.partition.isCollapsed || undefined
+                                    }
+                                    className="tg-pinned-extra-grid"
+                                  >
+                                    <div className="tg-pinned-extra-grid-inner">
+                                      <div className="pt-0.5 space-y-0.5">
+                                        {extraPinnedItems.map((item) => (
+                                          <div
+                                            key={item.sender_key}
+                                            className="tg-pinned-row-item"
+                                          >
+                                            {renderSenderRowItem(item, effectivePinned.scopeId)}
+                                          </div>
+                                        ))}
+                                      </div>
+                                    </div>
+                                  </div>
+                                )}
+                              </div>
+
+                              {effectivePinned.partition.shouldShowFoldToggle && (
+                                <button
+                                  type="button"
+                                  data-tg-pinned-fold-toggle="1"
+                                  aria-expanded={!effectivePinned.partition.isCollapsed}
+                                  title={buildPinnedFoldToggleTitle({
+                                    isCollapsed: effectivePinned.partition.isCollapsed,
+                                    hiddenItems: effectivePinned.partition.hiddenItems,
+                                    hiddenCount: effectivePinned.partition.hiddenCount,
+                                    tr,
+                                  })}
+                                  onClick={handleTogglePinnedDialogsFold}
+                                  className="tg-pinned-fold-btn mt-0.5 shrink-0 w-full px-2.5 py-1 rounded-[9px] flex items-center justify-between gap-2 text-left text-[11px] font-medium hover:bg-black/[0.045] dark:hover:bg-white/[0.06] text-[#6e6e73] hover:text-[#1d1d1f] dark:text-tg-muted dark:hover:text-white overflow-hidden transition-colors cursor-pointer"
+                                >
+                                  <span className="inline-flex items-center gap-1.5 min-w-0">
+                                    <span className="tg-pinned-fold-chevron-wrap relative inline-flex items-center justify-center shrink-0">
+                                      <ChevronDown
+                                        className={`w-3.5 h-3.5 shrink-0 text-[#86868b] dark:text-tg-subtle transition-transform duration-200 ${
+                                          effectivePinned.partition.isCollapsed
+                                            ? ''
+                                            : 'rotate-180'
+                                        }`}
+                                      />
+                                      {effectivePinned.partition.isCollapsed &&
+                                        (effectivePinned.partition.hiddenUnreadCount > 0 ||
+                                          effectivePinned.partition
+                                            .hasHiddenActiveSelection) && (
+                                          <span
+                                            aria-hidden="true"
+                                            className={`tg-row-rail-badge pointer-events-none absolute -top-0.5 -right-1 w-1.5 h-1.5 rounded-full ${
+                                              hasUrgentHiddenUnread ||
+                                              effectivePinned.partition
+                                                .hasHiddenActiveSelection
+                                                ? 'bg-tg-accent dark:bg-tg-accent-soft'
+                                                : 'bg-[#7c7c82] dark:bg-[#8e8e93]'
+                                            }`}
+                                          />
+                                        )}
+                                    </span>
+                                    <span className="tg-row-detail-col tg-pinned-fold-label truncate">
+                                      {effectivePinned.partition.isCollapsed
+                                        ? tr(
+                                            `展开其余 ${effectivePinned.partition.hiddenCount} 个置顶会话`,
+                                            `Show ${effectivePinned.partition.hiddenCount} more pinned`
+                                          )
+                                        : tr('折叠置顶会话', 'Collapse pinned chats')}
+                                    </span>
+                                  </span>
+
+                                  {(effectivePinned.partition.hasHiddenActiveSelection ||
+                                    effectivePinned.partition.hiddenUnreadCount > 0) && (
+                                    <span className="tg-row-detail-col inline-flex items-center gap-1.5 shrink-0">
+                                      {effectivePinned.partition
+                                        .hasHiddenActiveSelection && (
+                                        <span
+                                          title={tr(
+                                            '当前打开的会话位于折叠置顶中',
+                                            'Active chat is in folded pinned items'
+                                          )}
+                                          className="w-1.5 h-1.5 rounded-full bg-tg-accent dark:bg-tg-accent-soft"
+                                        />
+                                      )}
+                                      {effectivePinned.partition.hiddenUnreadCount > 0 && (
+                                        <span
+                                          className={`min-w-[18px] h-[17px] px-1.5 rounded-full text-[10.5px] font-semibold flex items-center justify-center tabular-nums ${
+                                            hasUrgentHiddenUnread
+                                              ? 'bg-tg-accent text-white'
+                                              : 'bg-black/26 text-white dark:bg-white/24 dark:text-tg-text'
+                                          }`}
+                                        >
+                                          {effectivePinned.partition.hiddenUnreadCount > 99
+                                            ? '99+'
+                                            : effectivePinned.partition.hiddenUnreadCount}
+                                        </span>
+                                      )}
+                                    </span>
+                                  )}
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          {/* 窄轨收起态置顶与普通头像列之间的居中微细分隔线 */}
+                          <div
+                            aria-hidden="true"
+                            data-tg-pinned-hairline="1"
+                            className="tg-pinned-dock-hairline pointer-events-none"
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })()}
+
+                <div
+                  key={`scope-stream-${streamEnterEpoch}`}
+                  data-tg-main-stream="1"
+                  className={`space-y-0.5 ${
+                    streamEnterEpoch > 0 ? 'tg-scope-stream-entering' : ''
+                  }`}
+                >
         {/* 联系人视图下的邮箱连接异常提示与逐项一键重认证入口 */}
         {viewMode === 'sender' && (() => {
           const targetErrors =
@@ -929,7 +2011,7 @@ export const TelegramChatList: React.FC<TelegramChatListProps> = ({
             return (
               <div
                 onClick={() => onEditAccount(primaryAcc)}
-                className="mx-0.5 mb-1.5 p-2.5 rounded-xl bg-rose-50/90 hover:bg-rose-100/70 dark:bg-rose-950/35 dark:hover:bg-rose-950/50 border border-rose-200/90 dark:border-rose-500/35 cursor-pointer transition-colors space-y-1.5"
+                className="tg-list-full-only mx-0.5 mb-1.5 p-2.5 rounded-xl bg-rose-50/90 hover:bg-rose-100/70 dark:bg-rose-950/35 dark:hover:bg-rose-950/50 border border-rose-200/90 dark:border-rose-500/35 cursor-pointer transition-colors space-y-1.5"
               >
                 <div className="flex items-center justify-between gap-2">
                   <div className="min-w-0 flex items-center gap-1.5 text-xs font-semibold text-rose-800 dark:text-rose-200">
@@ -966,7 +2048,7 @@ export const TelegramChatList: React.FC<TelegramChatListProps> = ({
           }
 
           return (
-            <div className="mx-0.5 mb-1.5 p-2 rounded-xl bg-rose-50/90 dark:bg-rose-950/35 border border-rose-200/90 dark:border-rose-500/35 space-y-1.5">
+            <div className="tg-list-full-only mx-0.5 mb-1.5 p-2 rounded-xl bg-rose-50/90 dark:bg-rose-950/35 border border-rose-200/90 dark:border-rose-500/35 space-y-1.5">
               <div className="px-1 flex items-center justify-between gap-2 text-[11.5px] font-semibold text-rose-800 dark:text-rose-200">
                 <span className="inline-flex items-center gap-1.5">
                   <AlertCircle className="w-3.5 h-3.5 text-rose-600 dark:text-rose-400 shrink-0" />
@@ -1029,34 +2111,61 @@ export const TelegramChatList: React.FC<TelegramChatListProps> = ({
           );
         })()}
 
-        {/* 顶部折叠「归档会话夹 (Archived Chats)」入口 */}
+          {/* 顶部折叠「归档会话夹 (Archived Chats)」入口 */}
         {showArchiveBanner && (
           <div
-            onClick={() => onToggleArchivedView(true)}
-            className="tg-chat-row flex items-center gap-2.5 px-2.5 py-2 rounded-[10px] cursor-pointer"
+            data-drum-anchor="1"
+            data-dock-slot="1"
+            data-dock-title={tr('归档聊天', 'Archived Chats')}
+            data-dock-badge={
+              archived.unread_count > 0
+                ? tr(`${archived.unread_count} 未读`, `${archived.unread_count} unread`)
+                : `${archived.thread_count}`
+            }
+            data-dock-sub={tr(
+              `已折叠 ${archived.thread_count} 个通知或低频发件人`,
+              `${archived.thread_count} low-priority ${
+                archived.thread_count === 1 ? 'sender' : 'senders'
+              } folded`
+            )}
           >
-            <div className="w-10 h-10 rounded-full bg-black/[0.06] dark:bg-white/[0.08] text-[#6e6e73] dark:text-tg-muted flex items-center justify-center shrink-0">
-              <Archive className="w-4 h-4" />
-            </div>
-            <div className="min-w-0 flex-1 flex items-center justify-between gap-2">
-              <div className="min-w-0">
-                <div className="text-[13px] font-semibold text-[#1d1d1f] dark:text-tg-text">
-                  {tr('归档聊天', 'Archived Chats')}
-                </div>
-                <div className="text-[11.5px] text-[#86868b] dark:text-tg-subtle truncate">
-                  {tr(
-                    `已折叠 ${archived.thread_count} 个通知或低频发件人`,
-                    `${archived.thread_count} low-priority ${
-                      archived.thread_count === 1 ? 'sender' : 'senders'
-                    } folded`
-                  )}
-                </div>
+            <div
+              data-drum-target="1"
+              data-dock-item="1"
+              onClick={() => onToggleArchivedView(true)}
+              className="tg-chat-row flex items-center gap-2.5 px-2.5 py-2 rounded-[10px] cursor-pointer"
+            >
+              <div className="relative w-10.5 h-10.5 rounded-full bg-black/[0.06] dark:bg-white/[0.08] text-[#6e6e73] dark:text-tg-muted flex items-center justify-center shrink-0">
+                <Archive className="w-4 h-4" />
+                {archived.unread_count > 0 && (
+                  <span
+                    aria-hidden={!desktopCollapsed}
+                    className="tg-row-rail-badge pointer-events-none absolute -top-1 -right-1 min-w-[17px] h-[17px] px-1 rounded-full bg-[#7c7c82] dark:bg-[#636366] text-white text-[10px] font-bold flex items-center justify-center tabular-nums border-[1.5px] border-[var(--tg-row-bg)] shadow-2xs"
+                  >
+                    {archived.unread_count > 99 ? '99+' : archived.unread_count}
+                  </span>
+                )}
               </div>
-              {archived.unread_count > 0 && (
-                <span className="shrink-0 min-w-[18px] h-[18px] px-1.5 rounded-full bg-black/24 text-white dark:bg-white/22 dark:text-tg-text text-[11px] font-semibold flex items-center justify-center tabular-nums">
-                  {archived.unread_count > 99 ? '99+' : archived.unread_count}
-                </span>
-              )}
+              <div className="tg-row-detail-col min-w-0 flex-1 overflow-hidden flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="text-[13px] font-semibold text-[#1d1d1f] dark:text-tg-text">
+                    {tr('归档聊天', 'Archived Chats')}
+                  </div>
+                  <div className="text-[11.5px] text-[#86868b] dark:text-tg-subtle truncate">
+                    {tr(
+                      `已折叠 ${archived.thread_count} 个通知或低频发件人`,
+                      `${archived.thread_count} low-priority ${
+                        archived.thread_count === 1 ? 'sender' : 'senders'
+                      } folded`
+                    )}
+                  </div>
+                </div>
+                {archived.unread_count > 0 && (
+                  <span className="shrink-0 min-w-[18px] h-[18px] px-1.5 rounded-full bg-black/24 text-white dark:bg-white/22 dark:text-tg-text text-[11px] font-semibold flex items-center justify-center tabular-nums">
+                    {archived.unread_count > 99 ? '99+' : archived.unread_count}
+                  </span>
+                )}
+              </div>
             </div>
           </div>
         )}
@@ -1138,26 +2247,31 @@ export const TelegramChatList: React.FC<TelegramChatListProps> = ({
               <div key={group.scene} className="mb-1">
                 <button
                   type="button"
+                  title={
+                    desktopCollapsed
+                      ? `${formatSceneLabel(group.scene, tr)} (${group.items.length})`
+                      : undefined
+                  }
                   onClick={() => toggleSceneCollapse(group.scene)}
-                  className="w-full px-2.5 py-1.5 rounded-xl flex items-center justify-between gap-2 text-xs font-semibold text-slate-600 hover:bg-slate-100/80 dark:text-tg-muted dark:hover:bg-tg-surface transition-colors cursor-pointer"
+                  className="tg-scene-header-btn w-full px-2.5 py-1.5 rounded-xl flex items-center justify-between gap-2 text-xs font-semibold text-slate-600 hover:bg-slate-100/80 dark:text-tg-muted dark:hover:bg-tg-surface overflow-hidden transition-colors cursor-pointer"
                 >
                   <span className="inline-flex items-center gap-1.5 min-w-0">
                     <ChevronRight
-                      className={`w-3.5 h-3.5 text-slate-400 transition-transform ${
+                      className={`tg-scene-chevron w-3.5 h-3.5 text-slate-400 shrink-0 transition-transform ${
                         group.collapsed ? '' : 'rotate-90'
                       }`}
                     />
                     {renderSceneIcon(group.scene)}
-                    <span className="truncate">
+                    <span className="tg-row-detail-col truncate">
                       {formatSceneLabel(group.scene, tr)}
                     </span>
-                    <span className="text-[11px] font-normal text-slate-400 dark:text-tg-faint tabular-nums">
+                    <span className="tg-row-detail-col text-[11px] font-normal text-slate-400 dark:text-tg-faint tabular-nums">
                       {group.items.length}
                     </span>
                   </span>
 
                   {group.unreadTotal > 0 && (
-                    <span className="px-1.5 py-[1px] rounded-full bg-tg-accent/14 text-tg-accent-ink dark:bg-tg-elevated dark:text-tg-accent-soft text-[10.5px] font-semibold tabular-nums">
+                    <span className="tg-row-detail-col px-1.5 py-[1px] rounded-full bg-tg-accent/14 text-tg-accent-ink dark:bg-tg-elevated dark:text-tg-accent-soft text-[10.5px] font-semibold tabular-nums shrink-0">
                       {tr(
                         `${group.unreadTotal} 未读`,
                         `${group.unreadTotal} unread`
@@ -1177,7 +2291,7 @@ export const TelegramChatList: React.FC<TelegramChatListProps> = ({
             unreadFirstRows.map(({ item, tier, showTierHeader }) => (
               <React.Fragment key={item.sender_key}>
                 {showTierHeader && (
-                  <div className="px-2.5 pt-2.5 pb-1 text-[11px] font-semibold text-slate-400 dark:text-tg-faint select-none">
+                  <div className="tg-list-full-only px-2.5 pt-2.5 pb-1 text-[11px] font-semibold text-slate-400 dark:text-tg-faint select-none whitespace-nowrap">
                     {tier === 'unread'
                       ? tr('待处理 · 未读会话', 'Needs Attention · Unread')
                       : tier === 'starred'
@@ -1223,6 +2337,7 @@ export const TelegramChatList: React.FC<TelegramChatListProps> = ({
                 rawAccount={rawAccount}
                 selected={selected}
                 onSelectChat={onSelectChat}
+                onPrefetchChat={onPrefetchChat}
                 onSyncAccount={onSyncAccount}
                 onFullSyncAccount={onFullSyncAccount}
                 onEditAccount={onEditAccount}
@@ -1232,7 +2347,7 @@ export const TelegramChatList: React.FC<TelegramChatListProps> = ({
         )}
 
         {canLoadMoreThreads && (
-          <div ref={loadMoreSentinelRef} className="py-2.5 px-2 text-center">
+          <div ref={loadMoreSentinelRef} className="tg-list-full-only py-2.5 px-2 text-center">
             <button
               type="button"
               disabled={loadingMoreThreads}
@@ -1267,9 +2382,48 @@ export const TelegramChatList: React.FC<TelegramChatListProps> = ({
             </button>
           </div>
         )}
+                </div>
+              </div>
+            </div>
           </div>
         </div>
       </div>
+
+      {/* 窄轨底部快捷工具座（左贴窄轨中轴线，与上方唯一头像列同轴垂直收放） */}
+      <div
+        aria-hidden={!desktopCollapsed || undefined}
+        inert={!desktopCollapsed || undefined}
+        className="tg-rail-bottom-dock-grid hidden md:grid shrink-0"
+      >
+        <div className="tg-rail-bottom-dock-inner">
+          <div className="tg-rail-bottom-dock-col py-2 border-t border-black/[0.07] dark:border-white/[0.08] flex flex-col items-center gap-1.5">
+            {!IS_LITE_EDITION && (
+              <button
+                type="button"
+                onClick={onOpenCompose}
+                title={tr('撰写新邮件 (C)', 'Compose new email (C)')}
+                aria-label={tr('撰写新邮件', 'New email')}
+                className="w-9 h-9 rounded-xl bg-tg-accent hover:bg-tg-accent-hover text-white flex items-center justify-center shadow-2xs transition-colors cursor-pointer"
+              >
+                <SquarePen className="w-4 h-4" />
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onOpenPalette}
+              title={tr('聚光灯全文搜索 (⌘K)', 'Spotlight Search (⌘K)')}
+              aria-label={tr('搜索', 'Search')}
+              className="w-9 h-9 rounded-xl hover:bg-black/[0.06] dark:hover:bg-white/[0.09] text-[#6e6e73] hover:text-[#1d1d1f] dark:text-tg-muted dark:hover:text-white flex items-center justify-center transition-colors cursor-pointer"
+            >
+              <Search className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      </div>
+        </div>
+      </aside>
+
+      {renderTgDockTooltipPortal()}
 
       {ctxMenu && (
         <TelegramChatContextMenu
@@ -1284,6 +2438,6 @@ export const TelegramChatList: React.FC<TelegramChatListProps> = ({
           onEditSenderAlias={onEditSenderAlias}
         />
       )}
-    </aside>
+    </>
   );
 };

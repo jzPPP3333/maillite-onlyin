@@ -4,6 +4,8 @@ import {
   CheckCheck,
   Code2,
   Copy,
+  EyeOff,
+  FileKey2,
   Globe,
   Image as ImageIcon,
   Inbox,
@@ -41,11 +43,14 @@ import {
   type OverviewCounts,
 } from '../api/client';
 import { IS_LITE_EDITION } from '../edition';
+import { usePrivacyMask } from '../hooks/usePrivacyMask';
 import { useUpdateAvailability } from '../hooks/useUpdateAvailability';
+import { useWallpaper } from '../hooks/useWallpaper';
 import { useI18n } from '../i18n';
 import { useMailDisplayPrefs } from '../mailPrefs';
 import { openExternalUrl } from '../platform/bridge';
 import type { ResolvedTheme } from '../theme';
+import { resolveBuiltinPreset } from '../utils/wallpaperPrefs';
 import {
   cycleAttachmentThumbHeightPreset,
   resolveAttachmentThumbPresetKey,
@@ -87,6 +92,7 @@ interface CommandPaletteProps {
   onOpenCompose?: () => void;
   onClickFeedback?: () => void;
   onOpenAddAccount: () => void;
+  onOpenBackupAccount?: () => void;
   onEditAccount?: (acc: Account) => void;
   onOpenSettings: () => void;
   onOpenUpdates?: () => void;
@@ -112,7 +118,7 @@ function cleanText(raw?: string): string {
     .trim();
 }
 
-export const CommandPalette: React.FC<CommandPaletteProps> = ({
+const CommandPaletteInner: React.FC<CommandPaletteProps> = ({
   open,
   counts,
   accounts,
@@ -130,6 +136,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   onOpenCompose,
   onClickFeedback,
   onOpenAddAccount,
+  onOpenBackupAccount,
   onEditAccount,
   onOpenSettings,
   onOpenUpdates,
@@ -148,6 +155,20 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     setAllowRemoteImages,
     setAttachmentThumbHeight,
   } = useMailDisplayPrefs();
+  const {
+    enabled: privacyEnabled,
+    scope: privacyScope,
+    style: privacyStyle,
+    toggleEnabled: togglePrivacyEnabled,
+    cycleScope: cyclePrivacyScope,
+    toggleStyle: togglePrivacyStyle,
+  } = usePrivacyMask();
+  const {
+    prefs: wallpaperPrefs,
+    active: wallpaperActive,
+    cycleNextWallpaper,
+    toggleWallpaperEnabled,
+  } = useWallpaper();
 
   const inputRef = useRef<HTMLInputElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
@@ -781,6 +802,108 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         },
       },
       {
+        id: 'cmd-cycle-wallpaper',
+        keywords:
+          'wallpaper background backdrop image glass acrylic 壁纸 背景 换图 磨砂 微透 毛玻璃 画布',
+        title: (() => {
+          const curDesc = !wallpaperActive
+            ? tr('纯净无图', 'None')
+            : wallpaperPrefs.sourceKind === 'custom'
+            ? tr('自定义图片', 'Custom Image')
+            : (() => {
+                const p = resolveBuiltinPreset(wallpaperPrefs.presetId);
+                return tr(p.nameZh, p.nameEn);
+              })();
+          return tr(
+            `切换背景壁纸（当前：${curDesc}）`,
+            `Cycle Background Wallpaper (Current: ${curDesc})`
+          );
+        })(),
+        subtitle: tr(
+          '在已上传的本地壁纸、内置精选渐变与纯净默认间循环切换，或在系统设置中精调微透度',
+          'Cycle through uploaded wallpapers, curated presets & pure canvas, or tune translucency in Settings'
+        ),
+        icon: <Sparkles className="w-4 h-4 text-violet-500" />,
+        run: () => {
+          void cycleNextWallpaper();
+          onClose();
+        },
+      },
+      {
+        id: 'cmd-toggle-wallpaper',
+        keywords:
+          'wallpaper toggle enable disable off pure 壁纸 开关 开启 关闭 纯净 背景',
+        title: wallpaperActive
+          ? tr('关闭背景壁纸（恢复纯净默认画布）', 'Disable Wallpaper (Pure Default Canvas)')
+          : tr('开启背景壁纸（微透磨砂模式）', 'Enable Background Wallpaper (Subtle Tint)'),
+        subtitle: tr(
+          '一键在微透壁纸氛围与纯净无壁纸界面间切换',
+          'Quickly toggle between subtle wallpaper ambiance and solid default canvas'
+        ),
+        icon: <ImageIcon className="w-4 h-4 text-indigo-500" />,
+        run: () => {
+          toggleWallpaperEnabled();
+          onClose();
+        },
+      },
+      {
+        id: 'cmd-toggle-privacy-mask',
+        keywords:
+          'privacy mask blur redact screenshot record share hide 隐私 屏蔽 打码 模糊 涂抹 截屏 录屏 分享',
+        title: privacyEnabled
+          ? tr('关闭隐私屏蔽模式', 'Disable Privacy Shield')
+          : tr('开启隐私屏蔽模式（截屏 / 录屏分享）', 'Enable Privacy Shield (Screenshot / Record)'),
+        subtitle: tr(
+          `快捷键 Alt+P · 当前：${
+            privacyScope === 'full' ? '全部内容' : '仅身份与验证码'
+          } / ${privacyStyle === 'blur' ? '柔雾模糊' : '安全涂抹'}`,
+          `Shortcut Alt+P · Current: ${
+            privacyScope === 'full' ? 'Full Content' : 'Identity & OTP'
+          } / ${privacyStyle === 'blur' ? 'Soft Blur' : 'Solid Redact'}`
+        ),
+        icon: <EyeOff className="w-4 h-4 text-emerald-500" />,
+        run: () => {
+          togglePrivacyEnabled();
+          onClose();
+        },
+      },
+      {
+        id: 'cmd-cycle-privacy-scope',
+        keywords:
+          'privacy scope identity full blur redact 隐私 范围 仅身份 全部内容 模糊 涂抹',
+        title:
+          privacyScope === 'full'
+            ? tr('隐私屏蔽切换为「仅遮身份与验证码」', 'Privacy Shield: Switch to Identity & OTP Only')
+            : tr('隐私屏蔽切换为「全部内容遮蔽」', 'Privacy Shield: Switch to Full Content Mask'),
+        subtitle: tr(
+          '按 Alt+Shift+P 也可快速切换范围，或在系统设置中切换柔雾/涂抹风格',
+          'Also press Alt+Shift+P to switch scope, or change Blur/Redact style in Settings'
+        ),
+        icon: <ShieldCheck className="w-4 h-4 text-emerald-500" />,
+        run: () => {
+          cyclePrivacyScope();
+          onClose();
+        },
+      },
+      {
+        id: 'cmd-toggle-privacy-style',
+        keywords:
+          'privacy style blur redact solid bar 隐私 风格 柔雾 模糊 安全 涂抹 遮罩条',
+        title:
+          privacyStyle === 'blur'
+            ? tr('隐私遮蔽风格切换为「安全涂抹条」', 'Privacy Style: Switch to Solid Redact')
+            : tr('隐私遮蔽风格切换为「柔雾模糊」', 'Privacy Style: Switch to Soft Blur'),
+        subtitle: tr(
+          '柔雾适合录屏展示质感，涂抹条防止去模糊还原',
+          'Soft Blur preserves UI aesthetics for video; Solid Redact blocks de-blurring'
+        ),
+        icon: <Sparkles className="w-4 h-4 text-emerald-500" />,
+        run: () => {
+          togglePrivacyStyle();
+          onClose();
+        },
+      },
+      {
         id: 'cmd-toggle-sidebar',
         keywords: 'sidebar panel 侧栏 侧边栏 折叠 展开 收起',
         title: sidebarCollapsed
@@ -864,6 +987,28 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         run: () => {
           onClose();
           onOpenAddAccount();
+        },
+      },
+      {
+        id: 'cmd-backup-account',
+        keywords:
+          'backup export import migrate encrypted mlbak 备份 导出 导入 迁移 加密 恢复 还原',
+        title: tr(
+          '导出 / 导入邮箱口令加密备份包 (.mlbak)',
+          'Export / Import Encrypted Mailbox Backup (.mlbak)'
+        ),
+        subtitle: tr(
+          '一键备份或迁移邮箱配置、授权码、Outlook OAuth2 刷新令牌、代理及 /tg 分组',
+          'Back up or restore mailbox configs, app passwords, OAuth2 tokens, proxies & /tg folders'
+        ),
+        icon: <FileKey2 className="w-4 h-4 text-blue-500" />,
+        run: () => {
+          onClose();
+          if (onOpenBackupAccount) {
+            onOpenBackupAccount();
+          } else {
+            onOpenAddAccount();
+          }
         },
       },
       {
@@ -1074,6 +1219,16 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     setDefaultBodyMode,
     setAllowRemoteImages,
     setAttachmentThumbHeight,
+    wallpaperPrefs,
+    wallpaperActive,
+    cycleNextWallpaper,
+    toggleWallpaperEnabled,
+    privacyEnabled,
+    privacyScope,
+    privacyStyle,
+    togglePrivacyEnabled,
+    cyclePrivacyScope,
+    togglePrivacyStyle,
     onClose,
     onSelectMessage,
     onSelectFilter,
@@ -1290,10 +1445,26 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                   >
                     {entry.icon}
                     <div className="min-w-0 flex-1">
-                      <div className="text-xs font-semibold truncate">
+                      <div
+                        data-privacy={
+                          entry.section === 'otp'
+                            ? 'otp'
+                            : entry.section === 'messages'
+                            ? 'content'
+                            : undefined
+                        }
+                        className="text-xs font-semibold truncate"
+                      >
                         {entry.title}
                       </div>
                       <div
+                        data-privacy={
+                          entry.section === 'otp'
+                            ? 'identity'
+                            : entry.section === 'messages'
+                            ? 'identity'
+                            : undefined
+                        }
                         className={`text-[11px] truncate mt-0.5 ${
                           active
                             ? 'text-white/85'
@@ -1335,3 +1506,12 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     </div>
   );
 };
+
+// 关闭态零开销拦截：避免宿主切换侧栏或更新列表时在后台重算近千行指令与图标列表
+export const CommandPalette: React.FC<CommandPaletteProps> = React.memo(
+  (props) => {
+    if (!props.open) return null;
+    return <CommandPaletteInner {...props} />;
+  },
+  (prev, next) => !prev.open && !next.open
+);

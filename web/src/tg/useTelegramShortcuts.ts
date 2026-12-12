@@ -78,15 +78,31 @@ export function usePersistedState<T>(
       return parse(null);
     }
   });
+  const persistTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (persistTimerRef.current !== null) {
+        clearTimeout(persistTimerRef.current);
+      }
+    };
+  }, []);
 
   const update = useCallback(
     (next: T) => {
       setState(next);
-      try {
-        localStorage.setItem(key, serialize(next));
-      } catch {
-        // ignore
+      // 延迟至下一宏任务异步落盘，避免 WKWebView 点击首帧被跨进程 localStorage IPC 同步阻塞
+      if (persistTimerRef.current !== null) {
+        clearTimeout(persistTimerRef.current);
       }
+      persistTimerRef.current = setTimeout(() => {
+        persistTimerRef.current = null;
+        try {
+          localStorage.setItem(key, serialize(next));
+        } catch {
+          // ignore
+        }
+      }, 0);
     },
     [key, serialize]
   );
@@ -282,15 +298,22 @@ export function useTelegramShortcuts(params: UseTelegramShortcutsParams) {
       }
 
       if (
-        ev.altKey &&
         !anyModalOpen &&
         !paletteOpen &&
         !isEditable &&
         setSidebarCollapsed &&
-        (ev.key.toLowerCase() === 'b' || ev.code === 'KeyB')
+        ((ev.altKey && (ev.key.toLowerCase() === 'b' || ev.code === 'KeyB')) ||
+          ((ev.metaKey || ev.ctrlKey) && !ev.shiftKey && ev.key === '\\'))
       ) {
         ev.preventDefault();
-        setSidebarCollapsed(!sidebarCollapsed);
+        const shellEl =
+          typeof document !== 'undefined'
+            ? document.querySelector<HTMLElement>('.tg-left-pane-shell')
+            : null;
+        const liveCollapsed = shellEl
+          ? shellEl.dataset.collapsed === '1'
+          : sidebarCollapsed;
+        setSidebarCollapsed(!liveCollapsed);
         return;
       }
 
@@ -363,7 +386,7 @@ export function useTelegramShortcuts(params: UseTelegramShortcutsParams) {
           setChatSearchInput('');
           return;
         }
-        if (inspectorOpen && window.innerWidth < 1024) {
+        if (inspectorOpen) {
           setInspectorOpen(false);
           return;
         }

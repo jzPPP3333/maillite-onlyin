@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { api } from '../../api/client';
 import { VideoThumbnailPreview } from '../../components/VideoThumbnailPreview';
 import { useI18n } from '../../i18n';
+import type { CompactAccountLike } from '../../utils/accountCompactLabel';
 import {
   buildBubbleReplyQuoteDisplay,
   type ResolvedReplyQuoteTarget,
@@ -11,6 +12,7 @@ interface TelegramBubbleReplyQuoteProps {
   target: ResolvedReplyQuoteTarget;
   variant: 'bubble-out' | 'bubble-in' | 'card';
   showAccountTag?: boolean;
+  accounts?: readonly CompactAccountLike[];
   onJumpToMessage: (targetId: number) => void;
 }
 
@@ -21,7 +23,7 @@ interface TelegramBubbleReplyQuoteProps {
  */
 export const TelegramBubbleReplyQuote: React.FC<
   TelegramBubbleReplyQuoteProps
-> = ({ target, variant, showAccountTag = false, onJumpToMessage }) => {
+> = ({ target, variant, showAccountTag = false, accounts, onJumpToMessage }) => {
   const { tr } = useI18n();
   const [failedMediaIds, setFailedMediaIds] = useState<Record<number, boolean>>(
     {}
@@ -35,10 +37,11 @@ export const TelegramBubbleReplyQuote: React.FC<
     () =>
       buildBubbleReplyQuoteDisplay(target, {
         showAccountTag,
+        accounts,
         failedMediaIds,
         tr,
       }),
-    [target, showAccountTag, failedMediaIds, tr]
+    [target, showAccountTag, accounts, failedMediaIds, tr]
   );
 
   const containerStyle =
@@ -87,11 +90,13 @@ export const TelegramBubbleReplyQuote: React.FC<
       />
       <div className="flex-1 min-w-0">
         <div
+          data-privacy="identity"
           className={`text-[11px] font-semibold leading-tight truncate ${senderStyle}`}
         >
           {quote.senderLabel}
         </div>
         <div
+          data-privacy="content"
           className={`text-[11.5px] leading-snug truncate mt-0.5 ${summaryStyle}`}
         >
           {quote.summaryText}
@@ -99,7 +104,10 @@ export const TelegramBubbleReplyQuote: React.FC<
       </div>
 
       {quote.firstMedia && (
-        <span className="relative shrink-0 h-[30px] min-w-[30px] max-w-[48px] rounded-[6px] overflow-hidden border border-black/[0.10] dark:border-white/[0.16] bg-black/[0.06] dark:bg-black/25 flex items-center justify-center">
+        <span
+          data-privacy="media"
+          className="relative shrink-0 h-[30px] min-w-[30px] max-w-[48px] rounded-[6px] overflow-hidden border border-black/[0.10] dark:border-white/[0.16] bg-black/[0.06] dark:bg-black/25 flex items-center justify-center"
+        >
           {quote.isFirstMediaVideo ? (
             <VideoThumbnailPreview
               src={api.getAttachmentUrl(quote.targetId, quote.firstMedia.id, true)}

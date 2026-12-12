@@ -1,4 +1,4 @@
-import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { startTransition, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { RotateCcw, X } from 'lucide-react';
 import {
   api, type Account, type ArchivedSummary, type Attachment, type ChannelThread,
@@ -8,8 +8,10 @@ import {
   type TGListGroupSortMode, type TGPrefAction,
 } from '../api/client';
 import { AccountModal } from '../components/AccountModal';
+import { PaneResizeHandle } from '../components/PaneResizeHandle';
 import { SettingsModal } from '../components/SettingsModal';
 import { UpdateModal } from '../components/UpdateModal';
+import { WallpaperStage } from '../components/WallpaperStage';
 import { IS_LITE_EDITION } from '../edition';
 import {
   applyAccountOrder,
@@ -27,6 +29,23 @@ import {
   mergeSilentRefreshSnapshot,
   mergeUniquePage,
 } from '../utils/pagination';
+import {
+  isPaneResizing,
+  runDirectSidebarCollapseFlip,
+  startPaneCollapseTransition,
+} from '../utils/paneMotionCoordinator';
+import {
+  STORAGE_HARD_LIMITS,
+  TG_INSPECTOR_WIDTH_KEY,
+  TG_LEFT_WIDTH_KEY,
+  clearStoredPaneWidth,
+  getTGInspectorBounds,
+  getTGLeftBounds,
+  readStoredPaneWidth,
+  resolveEffectivePaneWidth,
+  writeStoredPaneWidth,
+} from '../utils/paneResizeState';
+import { useViewportResizeBudget } from '../hooks/useViewportResizeBudget';
 import {
   TelegramBubbleStream,
   type ComposeDraftOptions,
@@ -52,6 +71,7 @@ import {
 import {
   buildTGStreamKey,
   createTGStreamSnapshotCache,
+  shouldInvalidateStreamKeyForIncomingMessage,
   type SnapBottomRequest,
 } from '../utils/tgScrollState';
 import {
@@ -68,6 +88,12 @@ import {
   parsePinnedStripCollapsed,
   serializePinnedStripCollapsed,
 } from '../utils/tgPinnedStripState';
+import { useTGSeamStyle } from '../hooks/useTGSeamStyle';
+import {
+  parseTGSeamQueryOverride,
+  resolveSeamShortcutDigit,
+} from '../utils/tgSeamPrefs';
+import { TGSeamQuickSwitcher } from './TGSeamQuickSwitcher';
 
 const LazyTelegramComposeModal = null as React.FC<Record<string, unknown>> | null;
 
@@ -82,9 +108,23 @@ const INITIAL_OTP_BOT: OTPBotSummary = {
   last_sender_name: '', last_account: '', last_subject: '', last_otp_code: '',
 };
 
+function useStableCallback<Args extends unknown[], R>(
+  fn: (...args: Args) => R
+): (...args: Args) => R {
+  const ref = useRef(fn);
+  ref.current = fn;
+  return useCallback((...args: Args) => ref.current(...args), []);
+}
+
 export const TelegramApp: React.FC<{ onNavigateClassic: () => void }> = ({ onNavigateClassic }) => {
   const { themeMode, resolvedTheme, toggleQuickTheme } = useTheme();
   const { tr } = useI18n();
+  const { seamStyle, setSeamStyle } = useTGSeamStyle();
+  const [seamLabVisible, setSeamLabVisible] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    const { forceShowLab } = parseTGSeamQueryOverride(window.location.search);
+    return forceShowLab;
+  });
 
   const [counts, setCounts] = useState<OverviewCounts>(INITIAL_COUNTS);
   const [accounts, setAccounts] = useState<Account[]>([]);
@@ -114,15 +154,134 @@ export const TelegramApp: React.FC<{ onNavigateClassic: () => void }> = ({ onNav
     'mh_tg_display_mode',
     (raw) => (raw === 'card' ? 'card' : 'bubble')
   );
-  const [inspectorOpen, setInspectorOpen] = usePersistedState<boolean>(
-    'mh_tg_inspector_open',
-    (raw) => raw === '1',
-    (val) => (val ? '1' : '0')
-  );
-  const [sidebarCollapsed, setSidebarCollapsed] = usePersistedState<boolean>(
+  const [inspectorOpen, setInspectorOpenRaw] = useState<boolean>(false);
+  const inspectorOpenRef = useRef<boolean>(inspectorOpen);
+  inspectorOpenRef.current = inspectorOpen;
+  const setInspectorOpen = useCallback((next: boolean) => {
+    if (inspectorOpenRef.current === next) return;
+    if (activeChatRef.current && !isPaneResizing()) {
+      startPaneCollapseTransition(330, 'right');
+    }
+    setInspectorOpenRaw(next);
+  }, []);
+  const handleToggleInspector = useCallback(() => {
+    setInspectorOpen(!inspectorOpenRef.current);
+  }, [setInspectorOpen]);
+  const handleCloseInspector = useCallback(() => {
+    setInspectorOpen(false);
+  }, [setInspectorOpen]);
+  const [sidebarCollapsed, setSidebarCollapsedRaw] = usePersistedState<boolean>(
     'mh_tg_sidebar_collapsed',
     (raw) => raw === '1',
     (val) => (val ? '1' : '0')
+  );
+  const sidebarCollapsedRef = useRef<boolean>(sidebarCollapsed);
+  const sidebarCollapsedStateRef = useRef<boolean>(sidebarCollapsed);
+  sidebarCollapsedStateRef.current = sidebarCollapsed;
+  const setSidebarCollapsed = useCallback(
+    (next: boolean) => {
+      const shellEl =
+        typeof document !== 'undefined'
+          ? document.querySelector<HTMLElement>('.tg-left-pane-shell')
+          : null;
+      const domCollapsed =
+        shellEl && (shellEl.dataset.collapsed === '1' || shellEl.dataset.collapsed === '0')
+          ? shellEl.dataset.collapsed === '1'
+          : sidebarCollapsedRef.current;
+      if (
+        sidebarCollapsedRef.current === next &&
+        domCollapsed === next &&
+        sidebarCollapsedStateRef.current === next &&
+        !isPaneResizing()
+      ) {
+        return;
+      }
+      sidebarCollapsedRef.current = next;
+      if (next && typeof window !== 'undefined') {
+        window.dispatchEvent(new Event('mh:close-tg-topbar-menus'));
+      }
+      const deferred = runDirectSidebarCollapseFlip({
+        shellSelector: '.tg-left-pane-shell',
+        nextCollapsed: next,
+        durationMs: 310,
+        side: 'left',
+        onCommitReactState: (finalCollapsed) => {
+          if (sidebarCollapsedRef.current === finalCollapsed) {
+            startTransition(() => {
+              setSidebarCollapsedRaw(finalCollapsed);
+            });
+          }
+        },
+      });
+      if (deferred) {
+        setTimeout(() => {
+          try {
+            localStorage.setItem('mh_tg_sidebar_collapsed', next ? '1' : '0');
+          } catch {
+            // ignore
+          }
+        }, 0);
+      }
+    },
+    [setSidebarCollapsedRaw]
+  );
+
+  const { viewportWidth, isMacWindowed } = useViewportResizeBudget();
+  const [leftPreferredWidth, setLeftPreferredWidth] = useState<number | null>(() =>
+    readStoredPaneWidth(TG_LEFT_WIDTH_KEY, STORAGE_HARD_LIMITS.tgLeft)
+  );
+  const [inspectorPreferredWidth, setInspectorPreferredWidth] = useState<number | null>(() =>
+    readStoredPaneWidth(TG_INSPECTOR_WIDTH_KEY, STORAGE_HARD_LIMITS.tgInspector)
+  );
+
+  const tgLeftBounds = useMemo(
+    () => getTGLeftBounds({ viewportWidth, isMacWindowed }),
+    [viewportWidth, isMacWindowed]
+  );
+  const effectiveTgLeftWidth = resolveEffectivePaneWidth(
+    leftPreferredWidth,
+    tgLeftBounds
+  );
+  const effectiveTgLeftFootprint = sidebarCollapsed
+    ? tgLeftBounds.railWidth ?? 64
+    : effectiveTgLeftWidth;
+
+  const tgInspectorBounds = useMemo(
+    () =>
+      getTGInspectorBounds({
+        roomStageWidth: Math.max(0, viewportWidth - effectiveTgLeftFootprint),
+      }),
+    [viewportWidth, effectiveTgLeftFootprint]
+  );
+  const effectiveInspectorWidth = resolveEffectivePaneWidth(
+    inspectorPreferredWidth,
+    tgInspectorBounds
+  );
+
+  const handleChangeTgLeftWidth = useCallback(
+    (nextWidth: number | null, commit: boolean) => {
+      setLeftPreferredWidth(nextWidth);
+      if (!commit) return;
+      if (nextWidth === null) {
+        clearStoredPaneWidth(TG_LEFT_WIDTH_KEY);
+      } else {
+        writeStoredPaneWidth(TG_LEFT_WIDTH_KEY, nextWidth);
+      }
+    },
+    []
+  );
+
+  const handleChangeTgInspectorWidth = useCallback(
+    (nextWidth: number | null, commit: boolean) => {
+      setInspectorPreferredWidth(nextWidth);
+      if (!commit) return;
+      if (nextWidth === null) {
+        clearStoredPaneWidth(TG_INSPECTOR_WIDTH_KEY);
+      } else {
+        writeStoredPaneWidth(TG_INSPECTOR_WIDTH_KEY, nextWidth);
+      }
+    },
+    []
   );
   const [pinnedStripCollapsed, setPinnedStripCollapsed] =
     usePersistedState<boolean>(
@@ -172,7 +331,8 @@ export const TelegramApp: React.FC<{ onNavigateClassic: () => void }> = ({ onNav
   loadedStreamKeyRef.current = loadedStreamKey;
   const isLiveStreamSyncedRef = useRef(false);
   const [snapBottomRequest, setSnapBottomRequest] = useState<SnapBottomRequest | null>(null);
-  const streamCacheRef = useRef(createTGStreamSnapshotCache<ChatBubbleMessage>(24));
+  const streamCacheRef = useRef(createTGStreamSnapshotCache<ChatBubbleMessage>(48));
+  const prefetchInFlightRef = useRef<Set<string>>(new Set());
   const [unreadBanner, setUnreadBanner] = useState<UnreadBannerSnapshot | null>(null);
   const [loadingChat, setLoadingChat] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
@@ -214,6 +374,7 @@ export const TelegramApp: React.FC<{ onNavigateClassic: () => void }> = ({ onNav
   const historyRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const [accountModalOpen, setAccountModalOpen] = useState(false);
+  const [accountModalTab, setAccountModalTab] = useState<'single' | 'batch' | 'backup'>('single');
   const [editingAccount, setEditingAccount] = useState<Account | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
@@ -228,6 +389,29 @@ export const TelegramApp: React.FC<{ onNavigateClassic: () => void }> = ({ onNav
       if (historyRefreshTimerRef.current) clearTimeout(historyRefreshTimerRef.current);
     };
   }, []);
+
+  useEffect(() => {
+    const onSeamKeyDown = (ev: KeyboardEvent) => {
+      if (ev.isComposing || ev.keyCode === 229) return;
+      if (!ev.altKey || ev.metaKey || ev.ctrlKey || ev.shiftKey) return;
+      const target = ev.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      const next = resolveSeamShortcutDigit(ev.code, ev.key);
+      if (!next) return;
+      ev.preventDefault();
+      setSeamStyle(next);
+    };
+    window.addEventListener('keydown', onSeamKeyDown);
+    return () => window.removeEventListener('keydown', onSeamKeyDown);
+  }, [setSeamStyle]);
 
   const setViewMode = useCallback(
     (next: TGViewMode) => {
@@ -735,6 +919,98 @@ export const TelegramApp: React.FC<{ onNavigateClassic: () => void }> = ({ onNav
     loadChatMessages(activeChat, true, 0);
   }, [activeChat, debouncedChatSearch, roomAccountScopeId, channelFilter, otpBotSubFilter, loadChatMessages]);
 
+  const handlePrefetchChat = useCallback(
+    (target: ActiveChatTarget) => {
+      const alignedMode = resolveViewModeForSelectedChat(viewMode, target);
+      const nextRoomScope =
+        target.kind === 'channel' || alignedMode === 'channel'
+          ? 0
+          : accountScopeId;
+      const nextChannelFilter =
+        target.kind === 'channel' && (folder === 'otp' || folder === 'starred')
+          ? folder
+          : 'all';
+      const reqStreamKey = buildTGStreamKey({
+        target,
+        viewMode: alignedMode,
+        accountScopeId: nextRoomScope,
+        folder:
+          target.kind === 'channel'
+            ? nextChannelFilter
+            : target.kind === 'otp_bot'
+            ? (otpBotSubFilter as unknown as TGFolderFilter)
+            : 'all',
+        search: '',
+      });
+      if (!reqStreamKey) return;
+      if (
+        loadedStreamKeyRef.current === reqStreamKey ||
+        streamCacheRef.current.get(reqStreamKey) !== undefined ||
+        prefetchInFlightRef.current.has(reqStreamKey) ||
+        prefetchInFlightRef.current.size >= 2
+      ) {
+        return;
+      }
+
+      const params: {
+        sender_key?: string;
+        account_id?: number;
+        filter?: string;
+        search?: string;
+        limit: number;
+        offset: number;
+      } = {
+        limit: CHAT_PAGE_SIZE,
+        offset: 0,
+        search: '',
+      };
+      if (target.kind === 'otp_bot') {
+        params.filter =
+          otpBotSubFilter === 'fresh'
+            ? 'otp_fresh'
+            : otpBotSubFilter === 'unconsumed'
+            ? 'otp_unconsumed'
+            : otpBotSubFilter === 'magic'
+            ? 'otp_all'
+            : 'otp';
+        if (nextRoomScope > 0) params.account_id = nextRoomScope;
+      } else if (target.kind === 'channel') {
+        params.account_id = target.accountId;
+        if (nextChannelFilter === 'otp' || nextChannelFilter === 'starred') {
+          params.filter = nextChannelFilter;
+        }
+      } else {
+        params.sender_key = target.senderKey;
+        if (nextRoomScope > 0) params.account_id = nextRoomScope;
+      }
+
+      // 纯只读预热：绝不调用 mark_read，不改动任何未读状态
+      prefetchInFlightRef.current.add(reqStreamKey);
+      api
+        .listTGMessages(params)
+        .then((res) => {
+          if (
+            target.kind === 'sender' &&
+            nextRoomScope > 0 &&
+            res.total === 0
+          ) {
+            return;
+          }
+          if (streamCacheRef.current.get(reqStreamKey) === undefined) {
+            streamCacheRef.current.set(reqStreamKey, {
+              items: res.items,
+              total: res.total,
+            });
+          }
+        })
+        .catch(() => null)
+        .finally(() => {
+          prefetchInFlightRef.current.delete(reqStreamKey);
+        });
+    },
+    [viewMode, accountScopeId, folder, otpBotSubFilter]
+  );
+
   const handleSelectChat = useCallback(
     (target: ActiveChatTarget) => {
       const prevIdentity = getChatIdentity(activeChatRef.current);
@@ -863,13 +1139,25 @@ export const TelegramApp: React.FC<{ onNavigateClassic: () => void }> = ({ onNav
       }
     },
     onNewMessage: (incoming) => {
-      streamCacheRef.current.clear();
+      const incomingConvKey = computeConversationKey(
+        incoming.direction,
+        incoming.from_address,
+        incoming.from_name,
+        incoming.to_address
+      );
+      streamCacheRef.current.invalidateMatching((key) =>
+        shouldInvalidateStreamKeyForIncomingMessage({
+          streamKey: key,
+          senderKey: incomingConvKey,
+          accountId: incoming.account_id,
+          hasOtpCode: Boolean(incoming.otp_code),
+        })
+      );
       const cur = runtimeRef.current;
       cur.loadThreads(true);
       const target = cur.activeChat;
       if (!target || cur.debouncedChatSearch) return;
 
-      const incomingConvKey = computeConversationKey(incoming.direction, incoming.from_address, incoming.from_name, incoming.to_address);
       if (!doesMessageMatchActiveRoom(target, cur.roomAccountScopeId, incoming, incomingConvKey)) return;
 
       const targetIdentityAtFetch = getChatIdentity(target);
@@ -1196,7 +1484,7 @@ export const TelegramApp: React.FC<{ onNavigateClassic: () => void }> = ({ onNav
     [handleSelectChat, setInspectorOpen]
   );
 
-  const handlePrefAction = async (senderKey: string, action: TGPrefAction) => {
+  const handlePrefAction = useStableCallback(async (senderKey: string, action: TGPrefAction) => {
     await api.updateTGPref(senderKey, action);
     if (action === 'archive') {
       if (activeChat?.kind === 'sender' && activeChat.senderKey === senderKey && !viewingArchived) {
@@ -1218,7 +1506,7 @@ export const TelegramApp: React.FC<{ onNavigateClassic: () => void }> = ({ onNav
       true,
       removedFromCurrentView ? new Set([senderKey]) : undefined
     );
-  };
+  });
 
   const handleOpenCreateFolder = useCallback((senderKey = '') => {
     setEditingFolder(null);
@@ -1251,10 +1539,10 @@ export const TelegramApp: React.FC<{ onNavigateClassic: () => void }> = ({ onNav
     await loadThreads(true, nextFolder);
   };
 
-  const handleToggleFolderMembership = async (folderId: number, senderKey: string) => {
+  const handleToggleFolderMembership = useStableCallback(async (folderId: number, senderKey: string) => {
     await api.updateTGFolderMembership(folderId, senderKey, 'toggle');
     await loadThreads(true);
-  };
+  });
 
   const handleReorderCustomFolders = useCallback(
     async (orderedIds: number[]) => {
@@ -1336,7 +1624,7 @@ export const TelegramApp: React.FC<{ onNavigateClassic: () => void }> = ({ onNav
     }
   };
 
-  const handleMarkSenderReadInList = async (senderKey: string) => {
+  const handleMarkSenderReadInList = useStableCallback(async (senderKey: string) => {
     await api.messageAction('mark_sender_read', [], accountScopeId, senderKey);
     streamCacheRef.current.patchAllMessages((m) =>
       m.sender_key === senderKey && (accountScopeId === 0 || m.account_id === accountScopeId)
@@ -1354,7 +1642,7 @@ export const TelegramApp: React.FC<{ onNavigateClassic: () => void }> = ({ onNav
     }
     loadOverview();
     loadThreads(true);
-  };
+  });
 
   const handleSearchEnterFirst = () => {
     if (viewMode === 'sender' && senders.length > 0) {
@@ -1372,7 +1660,7 @@ export const TelegramApp: React.FC<{ onNavigateClassic: () => void }> = ({ onNav
     }
   };
 
-  const handleSentMessage = async (
+  const handleSentMessage = useStableCallback(async (
     sent: MessageSummary,
     context?: { stillInOriginChat?: boolean }
   ) => {
@@ -1409,7 +1697,7 @@ export const TelegramApp: React.FC<{ onNavigateClassic: () => void }> = ({ onNav
       await loadChatMessages(currentChat, true, 0);
       setSnapBottomRequest({ nonce: Date.now(), smooth: true });
     }
-  };
+  });
 
   const refreshAfterSync = useCallback(
     () => {
@@ -1515,24 +1803,24 @@ export const TelegramApp: React.FC<{ onNavigateClassic: () => void }> = ({ onNav
     [editingAccount, accounts]
   );
 
-  const handleToggleStar = async (msg: ChatBubbleMessage) => {
+  const handleToggleStar = useStableCallback(async (msg: ChatBubbleMessage) => {
     const nextStar = !msg.is_starred;
     setMessagesDesc((prev) => prev.map((m) => (m.id === msg.id ? { ...m, is_starred: nextStar } : m)));
     streamCacheRef.current.patchMessage(msg.id, (m) => ({ ...m, is_starred: nextStar }));
     await api.messageAction(nextStar ? 'star' : 'unstar', [msg.id]);
     loadThreads(true);
-  };
+  });
 
-  const handleToggleRead = async (msg: ChatBubbleMessage) => {
+  const handleToggleRead = useStableCallback(async (msg: ChatBubbleMessage) => {
     const nextRead = !msg.is_read;
     setMessagesDesc((prev) => prev.map((m) => (m.id === msg.id ? { ...m, is_read: nextRead } : m)));
     streamCacheRef.current.patchMessage(msg.id, (m) => ({ ...m, is_read: nextRead }));
     await api.messageAction(nextRead ? 'mark_read' : 'mark_unread', [msg.id]);
     loadOverview();
     loadThreads(true);
-  };
+  });
 
-  const handleDeleteMessage = async (msg: ChatBubbleMessage) => {
+  const handleDeleteMessage = useStableCallback(async (msg: ChatBubbleMessage) => {
     if (messagesDescRef.current.some((m) => m.id === msg.id)) {
       chatNextOffsetRef.current = Math.max(0, chatNextOffsetRef.current - 1);
     }
@@ -1570,9 +1858,9 @@ export const TelegramApp: React.FC<{ onNavigateClassic: () => void }> = ({ onNav
         pendingDeletesRef.current.delete(msg.id);
       }
     }
-  };
+  });
 
-  const handleMarkChatAllRead = async () => {
+  const handleMarkChatAllRead = useStableCallback(async () => {
     if (!activeChat) return;
     if (activeChat.kind === 'otp_bot') {
       await api.messageAction('mark_otp_read', [], roomAccountScopeId);
@@ -1598,7 +1886,7 @@ export const TelegramApp: React.FC<{ onNavigateClassic: () => void }> = ({ onNav
     setUnreadBanner(null);
     loadOverview();
     loadThreads(true);
-  };
+  });
 
   const handleUpdateCachedTranslation = useCallback(
     (msgId: number, subject: string, body: string, hasHTML: boolean, translatedHTML?: string) => {
@@ -1621,6 +1909,13 @@ export const TelegramApp: React.FC<{ onNavigateClassic: () => void }> = ({ onNav
 
   const openAddAccountModal = useCallback(() => {
     setEditingAccount(null);
+    setAccountModalTab('single');
+    setAccountModalOpen(true);
+  }, []);
+
+  const openBackupAccountModal = useCallback(() => {
+    setEditingAccount(null);
+    setAccountModalTab('backup');
     setAccountModalOpen(true);
   }, []);
 
@@ -1716,12 +2011,50 @@ export const TelegramApp: React.FC<{ onNavigateClassic: () => void }> = ({ onNav
     ]
   );
 
+  const handleOpenPalette = useCallback(() => setPaletteOpen(true), []);
+  const handleTogglePinnedStrip = useStableCallback(() => {
+    setPinnedStripCollapsed(!pinnedStripCollapsed);
+  });
+  const handleCollapseSidebar = useCallback(() => setSidebarCollapsed(true), [setSidebarCollapsed]);
+  const handleExpandSidebar = useCallback(() => setSidebarCollapsed(false), [setSidebarCollapsed]);
+  const handleChangeViewMode = useCallback((m: 'sender' | 'channel') => {
+    setViewMode(m);
+    setMobileInRoom(false);
+  }, []);
+  const handleToggleArchivedView = useCallback((open: boolean) => {
+    setViewingArchived(open);
+    setMobileInRoom(false);
+  }, []);
+  const handleOpenTriage = useCallback(() => setTriageOpen(true), []);
+  const handleOpenComposeNew = useStableCallback(() => handleOpenComposeModal('', undefined));
+  const handleOpenSettings = useCallback(() => setSettingsOpen(true), []);
+  const handleOpenUpdates = useCallback(() => setUpdateModalOpen(true), []);
+  const handleStreamBotsChanged = useStableCallback(() => {
+    setBotsRefreshTick((t) => t + 1);
+    void loadThreads(true);
+  });
+  const handleInspectorBotsChanged = useStableCallback(() => {
+    void loadThreads(true);
+  });
+  const handleStreamFocusMessage = useStableCallback((mid: number) => {
+    void focusMessageById(mid);
+  });
+
   return (
-    <div className="h-dvh w-screen flex overflow-hidden bg-white dark:bg-tg-canvas text-[#1d1d1f] dark:text-tg-text relative">
+    <div
+      data-tg-seam={seamStyle}
+      className="tg-workbench-shell h-dvh w-screen flex overflow-hidden bg-white dark:bg-tg-canvas text-[#1d1d1f] dark:text-tg-text relative"
+    >
+      <WallpaperStage target="tg-root" resolvedTheme={resolvedTheme} />
+      {/* 顶部 8px 底层外沿拖窗热区：当启用悬浮左岛或双圆角岛外边距时，外沿缝隙同样支持原生拖窗 */}
       <div
-        className={`${mobileInRoom && activeChat ? 'hidden' : 'flex'} ${
-          sidebarCollapsed ? 'md:hidden' : 'md:flex'
-        } w-full md:w-auto h-full shrink-0`}
+        aria-hidden="true"
+        className="hidden md:block absolute inset-x-0 top-0 h-2 z-1 desktop-drag-region"
+      />
+      <div
+        className={`tg-left-pane-slot ${
+          mobileInRoom && activeChat ? 'hidden' : 'flex'
+        } md:flex w-full md:w-auto h-full shrink-0 relative z-25`}
       >
         <TelegramChatList
           viewMode={viewMode} categoryCounts={categoryCounts}
@@ -1735,43 +2068,77 @@ export const TelegramApp: React.FC<{ onNavigateClassic: () => void }> = ({ onNav
           searchQuery={searchInput} searchInputRef={searchInputRef} loading={loadingThreads}
           syncingAll={syncingAll} sseConnected={sseConnected}
           themeMode={themeMode} resolvedTheme={resolvedTheme}
-          pinnedStripCollapsed={pinnedStripCollapsed}
-          onTogglePinnedStrip={() =>
-            setPinnedStripCollapsed(!pinnedStripCollapsed)
+          desktopCollapsed={sidebarCollapsed}
+          expandedWidthPx={
+            leftPreferredWidth !== null ? effectiveTgLeftWidth : null
           }
-          onToggleSidebar={() => setSidebarCollapsed(true)}
-          onChangeViewMode={(m) => { setViewMode(m); setMobileInRoom(false); }}
+          pinnedStripCollapsed={pinnedStripCollapsed}
+          onTogglePinnedStrip={handleTogglePinnedStrip}
+          onToggleSidebar={handleCollapseSidebar}
+          onExpandSidebar={handleExpandSidebar}
+          onChangeViewMode={handleChangeViewMode}
           onChangeFolder={setFolder}
           onChangeActiveFolder={setActiveFolderId} onChangeGroupSortMode={setGroupSortMode}
           onOpenCreateFolder={handleOpenCreateFolder} onEditFolder={handleOpenEditFolder}
           onReorderFolders={handleReorderCustomFolders} onToggleFolderMembership={handleToggleFolderMembership}
-          onToggleArchivedView={(open) => { setViewingArchived(open); setMobileInRoom(false); }}
+          onToggleArchivedView={handleToggleArchivedView}
           onChangeAccountScope={handleChangeSidebarAccountScope} onSearchChange={setSearchInput}
-          onSearchEnterFirst={handleSearchEnterFirst} onOpenPalette={() => setPaletteOpen(true)}
-          onOpenTriage={() => setTriageOpen(true)} onRefreshTriage={refreshTriageBadge} onSelectChat={handleSelectChat}
+          onSearchEnterFirst={handleSearchEnterFirst} onOpenPalette={handleOpenPalette}
+          onOpenTriage={handleOpenTriage} onRefreshTriage={refreshTriageBadge} onSelectChat={handleSelectChat}
+          onPrefetchChat={handlePrefetchChat}
           onLoadMoreThreads={handleLoadMoreThreads}
           onPrefAction={handlePrefAction} onMarkSenderRead={handleMarkSenderReadInList}
           onEditSenderAlias={handleRequestEditSenderAlias}
-          onOpenCompose={() => handleOpenComposeModal('', undefined)}
+          onOpenCompose={handleOpenComposeNew}
           onSyncAll={handleSyncAll} onSyncAccount={handleSyncSingleAccount}
           onFullSyncAccount={handleFullSyncSingleAccount} onOpenAddAccount={openAddAccountModal}
-          onEditAccount={openEditAccountModal} onOpenSettings={() => setSettingsOpen(true)}
-          onOpenUpdates={() => setUpdateModalOpen(true)}
+          onEditAccount={openEditAccountModal} onOpenSettings={handleOpenSettings}
+          onOpenUpdates={handleOpenUpdates}
           onToggleTheme={toggleQuickTheme}
           onSwitchClassic={handleSwitchClassicLink}
         />
+        {/* 桌面端左栏右边界隐形拖拽调宽与吸附收合热区：平时完全透明零侵入，悬停轻现柔光微条，支持自由拉宽缩小、双击恢复默认宽度、拖至最左收起窄轨 */}
+        <PaneResizeHandle
+          anchor="left"
+          motionSide="left"
+          dataHookAttr="tg-left"
+          preferredWidth={leftPreferredWidth}
+          bounds={tgLeftBounds}
+          collapsed={sidebarCollapsed}
+          onChangeWidth={handleChangeTgLeftWidth}
+          onChangeCollapsed={setSidebarCollapsed}
+          ariaLabel={tr('调整左侧会话边栏宽度', 'Resize chat sidebar')}
+          title={
+            sidebarCollapsed
+              ? tr(
+                  '点击或向右拖动展开会话边栏 (Alt+B)',
+                  'Click or drag right to expand chat sidebar (Alt+B)'
+                )
+              : tr(
+                  '左右拖动调整宽度 · 双击恢复默认 · 拖至最左收起为窄轨',
+                  'Drag to resize · Double-click to reset · Drag far left to collapse'
+                )
+          }
+          className="absolute -right-[5px] top-14 bottom-16 w-2.5 z-35"
+        />
       </div>
 
-      <div className={`${mobileInRoom && activeChat ? 'flex' : 'hidden md:flex'} flex-1 min-w-0 h-full`}>
+      <div
+        data-tg-room-stage="1"
+        data-inspector-open={activeChat && inspectorOpen ? '1' : '0'}
+        style={
+          inspectorPreferredWidth !== null
+            ? ({ '--mh-tg-inspector-w': `${effectiveInspectorWidth}px` } as React.CSSProperties)
+            : undefined
+        }
+        className={`${mobileInRoom && activeChat ? 'flex' : 'hidden md:flex'} flex-1 min-w-0 h-full relative z-10 overflow-hidden`}
+      >
         <TelegramBubbleStream
           activeChat={activeChat}
           otpBotSummary={otpBot}
           otpBotSubFilter={otpBotSubFilter}
           onChangeOTPBotSubFilter={setOtpBotSubFilter}
-          onBotsChanged={() => {
-            setBotsRefreshTick((t) => t + 1);
-            void loadThreads(true);
-          }}
+          onBotsChanged={handleStreamBotsChanged}
           viewMode={viewMode} viewingArchived={viewingArchived}
           activeCustomFolderName={activeCustomFolder?.name}
           currentSenderThread={currentSenderThread}
@@ -1786,14 +2153,12 @@ export const TelegramApp: React.FC<{ onNavigateClassic: () => void }> = ({ onNav
           focusedMessageTarget={focusedMessageTarget}
           chatDisplayMode={chatDisplayMode} onChangeChatDisplayMode={setChatDisplayMode}
           inspectorOpen={Boolean(activeChat && inspectorOpen)}
-          sidebarCollapsed={sidebarCollapsed}
-          onExpandSidebar={() => setSidebarCollapsed(false)}
-          onOpenPalette={() => setPaletteOpen(true)}
-          onToggleInspector={() => setInspectorOpen(!inspectorOpen)}
+          onOpenPalette={handleOpenPalette}
+          onToggleInspector={handleToggleInspector}
           resolvedTheme={resolvedTheme} chatSearch={chatSearchInput} onChatSearchChange={setChatSearchInput}
           onBackMobile={handleBackMobileRoom}
           onLoadOlder={handleLoadOlderMessages}
-          onFocusMessage={(mid) => void focusMessageById(mid)}
+          onFocusMessage={handleStreamFocusMessage}
           onOpenHTMLModal={handleOpenHTMLModal}
           onOpenComposeWithDraft={!IS_LITE_EDITION ? handleOpenComposeModal : undefined}
           onToggleStar={handleToggleStar} onToggleRead={handleToggleRead}
@@ -1809,7 +2174,7 @@ export const TelegramApp: React.FC<{ onNavigateClassic: () => void }> = ({ onNav
           accounts={accounts} accountScopeId={roomAccountScopeId}
           streamReady={isLiveStreamSynced} hasChatSearch={Boolean(debouncedChatSearch)}
           messagesDesc={effectiveMessagesDesc} total={effectiveTotalMessages}
-          onClose={() => setInspectorOpen(false)}
+          onClose={handleCloseInspector}
           onChangeAccountScope={handleChangeAccountScopeFromRoom}
           onPrefAction={handlePrefAction} onToggleFolderMembership={handleToggleFolderMembership}
           onOpenCreateFolderForSender={handleOpenCreateFolder} onEditFolder={handleOpenEditFolder}
@@ -1819,8 +2184,32 @@ export const TelegramApp: React.FC<{ onNavigateClassic: () => void }> = ({ onNav
           onUpdateSenderAlias={handleUpdateSenderAlias}
           focusAliasNonce={focusAliasNonce}
           botsRefreshTick={botsRefreshTick}
-          onBotsChanged={() => void loadThreads(true)}
+          onBotsChanged={handleInspectorBotsChanged}
         />
+
+        {activeChat && inspectorOpen && (
+          <PaneResizeHandle
+            anchor="right"
+            motionSide="right"
+            dataHookAttr="tg-right"
+            preferredWidth={inspectorPreferredWidth}
+            bounds={tgInspectorBounds}
+            collapsed={false}
+            onChangeWidth={handleChangeTgInspectorWidth}
+            onChangeCollapsed={(nextCollapsed) => {
+              if (nextCollapsed) handleCloseInspector();
+            }}
+            ariaLabel={tr('调整右侧详情侧栏宽度', 'Resize contact inspector')}
+            title={tr(
+              '左右拖动调整详情侧栏宽度 · 双击恢复默认 · 拖至最右收起侧栏',
+              'Drag to resize inspector · Double-click to reset · Drag far right to close'
+            )}
+            style={{
+              right: 'calc(var(--tg-inspector-footprint, 312px) - 5px)',
+            }}
+            className="tg-right-resize-handle absolute top-14 bottom-12 w-2.5 z-38"
+          />
+        )}
       </div>
 
       {undoToast && (
@@ -1863,29 +2252,36 @@ export const TelegramApp: React.FC<{ onNavigateClassic: () => void }> = ({ onNav
         onToggleTheme={toggleQuickTheme}
         onOpenCompose={!IS_LITE_EDITION ? () => handleOpenComposeModal('', undefined) : undefined}
         onOpenAddAccount={openAddAccountModal}
+        onOpenBackupAccount={openBackupAccountModal}
         onEditAccount={openEditAccountModal}
         onOpenSettings={() => setSettingsOpen(true)}
         onOpenUpdates={() => setUpdateModalOpen(true)}
         onSwitchClassic={onNavigateClassic}
       />
 
-      <TelegramTriageModal
-        open={triageOpen} accountScopeId={accountScopeId}
-        onClose={() => setTriageOpen(false)} onApplied={handleTriageApplied}
-      />
+      {triageOpen && (
+        <TelegramTriageModal
+          open={triageOpen} accountScopeId={accountScopeId}
+          onClose={() => setTriageOpen(false)} onApplied={handleTriageApplied}
+        />
+      )}
 
-      <TelegramFolderModal
-        open={folderModalOpen} editingFolder={editingFolder} allFolders={customFolders}
-        initialSenderKey={initialFolderSenderKey} accounts={accounts}
-        knownSenders={allKnownSenders.length > 0 ? allKnownSenders : senders}
-        onClose={() => setFolderModalOpen(false)} onSave={handleSaveCustomFolder}
-        onReorderFolders={handleReorderCustomFolders} onDelete={handleDeleteCustomFolder}
-      />
+      {folderModalOpen && (
+        <TelegramFolderModal
+          open={folderModalOpen} editingFolder={editingFolder} allFolders={customFolders}
+          initialSenderKey={initialFolderSenderKey} accounts={accounts}
+          knownSenders={allKnownSenders.length > 0 ? allKnownSenders : senders}
+          onClose={() => setFolderModalOpen(false)} onSave={handleSaveCustomFolder}
+          onReorderFolders={handleReorderCustomFolders} onDelete={handleDeleteCustomFolder}
+        />
+      )}
 
-      <TelegramHTMLModal
-        message={htmlModalMessage} resolvedTheme={resolvedTheme}
-        onClose={handleCloseHTMLModal} onTranslationCached={handleUpdateCachedTranslation}
-      />
+      {htmlModalMessage && (
+        <TelegramHTMLModal
+          message={htmlModalMessage} resolvedTheme={resolvedTheme}
+          onClose={handleCloseHTMLModal} onTranslationCached={handleUpdateCachedTranslation}
+        />
+      )}
 
       {!IS_LITE_EDITION && LazyTelegramComposeModal && composeOpen && (
         <Suspense fallback={null}>
@@ -1922,27 +2318,46 @@ export const TelegramApp: React.FC<{ onNavigateClassic: () => void }> = ({ onNav
         </Suspense>
       )}
 
-      <AccountModal
-        open={accountModalOpen} editingAccount={liveEditingAccount}
-        accounts={accounts} onSelectAccount={setEditingAccount}
-        onSyncAccount={handleSyncSingleAccount} presets={presets}
-        onClose={() => setAccountModalOpen(false)}
-        onSaved={() => {
-          loadOverview();
-          loadThreads(true);
-          refreshTriageBadge();
-          if (activeChat) loadChatMessages(activeChat, true, 0);
-        }}
-      />
+      {accountModalOpen && (
+        <AccountModal
+          open={accountModalOpen} editingAccount={liveEditingAccount}
+          initialTab={accountModalTab}
+          accounts={accounts} onSelectAccount={setEditingAccount}
+          onSyncAccount={handleSyncSingleAccount} presets={presets}
+          onClose={() => setAccountModalOpen(false)}
+          onSaved={() => {
+            loadOverview();
+            loadThreads(true);
+            refreshTriageBadge();
+            if (activeChat) loadChatMessages(activeChat, true, 0);
+          }}
+        />
+      )}
 
-      <SettingsModal
-        open={settingsOpen}
-        onClose={() => setSettingsOpen(false)}
-      />
+      {settingsOpen && (
+        <SettingsModal
+          open={settingsOpen}
+          accounts={accounts}
+          onAccountsChanged={() => {
+            loadOverview();
+            loadThreads(true);
+            refreshTriageBadge();
+            if (activeChat) loadChatMessages(activeChat, true, 0);
+          }}
+          onClose={() => setSettingsOpen(false)}
+        />
+      )}
 
       <UpdateModal
         open={updateModalOpen}
         onClose={() => setUpdateModalOpen(false)}
+      />
+
+      <TGSeamQuickSwitcher
+        visible={seamLabVisible}
+        seamStyle={seamStyle}
+        onSelect={setSeamStyle}
+        onDismiss={() => setSeamLabVisible(false)}
       />
     </div>
   );

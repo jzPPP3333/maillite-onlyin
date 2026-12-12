@@ -1,4 +1,5 @@
 import React, {
+  startTransition,
   Suspense,
   useCallback,
   useEffect,
@@ -24,10 +25,12 @@ import {
   MessageDetail,
   type MailTranslationPatch,
 } from './components/MessageDetail';
-import { AccountModal } from './components/AccountModal';
+import { AccountModal, type AccountModalTab } from './components/AccountModal';
 import { CommandPalette } from './components/CommandPalette';
+import { PaneResizeHandle } from './components/PaneResizeHandle';
 import { SettingsModal } from './components/SettingsModal';
 import { UpdateModal } from './components/UpdateModal';
+import { WallpaperStage } from './components/WallpaperStage';
 import { IS_LITE_EDITION } from './edition';
 import {
   createMessageDetailCache,
@@ -38,6 +41,22 @@ import {
   mergeSilentRefreshSnapshot,
   mergeUniquePage,
 } from './utils/pagination';
+import {
+  isPaneResizing,
+  runDirectSidebarCollapseFlip,
+} from './utils/paneMotionCoordinator';
+import {
+  CLASSIC_LIST_WIDTH_KEY,
+  CLASSIC_SIDEBAR_WIDTH_KEY,
+  STORAGE_HARD_LIMITS,
+  clearStoredPaneWidth,
+  getClassicListBounds,
+  getClassicSidebarBounds,
+  readStoredPaneWidth,
+  resolveEffectivePaneWidth,
+  writeStoredPaneWidth,
+} from './utils/paneResizeState';
+import { useViewportResizeBudget } from './hooks/useViewportResizeBudget';
 import {
   clearFocusMessageFromLocation,
   peekFocusMessageFromLocation,
@@ -117,6 +136,7 @@ export const App: React.FC<AppProps> = ({ onNavigateTelegram }) => {
   const [detail, setDetail] = useState<MessageDetailType | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
 
+  const { viewportWidth, isMacWindowed } = useViewportResizeBudget();
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
     try {
       return localStorage.getItem('mh_sidebar_collapsed') === '1';
@@ -124,56 +144,65 @@ export const App: React.FC<AppProps> = ({ onNavigateTelegram }) => {
       return false;
     }
   });
-  const [listWidth, setListWidth] = useState<number>(() => {
-    try {
-      const saved = Number(localStorage.getItem('mh_list_width'));
-      if (Number.isFinite(saved) && saved >= 320 && saved <= 560) return saved;
-    } catch {
-      // ignore
-    }
-    return 388;
-  });
-  const [resizingList, setResizingList] = useState(false);
+  const sidebarCollapsedRef = useRef<boolean>(sidebarCollapsed);
+  const sidebarCollapsedStateRef = useRef<boolean>(sidebarCollapsed);
+  sidebarCollapsedStateRef.current = sidebarCollapsed;
+  const [sidebarPreferredWidth, setSidebarPreferredWidth] = useState<number | null>(() =>
+    readStoredPaneWidth(CLASSIC_SIDEBAR_WIDTH_KEY, STORAGE_HARD_LIMITS.classicSidebar)
+  );
+  const [listPreferredWidth, setListPreferredWidth] = useState<number | null>(() =>
+    readStoredPaneWidth(CLASSIC_LIST_WIDTH_KEY, STORAGE_HARD_LIMITS.classicList)
+  );
 
-  const handleStartListResize = useCallback(
-    (e: React.PointerEvent<HTMLDivElement>) => {
-      if (e.button !== 0) return;
-      e.preventDefault();
-      const startX = e.clientX;
-      const startW = listWidth;
-      setResizingList(true);
-      document.body.style.cursor = 'col-resize';
-      document.body.style.userSelect = 'none';
+  const sidebarBounds = useMemo(
+    () => getClassicSidebarBounds({ viewportWidth, isMacWindowed }),
+    [viewportWidth, isMacWindowed]
+  );
+  const effectiveSidebarWidth = resolveEffectivePaneWidth(
+    sidebarPreferredWidth,
+    sidebarBounds
+  );
+  const effectiveLeftFootprint = sidebarCollapsed
+    ? sidebarBounds.railWidth ?? 64
+    : effectiveSidebarWidth;
 
-      let latestW = startW;
-      const onMove = (ev: PointerEvent) => {
-        const next = Math.max(320, Math.min(560, Math.round(startW + ev.clientX - startX)));
-        latestW = next;
-        setListWidth(next);
-      };
-      const onEnd = () => {
-        window.removeEventListener('pointermove', onMove);
-        window.removeEventListener('pointerup', onEnd);
-        window.removeEventListener('pointercancel', onEnd);
-        setResizingList(false);
-        document.body.style.cursor = '';
-        document.body.style.userSelect = '';
-        try {
-          localStorage.setItem('mh_list_width', String(latestW));
-        } catch {
-          // ignore
-        }
-      };
-      window.addEventListener('pointermove', onMove);
-      window.addEventListener('pointerup', onEnd);
-      window.addEventListener('pointercancel', onEnd);
+  const listBounds = useMemo(
+    () => getClassicListBounds({ viewportWidth, effectiveLeftFootprint }),
+    [viewportWidth, effectiveLeftFootprint]
+  );
+  const listWidth = resolveEffectivePaneWidth(listPreferredWidth, listBounds);
+
+  const handleChangeSidebarWidth = useCallback(
+    (nextWidth: number | null, commit: boolean) => {
+      setSidebarPreferredWidth(nextWidth);
+      if (!commit) return;
+      if (nextWidth === null) {
+        clearStoredPaneWidth(CLASSIC_SIDEBAR_WIDTH_KEY);
+      } else {
+        writeStoredPaneWidth(CLASSIC_SIDEBAR_WIDTH_KEY, nextWidth);
+      }
     },
-    [listWidth]
+    []
+  );
+
+  const handleChangeListWidth = useCallback(
+    (nextWidth: number | null, commit: boolean) => {
+      setListPreferredWidth(nextWidth);
+      if (!commit) return;
+      if (nextWidth === null) {
+        clearStoredPaneWidth(CLASSIC_LIST_WIDTH_KEY);
+      } else {
+        writeStoredPaneWidth(CLASSIC_LIST_WIDTH_KEY, nextWidth);
+      }
+    },
+    []
   );
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [mobileReading, setMobileReading] = useState(false);
 
   const [accountModalOpen, setAccountModalOpen] = useState(false);
+  const [accountModalTab, setAccountModalTab] =
+    useState<AccountModalTab>('single');
   const [editingAccount, setEditingAccount] = useState<Account | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
@@ -207,14 +236,48 @@ export const App: React.FC<AppProps> = ({ onNavigateTelegram }) => {
   });
   filterRef.current = { selectedFilter, selectedAccountId, debouncedSearch };
 
-  const toggleDesktopSidebar = (collapsed: boolean) => {
-    setSidebarCollapsed(collapsed);
-    try {
-      localStorage.setItem('mh_sidebar_collapsed', collapsed ? '1' : '0');
-    } catch {
-      // ignore
+  const getLiveDesktopSidebarCollapsed = useCallback(() => {
+    if (typeof document !== 'undefined') {
+      const shellEl = document.querySelector<HTMLElement>('.classic-sidebar-shell');
+      if (shellEl && (shellEl.dataset.collapsed === '1' || shellEl.dataset.collapsed === '0')) {
+        return shellEl.dataset.collapsed === '1';
+      }
     }
-  };
+    return sidebarCollapsedRef.current;
+  }, []);
+
+  const toggleDesktopSidebar = useCallback((collapsed: boolean) => {
+    const domCollapsed = getLiveDesktopSidebarCollapsed();
+    if (
+      sidebarCollapsedRef.current === collapsed &&
+      domCollapsed === collapsed &&
+      sidebarCollapsedStateRef.current === collapsed &&
+      !isPaneResizing()
+    ) {
+      return;
+    }
+    sidebarCollapsedRef.current = collapsed;
+    setTimeout(() => {
+      try {
+        localStorage.setItem('mh_sidebar_collapsed', collapsed ? '1' : '0');
+      } catch {
+        // ignore
+      }
+    }, 0);
+    runDirectSidebarCollapseFlip({
+      shellSelector: '.classic-sidebar-shell',
+      nextCollapsed: collapsed,
+      durationMs: 300,
+      side: 'left',
+      onCommitReactState: (finalCollapsed) => {
+        if (sidebarCollapsedRef.current === finalCollapsed) {
+          startTransition(() => {
+            setSidebarCollapsed(finalCollapsed);
+          });
+        }
+      },
+    });
+  }, [getLiveDesktopSidebarCollapsed]);
 
   const loadOverview = useCallback(async () => {
     try {
@@ -1162,6 +1225,16 @@ export const App: React.FC<AppProps> = ({ onNavigateTelegram }) => {
       };
 
       if (
+        !isEditable &&
+        ((ev.altKey && (ev.key.toLowerCase() === 'b' || ev.code === 'KeyB')) ||
+          ((ev.metaKey || ev.ctrlKey) && !ev.shiftKey && ev.key === '\\'))
+      ) {
+        ev.preventDefault();
+        toggleDesktopSidebar(!getLiveDesktopSidebarCollapsed());
+        return;
+      }
+
+      if (
         ev.altKey &&
         !isEditable &&
         (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') &&
@@ -1274,6 +1347,8 @@ export const App: React.FC<AppProps> = ({ onNavigateTelegram }) => {
     listExhausted,
     totalMessages,
     handleLoadMoreMessages,
+    getLiveDesktopSidebarCollapsed,
+    toggleDesktopSidebar,
   ]);
 
   const handleReorderAccounts = useCallback(
@@ -1342,27 +1417,75 @@ export const App: React.FC<AppProps> = ({ onNavigateTelegram }) => {
     return filterTitle;
   }, [selectedAccountId, activeAccount, selectedFilter, tr]);
 
-  const handleSwitchTGLink = (e: React.MouseEvent<HTMLAnchorElement>) => {
-    if (
-      !onNavigateTelegram ||
-      e.metaKey ||
-      e.ctrlKey ||
-      e.shiftKey ||
-      e.altKey ||
-      e.button !== 0
-    ) {
-      return;
-    }
-    e.preventDefault();
-    onNavigateTelegram();
-  };
+  const handleSwitchTGLink = useCallback(
+    (e: React.MouseEvent<HTMLAnchorElement>) => {
+      if (
+        !onNavigateTelegram ||
+        e.metaKey ||
+        e.ctrlKey ||
+        e.shiftKey ||
+        e.altKey ||
+        e.button !== 0
+      ) {
+        return;
+      }
+      e.preventDefault();
+      onNavigateTelegram();
+    },
+    [onNavigateTelegram]
+  );
+
+  const handleOpenMobileMenu = useCallback(() => setMobileMenuOpen(true), []);
+  const handleCloseMobileMenu = useCallback(() => setMobileMenuOpen(false), []);
+  const handleCollapseDesktopSidebar = useCallback(
+    () => toggleDesktopSidebar(true),
+    [toggleDesktopSidebar]
+  );
+  const handleExpandDesktopSidebar = useCallback(
+    () => toggleDesktopSidebar(false),
+    [toggleDesktopSidebar]
+  );
+  const handleOpenPalette = useCallback(() => setPaletteOpen(true), []);
+  const handleOpenSettings = useCallback(() => setSettingsOpen(true), []);
+  const handleOpenSidebarSettings = useCallback(() => {
+    setMobileMenuOpen(false);
+    setSettingsOpen(true);
+  }, []);
+  const handleOpenSidebarAddAccount = useCallback(() => {
+    setMobileMenuOpen(false);
+    setEditingAccount(null);
+    setAccountModalTab('single');
+    setAccountModalOpen(true);
+  }, []);
+  const handleEditSidebarAccount = useCallback((acc: Account) => {
+    setMobileMenuOpen(false);
+    setEditingAccount(acc);
+    setAccountModalOpen(true);
+  }, []);
+  const handleEditAccountModal = useCallback((acc: Account) => {
+    setEditingAccount(acc);
+    setAccountModalOpen(true);
+  }, []);
+  const handleDetailReply = useCallback(
+    (d: MessageDetailType) => void handleOpenDetailCompose(d, 'reply'),
+    [handleOpenDetailCompose]
+  );
+  const handleDetailReplyAll = useCallback(
+    (d: MessageDetailType) => void handleOpenDetailCompose(d, 'reply_all'),
+    [handleOpenDetailCompose]
+  );
+  const handleDetailForward = useCallback(
+    (d: MessageDetailType) => void handleOpenDetailCompose(d, 'forward'),
+    [handleOpenDetailCompose]
+  );
 
   return (
     <div className="h-dvh w-screen flex overflow-hidden bg-white md:bg-[#ebeef3] text-[#1d1d1f] dark:bg-tg-canvas md:dark:bg-[#111113] dark:text-tg-text md:p-2.5 md:gap-2.5 relative desktop-workbench-shell">
+      <WallpaperStage target="classic" resolvedTheme={resolvedTheme} />
       {/* 仅在顶部 10px 外沿缝隙提供原生拖窗热区，避免根容器挂载 desktop-drag-region 导致子面板与所有弹窗继承拖拽属性 */}
       <div
         aria-hidden="true"
-        className="hidden md:block absolute inset-x-0 top-0 h-2.5 z-0 desktop-drag-region"
+        className="hidden md:block absolute inset-x-0 top-0 h-2.5 z-1 desktop-drag-region"
       />
       <Sidebar
         counts={counts}
@@ -1375,29 +1498,47 @@ export const App: React.FC<AppProps> = ({ onNavigateTelegram }) => {
         onToggleTheme={toggleQuickTheme}
         onSwitchTelegram={handleSwitchTGLink}
         desktopCollapsed={sidebarCollapsed}
+        expandedWidthPx={
+          sidebarPreferredWidth !== null ? effectiveSidebarWidth : null
+        }
+        resizeHandle={
+          <PaneResizeHandle
+            anchor="left"
+            motionSide="left"
+            dataHookAttr="classic-left"
+            preferredWidth={sidebarPreferredWidth}
+            bounds={sidebarBounds}
+            collapsed={sidebarCollapsed}
+            onChangeWidth={handleChangeSidebarWidth}
+            onChangeCollapsed={toggleDesktopSidebar}
+            ariaLabel={tr('调整左侧邮箱栏宽度', 'Resize mailbox sidebar')}
+            title={
+              sidebarCollapsed
+                ? tr(
+                    '点击或向右拖动展开左侧邮箱栏 (Alt+B)',
+                    'Click or drag right to expand sidebar (Alt+B)'
+                  )
+                : tr(
+                    '左右拖动调整宽度 · 双击恢复默认 · 拖至最左收起为窄轨',
+                    'Drag to resize · Double-click to reset · Drag far left to collapse'
+                  )
+            }
+            className="absolute -right-2.5 inset-y-5 w-2.5 z-20"
+          />
+        }
         mobileOpen={mobileMenuOpen}
-        onCloseMobile={() => setMobileMenuOpen(false)}
-        onCollapseDesktop={() => toggleDesktopSidebar(true)}
+        onCloseMobile={handleCloseMobileMenu}
+        onCollapseDesktop={handleCollapseDesktopSidebar}
+        onExpandDesktop={handleExpandDesktopSidebar}
         onSelectFilter={handleSelectFilter}
         onOpenCompose={!IS_LITE_EDITION ? handleOpenNewCompose : undefined}
         onClickFeedback={handleSidebarFeedbackClick}
-        onOpenAddAccount={() => {
-          setMobileMenuOpen(false);
-          setEditingAccount(null);
-          setAccountModalOpen(true);
-        }}
-        onEditAccount={(acc) => {
-          setMobileMenuOpen(false);
-          setEditingAccount(acc);
-          setAccountModalOpen(true);
-        }}
+        onOpenAddAccount={handleOpenSidebarAddAccount}
+        onEditAccount={handleEditSidebarAccount}
         onSyncAccount={handleSyncSingleAccount}
         onFullSyncAccount={handleFullSyncSingleAccount}
         onReorderAccounts={handleReorderAccounts}
-        onOpenSettings={() => {
-          setMobileMenuOpen(false);
-          setSettingsOpen(true);
-        }}
+        onOpenSettings={handleOpenSidebarSettings}
       />
 
       <div
@@ -1423,24 +1564,19 @@ export const App: React.FC<AppProps> = ({ onNavigateTelegram }) => {
           highlightedMessageId={highlightedMessageId}
           searchQuery={searchInput}
           title={currentListTitle}
-          sidebarCollapsed={sidebarCollapsed}
           themeMode={themeMode}
           resolvedTheme={resolvedTheme}
           onToggleTheme={toggleQuickTheme}
           onSwitchTelegram={handleSwitchTGLink}
-          onExpandSidebar={() => toggleDesktopSidebar(false)}
-          onOpenMobileMenu={() => setMobileMenuOpen(true)}
-          onOpenPalette={() => setPaletteOpen(true)}
+          onOpenMobileMenu={handleOpenMobileMenu}
+          onOpenPalette={handleOpenPalette}
           onOpenCompose={!IS_LITE_EDITION ? handleOpenNewCompose : undefined}
           onClickFeedback={handleSidebarFeedbackClick}
           onOpenFeedbackCompose={
             !IS_LITE_EDITION ? handleOpenFeedbackCompose : undefined
           }
-          onEditAccount={(acc) => {
-            setEditingAccount(acc);
-            setAccountModalOpen(true);
-          }}
-          onOpenSettings={() => setSettingsOpen(true)}
+          onEditAccount={handleEditAccountModal}
+          onOpenSettings={handleOpenSettings}
           onSearchChange={setSearchInput}
           onSelectFilter={handleSelectFilter}
           onSelectMessage={handleSelectMessage}
@@ -1456,31 +1592,27 @@ export const App: React.FC<AppProps> = ({ onNavigateTelegram }) => {
           loadMoreFailed={loadMoreFailed}
           onLoadMore={handleLoadMoreMessages}
         />
-        {/* 桌面端中岛与右岛间隙隐形拖拽调宽热区（平时完全透明零残留条，悬停或拖拽时轻柔提示） */}
-        <div
-          data-mh-resize-handle="1"
-          onPointerDown={handleStartListResize}
-          title={tr('拖动调整邮件列表宽度', 'Drag to resize list width')}
-          className="hidden md:flex items-center justify-center absolute -right-2.5 inset-y-4 w-2.5 cursor-col-resize z-20 group desktop-no-drag"
-        >
-          <span
-            className={`w-[3px] h-10 rounded-full transition-colors ${
-              resizingList
-                ? IS_LITE_EDITION
-                  ? 'bg-emerald-500'
-                  : 'bg-tg-accent'
-                : IS_LITE_EDITION
-                ? 'bg-transparent group-hover:bg-emerald-500/35'
-                : 'bg-transparent group-hover:bg-tg-accent/40'
-            }`}
-          />
-        </div>
+        {/* 桌面端中岛与右岛间隙隐形拖拽调宽热区（平时完全透明零残留条，悬停或拖拽时轻柔提示，支持双击恢复默认宽度） */}
+        <PaneResizeHandle
+          anchor="left"
+          motionSide="left"
+          dataHookAttr="classic-list"
+          preferredWidth={listPreferredWidth}
+          bounds={listBounds}
+          onChangeWidth={handleChangeListWidth}
+          ariaLabel={tr('调整邮件列表栏宽度', 'Resize message list')}
+          title={tr(
+            '左右拖动调整邮件列表宽度 · 双击恢复默认宽度',
+            'Drag to resize message list · Double-click to reset'
+          )}
+          className="absolute -right-2.5 inset-y-5 w-2.5 z-20"
+        />
       </div>
 
       <div
         className={`${
           mobileReading ? 'flex' : 'hidden md:flex'
-        } flex-1 min-w-0 h-full`}
+        } flex-1 min-w-0 h-full relative z-10`}
       >
         <MessageDetail
           detail={detail}
@@ -1488,26 +1620,14 @@ export const App: React.FC<AppProps> = ({ onNavigateTelegram }) => {
           loading={loadingDetail}
           resolvedTheme={resolvedTheme}
           onBackMobile={handleBackMobileFromDetail}
-          onOpenPalette={() => setPaletteOpen(true)}
+          onOpenPalette={handleOpenPalette}
           onToggleRead={handleToggleReadMessage}
           onToggleStar={handleToggleStarInList}
           onDelete={handleDeleteMessage}
           onTranslationUpdated={handleTranslationUpdated}
-          onReply={
-            !IS_LITE_EDITION
-              ? (d) => void handleOpenDetailCompose(d, 'reply')
-              : undefined
-          }
-          onReplyAll={
-            !IS_LITE_EDITION
-              ? (d) => void handleOpenDetailCompose(d, 'reply_all')
-              : undefined
-          }
-          onForward={
-            !IS_LITE_EDITION
-              ? (d) => void handleOpenDetailCompose(d, 'forward')
-              : undefined
-          }
+          onReply={!IS_LITE_EDITION ? handleDetailReply : undefined}
+          onReplyAll={!IS_LITE_EDITION ? handleDetailReplyAll : undefined}
+          onForward={!IS_LITE_EDITION ? handleDetailForward : undefined}
         />
       </div>
 
@@ -1563,11 +1683,19 @@ export const App: React.FC<AppProps> = ({ onNavigateTelegram }) => {
         onSelectFilter={handleSelectFilter}
         onSyncAll={handleSyncAll}
         onMarkAllRead={handleMarkAllRead}
-        onToggleSidebar={() => toggleDesktopSidebar(!sidebarCollapsed)}
+        onToggleSidebar={() =>
+          toggleDesktopSidebar(!getLiveDesktopSidebarCollapsed())
+        }
         onOpenCompose={!IS_LITE_EDITION ? handleOpenNewCompose : undefined}
         onClickFeedback={handleSidebarFeedbackClick}
         onOpenAddAccount={() => {
           setEditingAccount(null);
+          setAccountModalTab('single');
+          setAccountModalOpen(true);
+        }}
+        onOpenBackupAccount={() => {
+          setEditingAccount(null);
+          setAccountModalTab('backup');
           setAccountModalOpen(true);
         }}
         onEditAccount={(acc) => {
@@ -1602,24 +1730,34 @@ export const App: React.FC<AppProps> = ({ onNavigateTelegram }) => {
         </Suspense>
       )}
 
-      <AccountModal
-        open={accountModalOpen}
-        editingAccount={liveEditingAccount}
-        accounts={accounts}
-        onSelectAccount={setEditingAccount}
-        onSyncAccount={handleSyncSingleAccount}
-        presets={presets}
-        onClose={() => setAccountModalOpen(false)}
-        onSaved={() => {
-          loadOverview();
-          loadMessages(true, 0);
-        }}
-      />
+      {accountModalOpen && (
+        <AccountModal
+          open={accountModalOpen}
+          editingAccount={liveEditingAccount}
+          initialTab={accountModalTab}
+          accounts={accounts}
+          onSelectAccount={setEditingAccount}
+          onSyncAccount={handleSyncSingleAccount}
+          presets={presets}
+          onClose={() => setAccountModalOpen(false)}
+          onSaved={() => {
+            loadOverview();
+            loadMessages(true, 0);
+          }}
+        />
+      )}
 
-      <SettingsModal
-        open={settingsOpen}
-        onClose={() => setSettingsOpen(false)}
-      />
+      {settingsOpen && (
+        <SettingsModal
+          open={settingsOpen}
+          accounts={accounts}
+          onAccountsChanged={() => {
+            loadOverview();
+            loadMessages(true, 0);
+          }}
+          onClose={() => setSettingsOpen(false)}
+        />
+      )}
 
       <UpdateModal
         open={updateModalOpen}

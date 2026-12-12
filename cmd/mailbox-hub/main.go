@@ -24,7 +24,7 @@ import (
 	"mailbox-hub/internal/updater"
 )
 
-var version = "v1.3.8"
+var version = "v1.3.12"
 
 var startupExePath string
 
@@ -253,9 +253,9 @@ func formatCLIReleaseNotes(raw string) string {
 	if idx := strings.Index(s, "<details>"); idx >= 0 {
 		s = strings.TrimSpace(s[:idx])
 	}
-	// 终端输出默认优先截取简体中文段；若系统环境明确为英文 locale 则截取英文段
-	zhIdx := strings.Index(s, "### 🇨🇳")
-	enIdx := strings.Index(s, "### 🌐")
+	// 终端输出默认优先截取简体中文段；若系统环境明确为英文 locale 则截取英文段（兼容纯文字标题与历史旧版标签）
+	zhIdx := findHeadingIndex(s, "### 更新说明", "### 🇨🇳")
+	enIdx := findHeadingIndex(s, "### What's New", "### 🌐")
 	if zhIdx >= 0 && enIdx >= 0 {
 		preferEn := false
 		for _, envKey := range []string{"LC_ALL", "LC_MESSAGES", "LANG"} {
@@ -278,6 +278,15 @@ func formatCLIReleaseNotes(raw string) string {
 		return strings.TrimSpace(s[zhIdx:])
 	}
 	return s
+}
+
+func findHeadingIndex(s string, prefixes ...string) int {
+	for _, p := range prefixes {
+		if idx := strings.Index(s, p); idx >= 0 {
+			return idx
+		}
+	}
+	return -1
 }
 
 func runServiceCmd(args []string) {
@@ -324,10 +333,14 @@ func runSeedDemoCmd(args []string) {
 	}
 	defaultDataDir := cfg.DataDir
 	var force bool
+	var stressSenders int
+	var stressRichMsgs int
 	fs := flag.NewFlagSet("seed-demo", flag.ExitOnError)
 	fs.StringVar(&cfg.DataDir, "data-dir", "", "隔离预览或测试数据目录（必填，禁止指向生产默认目录）")
 	fs.BoolVar(&cfg.DisableKey, "disable-keychain", true, "跳过 macOS 系统钥匙串，仅使用数据目录 0600 密钥文件")
 	fs.BoolVar(&force, "force", false, "即使目录内已存在其他账号也补充预置示例邮箱与模板邮件")
+	fs.IntVar(&stressSenders, "stress-senders", 0, "额外幂等生成生产级压测发件人数量（如 220，用于验证 200+ 发件人大列表流畅度）")
+	fs.IntVar(&stressRichMsgs, "stress-rich-msgs", 0, "额外幂等生成重型多栏 HTML 富文本压测对话封数（如 36，用于验证长对话流下侧栏开合帧率）")
 	_ = fs.Parse(args)
 
 	if strings.TrimSpace(cfg.DataDir) == "" {
@@ -335,6 +348,12 @@ func runSeedDemoCmd(args []string) {
 	}
 	if config.IsSameDirPath(cfg.DataDir, defaultDataDir) {
 		log.Fatalf("拒绝向默认生产数据目录 (%s) 预置示例数据，请指定隔离目录", cfg.DataDir)
+	}
+	if stressSenders < 0 || stressSenders > store.MaxDemoStressSenders {
+		log.Fatalf("--stress-senders 超出允许范围 (0..%d): %d", store.MaxDemoStressSenders, stressSenders)
+	}
+	if stressRichMsgs < 0 || stressRichMsgs > store.MaxDemoStressRichMsgs {
+		log.Fatalf("--stress-rich-msgs 超出允许范围 (0..%d): %d", store.MaxDemoStressRichMsgs, stressRichMsgs)
 	}
 	if err := cfg.EnsureDirs(); err != nil {
 		log.Fatalf("初始化数据目录失败: %v", err)
@@ -353,8 +372,10 @@ func runSeedDemoCmd(args []string) {
 	defer st.Close()
 
 	res, err := st.SeedDemoData(store.DemoSeedOptions{
-		AttachmentsDir: cfg.AttachmentsDir(),
-		Force:          force,
+		AttachmentsDir:       cfg.AttachmentsDir(),
+		Force:                force,
+		StressSenders:        stressSenders,
+		StressRichThreadMsgs: stressRichMsgs,
 	})
 	if err != nil {
 		log.Fatalf("预置示例模板失败: %v", err)
