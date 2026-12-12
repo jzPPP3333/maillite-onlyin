@@ -22,6 +22,11 @@
 
 > 如果你需要日常双向收发邮件（SMTP 写信/回复/转发）、外文邮件中英互译、iOS Bark / Telegram 通知推送或原地自更新功能，请前往完整版主仓库：[jzPPP3333/MailLite](https://github.com/jzPPP3333/MailLite)。
 
+### 从旧版 MailLite Lite 迁移与双版本共存
+
+- **旧版 Lite 用户迁移**：曾从 `jzPPP3333/MailLite` 下载过旧版 `MailLite Lite`（如 `v1.3.3` 及更早版本）的用户，请先关闭并卸载旧版，再下载本仓库最新的 `MailLite-OnlyIn-*` 安装包。两者默认使用相同的 `~/.mailbox-hub` 数据目录，原有邮箱配置、历史邮件与设置会自动继承，后续版本检查也会自动指向本仓库。
+- **与 MailLite 完整版共存**：`MailLite OnlyIn` 与完整版 `MailLite` 可以同时安装在同一台电脑上，但两者默认都监听 `18888` 端口并读写 `~/.mailbox-hub` 目录，**不要直接同时运行默认安装版**。如需同时运行两个版本，请将其中一个改用便携版（`portable.zip` / `portable.tar.gz`），或在设置中指定不同的本地端口和数据目录。
+
 | `TeleMail` 只读对话视图（`/tg`） | 置顶验证码速递与脱敏接码审计（`Alt+I`） |
 | :---: | :---: |
 | ![只读多邮箱 TeleMail](docs/screenshots/lite-telemail-v1.3.1.webp) | ![验证码与接码审计](docs/screenshots/telemail-otp-bot-v1.3.1.webp) |

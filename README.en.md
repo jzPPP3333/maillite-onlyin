@@ -22,6 +22,11 @@
 
 > Looking for two-way SMTP compose/reply/forward, `zh-CN ⇄ en` translation, iOS Bark / Telegram notifications, or verified in-place self-update? Use the full repository at [jzPPP3333/MailLite](https://github.com/jzPPP3333/MailLite).
 
+### Migrating from Legacy MailLite Lite & Coexistence
+
+- **Migrating from legacy Lite builds**: If you previously installed an older `MailLite Lite` build (such as `v1.3.3` or earlier) from `jzPPP3333/MailLite`, quit and uninstall the old app, then install the latest `MailLite-OnlyIn-*` package from this repository. Both share `~/.mailbox-hub` by default, so your accounts, messages, and settings carry over automatically and future update checks point here.
+- **Running alongside MailLite Full**: Both apps can be installed on the same machine, but by default they share port `18888` and the `~/.mailbox-hub` data directory, so **do not run both default installs at the same time**. To run them side by side, use the portable package (`portable.zip` / `portable.tar.gz`) for one of them, or assign a separate port and data directory in Settings.
+
 | Read-Only `TeleMail` Chat View (`/tg`) | Pinned OTP Bot & Audit Drawer (`Alt+I`) |
 | :---: | :---: |
 | ![Read-Only TeleMail](docs/screenshots/lite-telemail-en-v1.3.1.webp) | ![OTP Bot & Audit Drawer](docs/screenshots/telemail-otp-bot-en-v1.3.1.webp) |
