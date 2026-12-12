@@ -24,8 +24,8 @@
 
 ### Migrating from Legacy MailLite Lite & Coexistence
 
-- **Migrating from legacy Lite builds**: If you previously installed an older `MailLite Lite` build (such as `v1.3.3` or earlier) from `jzPPP3333/MailLite`, quit and uninstall the old app, then install the latest `MailLite-OnlyIn-*` package from this repository. Both share `~/.mailbox-hub` by default, so your accounts, messages, and settings carry over automatically and future update checks point here.
-- **Running alongside MailLite Full**: Both apps can be installed on the same machine, but by default they share port `18888` and the `~/.mailbox-hub` data directory, so **do not run both default installs at the same time**. To run them side by side, use the portable package (`portable.zip` / `portable.tar.gz`) for one of them, or assign a separate port and data directory in Settings.
+- **Legacy Lite migration**: Uninstall older `MailLite Lite` builds (such as `v1.3.3`) and install `MailLite-OnlyIn-*` here; `~/.mailbox-hub` data carries over automatically.
+- **Coexistence with Full**: Both can be installed together, but share port `18888` and `~/.mailbox-hub` by default. Use the portable package or a separate port/data dir to run both.
 
 | Read-Only `TeleMail` Chat View (`/tg`) | Pinned OTP Bot & Audit Drawer (`Alt+I`) |
 | :---: | :---: |
