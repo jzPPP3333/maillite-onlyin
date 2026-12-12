@@ -49,6 +49,7 @@ jobs:
 
       - name: Run unit tests & build cross-platform CLI binaries
         run: |
+          make web
           make test
           make release VERSION=${GITHUB_REF_NAME}
 
