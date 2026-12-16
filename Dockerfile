@@ -7,7 +7,7 @@ COPY web/ ./
 RUN mkdir -p /src/internal/server/dist && npm run build
 
 FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS go-builder
-ARG VERSION=v1.3.14
+ARG VERSION=v1.3.15
 ARG TARGETOS
 ARG TARGETARCH
 ENV CGO_ENABLED=0 \
