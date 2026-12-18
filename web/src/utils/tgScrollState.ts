@@ -32,7 +32,8 @@ export function buildTGStreamKey(params: BuildTGStreamKeyParams): string {
     return `channel:${target.accountId}|scope:${target.accountId}|filter:${chFilter}|q:${cleanSearch}`;
   }
   const scope = accountScopeId > 0 ? accountScopeId : 0;
-  return `sender:${target.senderKey}|scope:${scope}|filter:all|q:${cleanSearch}`;
+  const senderFilter = folder === 'spam' ? 'spam' : 'all';
+  return `sender:${target.senderKey}|scope:${scope}|filter:${senderFilter}|q:${cleanSearch}`;
 }
 
 export interface SnapBottomRequest {
@@ -848,4 +849,44 @@ export function resolveStableRichCollapseState(
     return h > releaseThreshold;
   }
   return h > input.collapseTriggerHeight;
+}
+
+export interface ReadingScrollAnchor {
+  streamKey: string;
+  messageId: number;
+  topOffset: number;
+}
+
+export interface ComputeReadingAnchorScrollInput {
+  anchor: ReadingScrollAnchor;
+  currentScrollTop: number;
+  scrollHeight: number;
+  clientHeight: number;
+  currentAnchorTopOffset?: number | null;
+}
+
+export function computeReadingAnchorScrollTop(
+  input: ComputeReadingAnchorScrollInput
+): number | null {
+  const {
+    anchor,
+    currentScrollTop,
+    scrollHeight,
+    clientHeight,
+    currentAnchorTopOffset,
+  } = input;
+  if (clientHeight <= 0) return null;
+  if (
+    currentAnchorTopOffset === null ||
+    currentAnchorTopOffset === undefined ||
+    !Number.isFinite(currentAnchorTopOffset)
+  ) {
+    return null;
+  }
+  const delta = currentAnchorTopOffset - anchor.topOffset;
+  if (Math.abs(delta) < 1) {
+    return null;
+  }
+  const maxScrollTop = Math.max(0, scrollHeight - clientHeight);
+  return Math.max(0, Math.min(maxScrollTop, currentScrollTop + delta));
 }

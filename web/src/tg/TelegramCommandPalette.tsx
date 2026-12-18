@@ -1146,15 +1146,15 @@ const TelegramCommandPaletteInner: React.FC<TelegramCommandPaletteProps> = ({
             {
               id: 'cmd-updates',
               keywords:
-                'update upgrade version release mirror source auto 更新 升级 版本 下载源 镜像 自动更新',
+                'update upgrade version release auto 更新 升级 版本 自动更新',
               title: updateState.hasUpdate
-                ? `${tr('软件更新与下载源', 'Software Updates & Sources')} · ${updateShortLabel}`
-                : tr('软件更新与下载源', 'Software Updates & Sources'),
+                ? `${tr('软件更新', 'Software Updates')} · ${updateShortLabel}`
+                : tr('软件更新', 'Software Updates'),
               subtitle: updateState.hasUpdate
                 ? `${updateHint} · ${tr('点击查看更新说明与升级选项', 'Click to view release notes & upgrade')}`
                 : tr(
-                    '切换下载源、检查新版本与后台自动更新',
-                    'Switch download sources, check updates & auto-update'
+                    '检查新版本、查看更新说明与自动更新',
+                    'Check for updates, release notes & auto-update'
                   ),
               icon: (
                 <span className="relative inline-flex items-center justify-center">
@@ -1212,9 +1212,9 @@ const TelegramCommandPaletteInner: React.FC<TelegramCommandPaletteProps> = ({
             {
               id: 'cmd-official-feedback',
               keywords:
-                'feedback official support bug suggest bot maillite 官方 反馈 机器人 建议 客服 报错 联系开发者',
+                'feedback official support bug suggest wish feature bot maillite 官方 反馈 许愿 愿望 机器人 建议 新功能 客服 报错 联系开发者',
               title: tr(
-                '与 MailLite 官方反馈 Bot 对话（报 Bug / 提建议）',
+                '与 MailLite 官方反馈 Bot 对话（许愿 / 报 Bug / 提改进）',
                 'Chat with MailLite Feedback Bot'
               ),
               subtitle: tr(

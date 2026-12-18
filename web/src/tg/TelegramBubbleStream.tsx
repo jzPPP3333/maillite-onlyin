@@ -1,12 +1,12 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
-  ArrowDown, ArrowUp, Bug, Check, Copy, ExternalLink, HelpCircle,
-  KeyRound, Lightbulb, Loader2, Mail, MoreHorizontal,
-  ShieldCheck, Sparkles, Star,
+  Archive, ArrowDown, ArrowUp, Ban, BellOff, Bug, Check, CheckSquare, Copy, Download, ExternalLink, Folder, FolderPlus, HelpCircle,
+  KeyRound, Lightbulb, Loader2, Mail, MailOpen, MoreHorizontal, Paperclip,
+  ShieldCheck, Sparkles, Square, Star, Trash2, X,
 } from 'lucide-react';
 import {
   api, copyText, type Account, type Attachment, type BotInlineButton, type ChatBubbleMessage,
-  type MessageDetail, type MessageSummary, type OTPBotSummary, type SenderThread, type TGPrefAction,
+  type MessageDetail, type MessageSummary, type OTPBotSummary, type SenderThread, type TGCustomFolder, type TGPrefAction,
 } from '../api/client';
 import {
   AttachmentPreviewModal,
@@ -50,12 +50,14 @@ import {
   computeBodyToggleScrollTop,
   computePaneResizeAnchorScrollTop,
   computePrependScrollCompensation,
+  computeReadingAnchorScrollTop,
   evaluateStickyBottomOnScroll,
   resolveInitialStreamScrollAction,
   type BodyToggleScrollAnchor,
   type BodyToggleScrollMode,
   type PaneResizeScrollAnchor,
   type PrependAnchorSnapshot,
+  type ReadingScrollAnchor,
   type SnapBottomRequest,
 } from '../utils/tgScrollState';
 export type ComposeMode = 'compose' | 'reply' | 'reply_all' | 'forward';
@@ -106,6 +108,21 @@ import {
   type UnreadBannerSnapshot,
 } from './stream/TelegramStreamHeader';
 import { collectThreadAccountIds } from '../utils/tgViewSwitchState';
+import {
+  invertMailSelectionIds,
+  pruneSelectedMailIds,
+  selectAttachmentMailIds,
+  selectMailIdRange,
+  selectStarredMailIds,
+  selectUnreadMailIds,
+  summarizeMailSelection,
+  toggleMailSelectionId,
+  toggleSelectAllMailIds,
+} from '../utils/mailSelection';
+import {
+  downloadMessageAttachmentsBatch,
+  downloadMessagesEMLBatch,
+} from '../platform/bridge';
 import {
   countRemoteImagesInHTML,
   extractWaitingOnYouQuestions,
@@ -194,6 +211,20 @@ interface TelegramBubbleStreamProps {
   onSyncAccount: (id: number) => void;
   onEditAccount: (acc: Account) => void;
   onUpdateCachedTranslation: (msgId: number, subject: string, body: string, hasHTML: boolean, translatedHTML?: string) => void;
+  onBatchAction?: (
+    action: 'mark_read' | 'mark_unread' | 'star' | 'unstar' | 'delete',
+    ids: number[]
+  ) => Promise<boolean | void>;
+  customFolders?: TGCustomFolder[];
+  onOpenCreateFolder?: (initialSenderKey?: string) => void;
+  onBatchSenderPrefs?: (
+    senderKeys: string[],
+    action: 'archive' | 'unarchive' | 'mute' | 'unmute' | 'pin' | 'unpin' | 'block'
+  ) => Promise<void>;
+  onBatchAddSendersToFolder?: (folderId: number, senderKeys: string[]) => Promise<void>;
+  onQuickToast?: (text: string) => void;
+  dismissSelectionNonce?: number;
+  onSelectionModeChange?: (active: boolean) => void;
 }
 
 export const TelegramBubbleStream: React.FC<TelegramBubbleStreamProps> = React.memo((props) => {
@@ -209,6 +240,14 @@ export const TelegramBubbleStream: React.FC<TelegramBubbleStreamProps> = React.m
     onFocusMessage, onOpenHTMLModal, onOpenComposeWithDraft, onToggleStar, onToggleRead,
     onDeleteMessage, onMarkChatAllRead, onPrefAction, onSentMessage,
     onSyncAccount, onEditAccount, onUpdateCachedTranslation,
+    onBatchAction,
+    customFolders = [],
+    onOpenCreateFolder,
+    onBatchSenderPrefs,
+    onBatchAddSendersToFolder,
+    onQuickToast,
+    dismissSelectionNonce = 0,
+    onSelectionModeChange,
   } = props;
 
   const { tr, lang } = useI18n();
@@ -252,6 +291,7 @@ export const TelegramBubbleStream: React.FC<TelegramBubbleStreamProps> = React.m
   const orderedMessagesRef = useRef<ChatBubbleMessage[]>(orderedMessages);
   orderedMessagesRef.current = orderedMessages;
   const bodyToggleAnchorRef = useRef<BodyToggleScrollAnchor | null>(null);
+  const readingAnchorRef = useRef<ReadingScrollAnchor | null>(null);
   const programmaticScrollTopRef = useRef<number | null>(null);
   const activeChatIdentityRef = useRef<string>('');
   const expandedIdsRef = useRef<Record<number, boolean>>({});
@@ -431,6 +471,7 @@ export const TelegramBubbleStream: React.FC<TelegramBubbleStreamProps> = React.m
     setExpandedIds({});
     userUpIntentUntilRef.current = 0;
     bodyToggleAnchorRef.current = null;
+    readingAnchorRef.current = null;
     programmaticScrollTopRef.current = null;
     paneResizeAnchorRef.current = null;
     if (paneAnchorClearTimerRef.current) {
@@ -452,6 +493,75 @@ export const TelegramBubbleStream: React.FC<TelegramBubbleStreamProps> = React.m
       clearTimeout(prependSettleTimerRef.current);
       prependSettleTimerRef.current = null;
     }
+  };
+
+  const clearReadingAnchor = () => {
+    readingAnchorRef.current = null;
+  };
+
+  const captureReadingAnchor = (targetEl: HTMLDivElement) => {
+    if (stickToBottomRef.current || targetEl.clientHeight <= 0) {
+      readingAnchorRef.current = null;
+      return;
+    }
+    const scrollRect = targetEl.getBoundingClientRect();
+    const msgs = orderedMessagesRef.current;
+    for (let i = 0; i < msgs.length; i++) {
+      const candidateId = msgs[i].id;
+      const node = document.getElementById(`tg-msg-${candidateId}`);
+      if (!node) continue;
+      const rect = node.getBoundingClientRect();
+      if (rect.bottom > scrollRect.top + 8) {
+        readingAnchorRef.current = {
+          streamKey,
+          messageId: candidateId,
+          topOffset: rect.top - scrollRect.top,
+        };
+        break;
+      }
+    }
+  };
+
+  const syncActiveReadingAnchor = (targetEl: HTMLDivElement): boolean => {
+    const anchor = readingAnchorRef.current;
+    if (stickToBottomRef.current || !anchor || targetEl.clientHeight <= 0) {
+      return false;
+    }
+    if (anchor.streamKey !== streamKey) {
+      clearReadingAnchor();
+      return false;
+    }
+    if (Math.abs(targetEl.scrollHeight - lastKnownScrollHeightRef.current) < 1) {
+      return false;
+    }
+    const node = document.getElementById(`tg-msg-${anchor.messageId}`);
+    if (!node) {
+      clearReadingAnchor();
+      return false;
+    }
+    const currentAnchorTopOffset =
+      node.getBoundingClientRect().top - targetEl.getBoundingClientRect().top;
+    const nextTop = computeReadingAnchorScrollTop({
+      anchor,
+      currentScrollTop: targetEl.scrollTop,
+      scrollHeight: targetEl.scrollHeight,
+      clientHeight: targetEl.clientHeight,
+      currentAnchorTopOffset,
+    });
+    if (nextTop === null) {
+      lastKnownScrollHeightRef.current = targetEl.scrollHeight;
+      return false;
+    }
+    if (Math.abs(targetEl.scrollTop - nextTop) >= 0.5) {
+      targetEl.scrollTop = nextTop;
+      programmaticScrollTopRef.current = targetEl.scrollTop;
+    }
+    lastKnownScrollTopRef.current = targetEl.scrollTop;
+    lastKnownScrollHeightRef.current = targetEl.scrollHeight;
+    lastKnownClientHeightRef.current = targetEl.clientHeight;
+    anchor.topOffset =
+      node.getBoundingClientRect().top - targetEl.getBoundingClientRect().top;
+    return true;
   };
 
   const clearPaneResizeAnchor = () => {
@@ -479,6 +589,7 @@ export const TelegramBubbleStream: React.FC<TelegramBubbleStreamProps> = React.m
   };
 
   const capturePaneResizeAnchor = (el: HTMLDivElement) => {
+    clearReadingAnchor();
     if (
       el.clientHeight <= 0 ||
       bodyToggleAnchorRef.current ||
@@ -590,6 +701,7 @@ export const TelegramBubbleStream: React.FC<TelegramBubbleStreamProps> = React.m
     if (localNode) {
       clearPrependAnchor();
       clearPaneResizeAnchor();
+      clearReadingAnchor();
       bodyToggleAnchorRef.current = null;
       programmaticScrollTopRef.current = null;
       stickToBottomRef.current = false;
@@ -669,6 +781,7 @@ export const TelegramBubbleStream: React.FC<TelegramBubbleStreamProps> = React.m
 
   const captureBodyToggleAnchor = (messageId: number, mode: BodyToggleScrollMode) => {
     clearPaneResizeAnchor();
+    clearReadingAnchor();
     stickToBottomRef.current = false;
     const scrollEl = scrollRef.current;
     const msgEl =
@@ -736,6 +849,7 @@ export const TelegramBubbleStream: React.FC<TelegramBubbleStreamProps> = React.m
       prevLatestIdRef.current = 0;
       stickToBottomRef.current = true;
       bodyToggleAnchorRef.current = null;
+      readingAnchorRef.current = null;
       programmaticScrollTopRef.current = null;
       clearPrependAnchor();
       clearPaneResizeAnchor();
@@ -784,6 +898,8 @@ export const TelegramBubbleStream: React.FC<TelegramBubbleStreamProps> = React.m
         lastKnownScrollTopRef.current = scrollEl.scrollTop;
         lastKnownScrollHeightRef.current = scrollEl.scrollHeight;
         lastKnownClientHeightRef.current = curClientH;
+      } else {
+        syncActiveReadingAnchor(scrollEl);
       }
     };
 
@@ -850,6 +966,7 @@ export const TelegramBubbleStream: React.FC<TelegramBubbleStreamProps> = React.m
     const applyFocusScrollAndHighlight = (targetId: number, nonce: number) => {
       clearPrependAnchor();
       clearPaneResizeAnchor();
+      clearReadingAnchor();
       bodyToggleAnchorRef.current = null;
       programmaticScrollTopRef.current = null;
       lastHandledFocusNonceRef.current = nonce;
@@ -928,6 +1045,7 @@ export const TelegramBubbleStream: React.FC<TelegramBubbleStreamProps> = React.m
     const performScrollToBottom = (targetEl: HTMLDivElement, smooth: boolean) => {
       clearPrependAnchor();
       clearPaneResizeAnchor();
+      clearReadingAnchor();
       bodyToggleAnchorRef.current = null;
       programmaticScrollTopRef.current = null;
       userUpIntentUntilRef.current = 0;
@@ -1022,10 +1140,13 @@ export const TelegramBubbleStream: React.FC<TelegramBubbleStreamProps> = React.m
       lastKnownScrollTopRef.current = el.scrollTop;
       lastKnownScrollHeightRef.current = el.scrollHeight;
       lastKnownClientHeightRef.current = el.clientHeight;
+    } else {
+      syncActiveReadingAnchor(el);
     }
   };
 
   const capturePrependAnchor = (el: HTMLDivElement) => {
+    clearReadingAnchor();
     const scrollRect = el.getBoundingClientRect();
     let anchorId = orderedMessages[0]?.id || 0;
     let anchorContentBottom = 0;
@@ -1138,6 +1259,11 @@ export const TelegramBubbleStream: React.FC<TelegramBubbleStreamProps> = React.m
       userScrolledUp,
     });
     stickToBottomRef.current = evaluation.stickToBottom;
+    if (stickToBottomRef.current) {
+      clearReadingAnchor();
+    } else {
+      captureReadingAnchor(el);
+    }
     lastKnownScrollTopRef.current = el.scrollTop;
     lastKnownScrollHeightRef.current = el.scrollHeight;
     lastKnownClientHeightRef.current = el.clientHeight;
@@ -1167,6 +1293,7 @@ export const TelegramBubbleStream: React.FC<TelegramBubbleStreamProps> = React.m
     if (!el) return;
     clearPrependAnchor();
     clearPaneResizeAnchor();
+    clearReadingAnchor();
     bodyToggleAnchorRef.current = null;
     programmaticScrollTopRef.current = null;
     userUpIntentUntilRef.current = 0;
@@ -1216,6 +1343,249 @@ export const TelegramBubbleStream: React.FC<TelegramBubbleStreamProps> = React.m
     () => extractWaitingOnYouQuestions(orderedMessages, 3),
     [orderedMessages]
   );
+
+  // ==================== 会话气泡流多选邮件（阶段 1 纯函数工具驱动） ====================
+  const [selectionMode, setSelectionMode] = useState(false);
+  const [selectedMailIds, setSelectedMailIds] = useState<Set<number>>(() => new Set());
+  const [selectionAnchorId, setSelectionAnchorId] = useState<number | null>(null);
+  const [batchBusy, setBatchBusy] = useState(false);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const moreMenuRef = useRef<HTMLDivElement | null>(null);
+  const selectionAnchorRef = useRef<number | null>(null);
+  selectionAnchorRef.current = selectionAnchorId;
+
+  const visibleMailIds = useMemo(
+    () => orderedMessages.map((m) => m.id),
+    [orderedMessages]
+  );
+  const visibleMailIdsRef = useRef<number[]>(visibleMailIds);
+  visibleMailIdsRef.current = visibleMailIds;
+
+  const selectionSummary = useMemo(
+    () => summarizeMailSelection(selectedMailIds, orderedMessages),
+    [selectedMailIds, orderedMessages]
+  );
+  const hasUnreadInLoaded = useMemo(
+    () => orderedMessages.some((m) => m.direction !== 'outbound' && !m.is_read),
+    [orderedMessages]
+  );
+  const hasStarredInLoaded = useMemo(
+    () => orderedMessages.some((m) => m.is_starred),
+    [orderedMessages]
+  );
+  const hasAttachmentInLoaded = useMemo(
+    () => orderedMessages.some((m) => m.has_attachments),
+    [orderedMessages]
+  );
+
+  const exitSelectionMode = useCallback(() => {
+    setSelectionMode(false);
+    setSelectedMailIds(new Set<number>());
+    setSelectionAnchorId(null);
+    setMoreMenuOpen(false);
+  }, []);
+
+  const handleToggleSelectionMode = useCallback(() => {
+    setSelectionMode((prev) => !prev);
+    setSelectedMailIds(new Set<number>());
+    setSelectionAnchorId(null);
+    setMoreMenuOpen(false);
+  }, []);
+
+  const handleToggleMailSelection = useCallback((id: number, shiftKey: boolean) => {
+    if (!Number.isFinite(id) || id <= 0) return;
+    setSelectedMailIds((prev) =>
+      shiftKey
+        ? selectMailIdRange(prev, visibleMailIdsRef.current, selectionAnchorRef.current, id)
+        : toggleMailSelectionId(prev, id)
+    );
+    setSelectionAnchorId(id);
+  }, []);
+
+  const handleToggleSelectAllMails = useCallback(() => {
+    setSelectedMailIds((prev) => toggleSelectAllMailIds(prev, visibleMailIdsRef.current));
+    setSelectionAnchorId(null);
+  }, []);
+
+  const handleSelectUnreadMails = useCallback(() => {
+    setSelectedMailIds(selectUnreadMailIds(orderedMessagesRef.current));
+    setSelectionAnchorId(null);
+  }, []);
+
+  const handleInvertMailSelection = useCallback(() => {
+    setSelectedMailIds((prev) =>
+      invertMailSelectionIds(prev, visibleMailIdsRef.current)
+    );
+    setSelectionAnchorId(null);
+  }, []);
+
+  const handleSelectStarredMails = useCallback(() => {
+    setSelectedMailIds(selectStarredMailIds(orderedMessagesRef.current));
+    setSelectionAnchorId(null);
+  }, []);
+
+  const handleSelectAttachmentMails = useCallback(() => {
+    setSelectedMailIds(selectAttachmentMailIds(orderedMessagesRef.current));
+    setSelectionAnchorId(null);
+  }, []);
+
+  const handleSelectForBatch = useCallback((msg: ChatBubbleMessage) => {
+    setSelectionMode(true);
+    setSelectedMailIds((prev) => {
+      const next = new Set(prev);
+      if (Number.isFinite(msg.id) && msg.id > 0) next.add(msg.id);
+      return next;
+    });
+    setSelectionAnchorId(msg.id);
+  }, []);
+
+  const runBatchAction = useCallback(
+    async (
+      action: 'mark_read' | 'mark_unread' | 'star' | 'unstar' | 'delete',
+      ids: number[],
+      exitAfter: boolean
+    ) => {
+      if (!onBatchAction || batchBusy || ids.length === 0) return;
+      setBatchBusy(true);
+      let ok = false;
+      try {
+        const res = await onBatchAction(action, ids);
+        ok = res !== false;
+      } catch {
+        // 失败由上层回滚重拉，保留勾选项便于用户重试
+        ok = false;
+      } finally {
+        setBatchBusy(false);
+      }
+      if (ok && exitAfter) exitSelectionMode();
+    },
+    [onBatchAction, batchBusy, exitSelectionMode]
+  );
+
+  const runBatchTask = useCallback(
+    async (task: () => Promise<void>) => {
+      if (batchBusy) return;
+      setBatchBusy(true);
+      try {
+        await task();
+      } catch {
+        onQuickToast?.(tr('操作失败，请稍后重试', 'Action failed, please retry'));
+      } finally {
+        setBatchBusy(false);
+      }
+    },
+    [batchBusy, onQuickToast, tr]
+  );
+
+  // 切换会话（streamKey 变化）自动退出多选并清空选中
+  useEffect(() => {
+    setSelectionMode(false);
+    setSelectedMailIds(new Set<number>());
+    setSelectionAnchorId(null);
+    setBatchBusy(false);
+    setMoreMenuOpen(false);
+  }, [streamKey]);
+
+  // 退出多选 / 无选中时自动关闭「更多」浮层
+  useEffect(() => {
+    if (!selectionMode || selectedMailIds.size === 0) {
+      setMoreMenuOpen(false);
+    }
+  }, [selectionMode, selectedMailIds.size]);
+
+  // 「更多」浮层点击外部关闭
+  useEffect(() => {
+    if (!moreMenuOpen) return;
+    const onPointerDown = (e: MouseEvent | TouchEvent) => {
+      const root = moreMenuRef.current;
+      if (root && e.target instanceof Node && root.contains(e.target)) return;
+      setMoreMenuOpen(false);
+    };
+    document.addEventListener('mousedown', onPointerDown, true);
+    document.addEventListener('touchstart', onPointerDown, true);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown, true);
+      document.removeEventListener('touchstart', onPointerDown, true);
+    };
+  }, [moreMenuOpen]);
+
+  // 消息列表变化时清理已失效的选中 ID
+  useEffect(() => {
+    setSelectedMailIds((prev) => {
+      if (prev.size === 0) return prev;
+      const next = pruneSelectedMailIds(prev, visibleMailIds);
+      if (next.size === prev.size) {
+        let same = true;
+        for (const id of next) {
+          if (!prev.has(id)) {
+            same = false;
+            break;
+          }
+        }
+        if (same) return prev;
+      }
+      return next;
+    });
+  }, [visibleMailIds]);
+
+  const prevDismissSelectionNonceRef = useRef(dismissSelectionNonce);
+  useEffect(() => {
+    if (dismissSelectionNonce !== prevDismissSelectionNonceRef.current) {
+      prevDismissSelectionNonceRef.current = dismissSelectionNonce;
+      if (dismissSelectionNonce > 0) {
+        exitSelectionMode();
+      }
+    }
+  }, [dismissSelectionNonce, exitSelectionMode]);
+
+  const prevSelectionModeRef = useRef(selectionMode);
+  useEffect(() => {
+    if (prevSelectionModeRef.current !== selectionMode) {
+      prevSelectionModeRef.current = selectionMode;
+      onSelectionModeChange?.(selectionMode);
+    }
+  }, [selectionMode, onSelectionModeChange]);
+
+  // 多选模式键盘支持：Escape 优先关浮层/避让全局弹窗与右键菜单，Cmd/Ctrl + A 切换全选/取消全选
+  useEffect(() => {
+    if (!selectionMode) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (document.querySelector('[data-mh-modal-open="1"]')) return;
+      if (previewTarget) return;
+      const target = e.target as HTMLElement | null;
+      const inEditable = Boolean(
+        target &&
+          (target.tagName === 'INPUT' ||
+            target.tagName === 'TEXTAREA' ||
+            target.tagName === 'SELECT' ||
+            target.isContentEditable ||
+            target.closest('[contenteditable="true"]'))
+      );
+      if (e.key === 'Escape') {
+        if (bubbleCtxMenu) return;
+        e.preventDefault();
+        e.stopPropagation();
+        if (moreMenuOpen) {
+          setMoreMenuOpen(false);
+          return;
+        }
+        exitSelectionMode();
+        return;
+      }
+      if ((e.metaKey || e.ctrlKey) && (e.key === 'a' || e.key === 'A')) {
+        if (inEditable) return;
+        e.preventDefault();
+        e.stopPropagation();
+        setSelectedMailIds((prev) =>
+          toggleSelectAllMailIds(prev, visibleMailIdsRef.current)
+        );
+        setSelectionAnchorId(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [selectionMode, exitSelectionMode, moreMenuOpen, bubbleCtxMenu, previewTarget]);
 
   // ==================== 验证码速递 Bot 2.0 (@otp_bot & @BotFather) 交互状态 ====================
   const [botEntries, setBotEntries] = useState<BotStreamEntry[]>([]);
@@ -1765,6 +2135,12 @@ export const TelegramBubbleStream: React.FC<TelegramBubbleStreamProps> = React.m
 
   const feedbackQuickTopics = [
     {
+      key: 'wish',
+      icon: Sparkles,
+      label: tr('许愿新功能', 'Make a Wish'),
+      prefix: tr('[许愿] ', '[Wish] '),
+    },
+    {
       key: 'bug',
       icon: Bug,
       label: tr('报个 Bug', 'Report Bug'),
@@ -1773,7 +2149,7 @@ export const TelegramBubbleStream: React.FC<TelegramBubbleStreamProps> = React.m
     {
       key: 'idea',
       icon: Lightbulb,
-      label: tr('功能建议', 'Suggestion'),
+      label: tr('改进建议', 'Improve'),
       prefix: tr('[建议] ', '[Idea] '),
     },
     {
@@ -1818,11 +2194,25 @@ export const TelegramBubbleStream: React.FC<TelegramBubbleStreamProps> = React.m
               {OFFICIAL_FEEDBACK_BOT_HANDLE} · {OFFICIAL_FEEDBACK_EMAIL}
             </span>
           </div>
-          <p className="mt-1 text-[12px] leading-relaxed text-[#6e6e73] dark:text-tg-muted">
+          <div className="mt-1.5 flex items-start gap-1.5 rounded-xl bg-tg-accent/[0.08] dark:bg-tg-accent/[0.14] px-2.5 py-2">
+            <Sparkles className="w-3.5 h-3.5 text-tg-accent dark:text-tg-accent-soft shrink-0 mt-[1.5px]" />
+            <p className="text-[11.5px] leading-relaxed font-medium text-tg-accent-ink dark:text-tg-accent-soft">
+              {IS_LITE_EDITION
+                ? tr(
+                    '用系统邮件向开发者许愿：Bug、改进、新功能都可以；详细说清楚你的需求会更快实现。',
+                    'Wish for bug fixes, improvements or new features via your mail app — the clearer your request, the sooner it ships.'
+                  )
+                : tr(
+                    '向开发者许愿：Bug、改进、新功能都欢迎；详细说清楚你的需求会更快实现，我们会尽量满足你的一切合理愿望。',
+                    'Wish for bug fixes, improvements or new features — the clearer your request, the sooner it ships.'
+                  )}
+            </p>
+          </div>
+          <p className="mt-1.5 text-[12px] leading-relaxed text-[#6e6e73] dark:text-tg-muted">
             {IS_LITE_EDITION
               ? tr(
-                  'Lite 纯收件版不包含任何发信模块。你可以通过系统邮件客户端发信至官方邮箱，开发者回复后将自动同步回当前对话。',
-                  'Lite edition is receive-only. Send feedback via your system mail app; official replies will appear right here.'
+                  'Lite 纯收件版不包含任何发信模块，开发者回复后将自动同步回当前对话。',
+                  'Lite edition is receive-only; official replies will appear right here.'
                 )
               : tr(
                   '纯标准邮件直连开发者，无任何第三方数据上报。点选下方标签或在底部直接输入（支持 ⌘V 粘贴截图），官方回信将实时推送至此。',
@@ -1960,7 +2350,415 @@ export const TelegramBubbleStream: React.FC<TelegramBubbleStreamProps> = React.m
         onCloseSearchBar={() => { onChatSearchChange(''); setSearchBarOpen(false); }}
         onChatSearchChange={onChatSearchChange} onMarkChatAllRead={onMarkChatAllRead}
         onSyncAccount={onSyncAccount} onEditAccount={onEditAccount} onJumpToFirstUnread={jumpToFirstUnread}
+        selectionMode={selectionMode}
+        onToggleSelectionMode={onBatchAction ? handleToggleSelectionMode : undefined}
       />
+
+      {selectionMode && (
+        <div className="tg-mail-batch-bar px-3 sm:px-4 py-1.5 bg-white/95 dark:bg-tg-canvas/95 backdrop-blur-md border-b border-black/[0.08] dark:border-white/[0.09] flex flex-wrap items-center gap-1.5 shrink-0 z-30 text-xs">
+          <button
+            type="button"
+            onClick={handleToggleSelectAllMails}
+            title={
+              selectionSummary.allSelected
+                ? tr('取消全选', 'Clear selection')
+                : tr('全选当前已加载邮件', 'Select all loaded emails')
+            }
+            aria-label={selectionSummary.allSelected ? tr('取消全选', 'Clear selection') : tr('全选', 'Select all')}
+            className="w-7 h-7 rounded-full tg-mac-icon-btn flex items-center justify-center transition-colors cursor-pointer shrink-0"
+          >
+            {selectionSummary.allSelected ? (
+              <CheckSquare className="w-3.5 h-3.5 text-tg-accent" />
+            ) : (
+              <Square className="w-3.5 h-3.5" />
+            )}
+          </button>
+
+          <span className="text-[#3a3a3c] dark:text-tg-text font-medium tabular-nums shrink-0">
+            {tr(`已选 ${selectionSummary.selectedCount} 封`, `${selectionSummary.selectedCount} selected`)}
+          </span>
+
+          <button
+            type="button"
+            disabled={batchBusy}
+            onClick={handleInvertMailSelection}
+            title={tr('反选当前气泡列表', 'Invert selection')}
+            className="px-2 py-1 rounded-full bg-black/[0.05] hover:bg-black/[0.09] text-[#57554F] dark:bg-white/[0.08] dark:hover:bg-white/[0.13] dark:text-tg-muted text-[11px] font-medium transition-colors cursor-pointer disabled:opacity-40 shrink-0"
+          >
+            {tr('反选', 'Invert')}
+          </button>
+
+          {hasUnreadInLoaded && (
+            <button
+              type="button"
+              disabled={batchBusy}
+              onClick={handleSelectUnreadMails}
+              className="px-2 py-1 rounded-full bg-tg-accent/12 hover:bg-tg-accent/20 text-tg-accent-ink dark:bg-white/[0.12] dark:text-tg-accent-soft text-[11px] font-medium transition-colors cursor-pointer disabled:opacity-40 shrink-0"
+            >
+              {tr('未读', 'Unread')}
+            </button>
+          )}
+
+          {hasStarredInLoaded && (
+            <button
+              type="button"
+              disabled={batchBusy}
+              onClick={handleSelectStarredMails}
+              className="px-2 py-1 rounded-full bg-amber-500/10 hover:bg-amber-500/20 text-amber-700 dark:bg-amber-400/15 dark:hover:bg-amber-400/25 dark:text-amber-300 text-[11px] font-medium transition-colors cursor-pointer disabled:opacity-40 shrink-0"
+            >
+              {tr('星标', 'Starred')}
+            </button>
+          )}
+
+          {hasAttachmentInLoaded && (
+            <button
+              type="button"
+              disabled={batchBusy}
+              onClick={handleSelectAttachmentMails}
+              className="px-2 py-1 rounded-full bg-sky-500/10 hover:bg-sky-500/20 text-sky-700 dark:bg-sky-400/15 dark:hover:bg-sky-400/25 dark:text-sky-300 text-[11px] font-medium transition-colors cursor-pointer disabled:opacity-40 shrink-0"
+            >
+              {tr('附件', 'Attach')}
+            </button>
+          )}
+
+          <div className="flex-1 min-w-0" />
+
+          <button
+            type="button"
+            disabled={batchBusy || selectionSummary.unreadSelectedIds.length === 0}
+            onClick={() => void runBatchAction('mark_read', selectionSummary.unreadSelectedIds, false)}
+            title={tr('标为已读', 'Mark as read')}
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-black/[0.05] hover:bg-black/[0.09] dark:bg-white/[0.08] dark:hover:bg-white/[0.14] text-[#1d1d1f] dark:text-tg-text text-[11px] font-medium transition-colors disabled:opacity-40 disabled:cursor-default cursor-pointer shrink-0"
+          >
+            <MailOpen className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">{tr('标为已读', 'Mark as read')}</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={batchBusy || selectionSummary.readSelectedIds.length === 0}
+            onClick={() => void runBatchAction('mark_unread', selectionSummary.readSelectedIds, false)}
+            title={tr('标为未读', 'Mark as unread')}
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-black/[0.05] hover:bg-black/[0.09] dark:bg-white/[0.08] dark:hover:bg-white/[0.14] text-[#1d1d1f] dark:text-tg-text text-[11px] font-medium transition-colors disabled:opacity-40 disabled:cursor-default cursor-pointer shrink-0"
+          >
+            <Mail className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">{tr('标为未读', 'Mark as unread')}</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={batchBusy || selectionSummary.selectedIds.length === 0}
+            onClick={() =>
+              void runBatchAction(
+                selectionSummary.primaryStarAction,
+                selectionSummary.primaryStarAction === 'star'
+                  ? selectionSummary.unstarredSelectedIds
+                  : selectionSummary.starredSelectedIds,
+                false
+              )
+            }
+            title={
+              selectionSummary.primaryStarAction === 'star'
+                ? tr('加星标', 'Star')
+                : tr('取消星标', 'Unstar')
+            }
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-black/[0.05] hover:bg-black/[0.09] dark:bg-white/[0.08] dark:hover:bg-white/[0.14] text-[#1d1d1f] dark:text-tg-text text-[11px] font-medium transition-colors disabled:opacity-40 disabled:cursor-default cursor-pointer shrink-0"
+          >
+            <Star
+              className={`w-3.5 h-3.5 ${
+                selectionSummary.primaryStarAction === 'unstar' ? 'fill-amber-400 text-amber-400' : ''
+              }`}
+            />
+            <span className="hidden sm:inline">
+              {selectionSummary.primaryStarAction === 'star'
+                ? tr('加星标', 'Star')
+                : tr('取消星标', 'Unstar')}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            disabled={batchBusy || selectionSummary.selectedIds.length === 0}
+            onClick={() => void runBatchAction('delete', selectionSummary.selectedIds, true)}
+            title={tr('删除所选邮件', 'Delete selected emails')}
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-rose-500/12 hover:bg-rose-500/20 dark:bg-rose-500/20 dark:hover:bg-rose-500/28 text-rose-600 dark:text-rose-400 text-[11px] font-medium transition-colors disabled:opacity-40 disabled:cursor-default cursor-pointer shrink-0"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">{tr('删除', 'Delete')}</span>
+          </button>
+
+          <div ref={moreMenuRef} className="relative shrink-0">
+            <button
+              type="button"
+              disabled={selectionSummary.selectedCount === 0 || batchBusy}
+              aria-haspopup="menu"
+              aria-expanded={moreMenuOpen}
+              onClick={() => setMoreMenuOpen((prev) => !prev)}
+              title={tr('更多批量操作', 'More batch actions')}
+              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-medium transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-default ${
+                moreMenuOpen
+                  ? 'bg-tg-accent/20 text-tg-accent-ink dark:bg-tg-accent/30 dark:text-tg-accent-soft'
+                  : 'bg-black/[0.05] hover:bg-black/[0.09] dark:bg-white/[0.08] dark:hover:bg-white/[0.14] text-[#1d1d1f] dark:text-tg-text'
+              }`}
+            >
+              <MoreHorizontal className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">{tr('更多', 'More')}</span>
+            </button>
+
+            {moreMenuOpen && (
+              <div
+                role="menu"
+                className="absolute right-0 top-full mt-1 z-50 w-64 max-w-[calc(100vw-2rem)] max-h-[min(70vh,440px)] overflow-y-auto pane-quiet-scrollbar rounded-[12px] bg-white dark:bg-[#26262A] border border-black/[0.1] dark:border-white/[0.12] shadow-[0_10px_30px_rgba(24,24,27,0.18)] dark:shadow-[0_12px_34px_rgba(0,0,0,0.5)] p-1.5 space-y-1.5"
+              >
+                <div className="space-y-0.5">
+                  <div className="px-1.5 pt-1 pb-0.5 text-[10px] font-semibold uppercase tracking-wide text-[#9A968D] dark:text-[#77746C]">
+                    {tr('下载与导出', 'Download & export')}
+                  </div>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={batchBusy || selectionSummary.selectedCount === 0}
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      void runBatchTask(async () => {
+                        const res = await downloadMessagesEMLBatch(
+                          selectionSummary.selectedIds
+                        );
+                        if (!res.ok && !res.cancelled && res.error) {
+                          onQuickToast?.(res.error);
+                        }
+                      });
+                    }}
+                    className="w-full flex items-center gap-2 px-2 py-1.5 rounded-[8px] text-left text-[11.5px] font-medium text-[#272623] dark:text-[#F2F1ED] hover:bg-black/[0.05] dark:hover:bg-white/[0.08] transition-colors cursor-pointer disabled:opacity-35 disabled:cursor-default"
+                  >
+                    <Download className="w-3.5 h-3.5 shrink-0 text-[#6A6862] dark:text-[#A4A39D]" />
+                    <span className="truncate">
+                      {tr('导出原信 .eml (ZIP)', 'Export .eml (ZIP)')}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={
+                      batchBusy ||
+                      selectionSummary.attachmentSelectedIds.length === 0
+                    }
+                    title={
+                      selectionSummary.attachmentSelectedIds.length === 0
+                        ? tr('所选邮件中无附件', 'No attachments in selected emails')
+                        : undefined
+                    }
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      void runBatchTask(async () => {
+                        const res = await downloadMessageAttachmentsBatch(
+                          selectionSummary.attachmentSelectedIds
+                        );
+                        if (!res.ok && !res.cancelled && res.error) {
+                          onQuickToast?.(res.error);
+                        }
+                      });
+                    }}
+                    className="w-full flex items-center gap-2 px-2 py-1.5 rounded-[8px] text-left text-[11.5px] font-medium text-[#272623] dark:text-[#F2F1ED] hover:bg-black/[0.05] dark:hover:bg-white/[0.08] transition-colors cursor-pointer disabled:opacity-35 disabled:cursor-default"
+                  >
+                    <Paperclip className="w-3.5 h-3.5 shrink-0 text-[#6A6862] dark:text-[#A4A39D]" />
+                    <span className="truncate">
+                      {tr('打包全部附件 (ZIP)', 'Download all attachments (ZIP)')}
+                    </span>
+                  </button>
+                </div>
+
+                {(selectionSummary.selectedOtpCodes.length > 0 ||
+                  selectionSummary.selectedAddresses.length > 0) && (
+                  <div className="pt-1 border-t border-black/[0.06] dark:border-white/[0.08] space-y-0.5">
+                    <div className="px-1.5 pt-1 pb-0.5 text-[10px] font-semibold uppercase tracking-wide text-[#9A968D] dark:text-[#77746C]">
+                      {tr('快捷复制', 'Quick copy')}
+                    </div>
+                    {selectionSummary.selectedOtpCodes.length > 0 && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={batchBusy}
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          const n = selectionSummary.selectedOtpCodes.length;
+                          const text = selectionSummary.selectedOtpCodes.join('\n');
+                          void runBatchTask(async () => {
+                            const ok = await copyText(text);
+                            if (ok) {
+                              onQuickToast?.(
+                                tr(`已复制 ${n} 个验证码`, `Copied ${n} OTP codes`)
+                              );
+                            }
+                          });
+                        }}
+                        className="w-full flex items-center gap-2 px-2 py-1.5 rounded-[8px] text-left text-[11.5px] font-medium text-[#272623] dark:text-[#F2F1ED] hover:bg-black/[0.05] dark:hover:bg-white/[0.08] transition-colors cursor-pointer disabled:opacity-35 disabled:cursor-default"
+                      >
+                        <KeyRound className="w-3.5 h-3.5 shrink-0 text-[#6A6862] dark:text-[#A4A39D]" />
+                        <span className="truncate">
+                          {tr('复制验证码', 'Copy OTP codes')}
+                        </span>
+                      </button>
+                    )}
+                    {selectionSummary.selectedAddresses.length > 0 && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={batchBusy}
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          const n = selectionSummary.selectedAddresses.length;
+                          const text = selectionSummary.selectedAddresses.join(', ');
+                          void runBatchTask(async () => {
+                            const ok = await copyText(text);
+                            if (ok) {
+                              onQuickToast?.(
+                                tr(
+                                  `已复制 ${n} 个发件人地址`,
+                                  `Copied ${n} sender addresses`
+                                )
+                              );
+                            }
+                          });
+                        }}
+                        className="w-full flex items-center gap-2 px-2 py-1.5 rounded-[8px] text-left text-[11.5px] font-medium text-[#272623] dark:text-[#F2F1ED] hover:bg-black/[0.05] dark:hover:bg-white/[0.08] transition-colors cursor-pointer disabled:opacity-35 disabled:cursor-default"
+                      >
+                        <Copy className="w-3.5 h-3.5 shrink-0 text-[#6A6862] dark:text-[#A4A39D]" />
+                        <span className="truncate">
+                          {tr('复制发件人地址', 'Copy sender addresses')}
+                        </span>
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {selectionSummary.selectedSenderKeys.length > 0 &&
+                  (onBatchSenderPrefs || onBatchAddSendersToFolder) && (
+                    <div className="pt-1 border-t border-black/[0.06] dark:border-white/[0.08] space-y-0.5">
+                      <div className="px-1.5 pt-1 pb-0.5 text-[10px] font-semibold uppercase tracking-wide text-[#9A968D] dark:text-[#77746C]">
+                        {tr('发件人批量治理', 'Sender actions')}
+                      </div>
+
+                      {onBatchAddSendersToFolder && (
+                        <>
+                          {customFolders.length > 0 ? (
+                            <>
+                              <div className="px-1.5 py-0.5 text-[10.5px] font-medium text-[#6A6862] dark:text-[#A4A39D]">
+                                {tr('归入自定义文件夹', 'Add to folder')}
+                              </div>
+                              <div className="max-h-32 overflow-y-auto pane-quiet-scrollbar space-y-0.5">
+                                {customFolders.map((f) => (
+                                  <button
+                                    key={f.id}
+                                    type="button"
+                                    role="menuitem"
+                                    disabled={batchBusy}
+                                    onClick={() => {
+                                      setMoreMenuOpen(false);
+                                      const keys = selectionSummary.selectedSenderKeys;
+                                      void runBatchTask(() =>
+                                        onBatchAddSendersToFolder(f.id, keys)
+                                      );
+                                    }}
+                                    className="w-full flex items-center gap-2 px-2 py-1.5 rounded-[8px] text-left text-[11.5px] font-medium text-[#272623] dark:text-[#F2F1ED] hover:bg-black/[0.05] dark:hover:bg-white/[0.08] transition-colors cursor-pointer disabled:opacity-35 disabled:cursor-default"
+                                  >
+                                    <Folder className="w-3.5 h-3.5 shrink-0 text-[#6A6862] dark:text-[#A4A39D]" />
+                                    <span className="truncate">{f.name}</span>
+                                  </button>
+                                ))}
+                              </div>
+                            </>
+                          ) : (
+                            <button
+                              type="button"
+                              role="menuitem"
+                              disabled={batchBusy || !onOpenCreateFolder}
+                              onClick={() => {
+                                setMoreMenuOpen(false);
+                                onOpenCreateFolder?.(
+                                  selectionSummary.selectedSenderKeys[0]
+                                );
+                              }}
+                              className="w-full flex items-center gap-2 px-2 py-1.5 rounded-[8px] text-left text-[11.5px] font-medium text-[#272623] dark:text-[#F2F1ED] hover:bg-black/[0.05] dark:hover:bg-white/[0.08] transition-colors cursor-pointer disabled:opacity-35 disabled:cursor-default"
+                            >
+                              <FolderPlus className="w-3.5 h-3.5 shrink-0 text-[#6A6862] dark:text-[#A4A39D]" />
+                              <span className="truncate">
+                                {tr('新建文件夹并归入', 'Create folder and add')}
+                              </span>
+                            </button>
+                          )}
+                        </>
+                      )}
+
+                      {onBatchSenderPrefs && (
+                        <>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            disabled={batchBusy}
+                            onClick={() => {
+                              setMoreMenuOpen(false);
+                              const keys = selectionSummary.selectedSenderKeys;
+                              void runBatchTask(() => onBatchSenderPrefs(keys, 'archive'));
+                            }}
+                            className="w-full flex items-center gap-2 px-2 py-1.5 rounded-[8px] text-left text-[11.5px] font-medium text-[#272623] dark:text-[#F2F1ED] hover:bg-black/[0.05] dark:hover:bg-white/[0.08] transition-colors cursor-pointer disabled:opacity-35 disabled:cursor-default"
+                          >
+                            <Archive className="w-3.5 h-3.5 shrink-0 text-[#6A6862] dark:text-[#A4A39D]" />
+                            <span className="truncate">
+                              {tr('归档发件人', 'Archive senders')}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            disabled={batchBusy}
+                            onClick={() => {
+                              setMoreMenuOpen(false);
+                              const keys = selectionSummary.selectedSenderKeys;
+                              void runBatchTask(() => onBatchSenderPrefs(keys, 'mute'));
+                            }}
+                            className="w-full flex items-center gap-2 px-2 py-1.5 rounded-[8px] text-left text-[11.5px] font-medium text-[#272623] dark:text-[#F2F1ED] hover:bg-black/[0.05] dark:hover:bg-white/[0.08] transition-colors cursor-pointer disabled:opacity-35 disabled:cursor-default"
+                          >
+                            <BellOff className="w-3.5 h-3.5 shrink-0 text-[#6A6862] dark:text-[#A4A39D]" />
+                            <span className="truncate">
+                              {tr('静音发件人', 'Mute senders')}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            disabled={batchBusy}
+                            onClick={() => {
+                              setMoreMenuOpen(false);
+                              const keys = selectionSummary.selectedSenderKeys;
+                              void runBatchTask(() => onBatchSenderPrefs(keys, 'block'));
+                            }}
+                            className="w-full flex items-center gap-2 px-2 py-1.5 rounded-[8px] text-left text-[11.5px] font-medium text-rose-600 hover:bg-rose-500/10 dark:text-rose-400 dark:hover:bg-rose-500/15 transition-colors cursor-pointer disabled:opacity-35 disabled:cursor-default"
+                          >
+                            <Ban className="w-3.5 h-3.5 shrink-0" />
+                            <span className="truncate">
+                              {tr('屏蔽发件人', 'Block senders')}
+                            </span>
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  )}
+              </div>
+            )}
+          </div>
+
+          <button
+            type="button"
+            onClick={exitSelectionMode}
+            title={tr('退出多选', 'Exit selection')}
+            aria-label={tr('退出多选', 'Exit selection')}
+            className="w-7 h-7 rounded-full tg-mac-icon-btn flex items-center justify-center transition-colors cursor-pointer shrink-0"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
       {headerMeta.isOTPBot && (
         <TelegramHeaderPinnedBar
@@ -2153,6 +2951,9 @@ export const TelegramBubbleStream: React.FC<TelegramBubbleStreamProps> = React.m
             )
           ) : (
             orderedMessages.map((msg, idx) => {
+              const prioritizeImages =
+                idx >= orderedMessages.length - 2 ||
+                focusedMessageTarget?.id === msg.id;
               const prevMsg = idx > 0 ? orderedMessages[idx - 1] : null;
               const showDateDivider =
                 !prevMsg || getDayKey(prevMsg.received_at) !== getDayKey(msg.received_at);
@@ -2364,6 +3165,7 @@ export const TelegramBubbleStream: React.FC<TelegramBubbleStreamProps> = React.m
 
               const isFocusedHighlight = highlightedMsgId === msg.id;
               const isMenuActive = bubbleCtxMenu?.msg.id === msg.id;
+              const isMailSelected = selectionMode && selectedMailIds.has(msg.id);
               const focusRingClass = isFocusedHighlight
                 ? ' ring-2 ring-tg-accent ring-offset-2 ring-offset-white dark:ring-offset-tg-canvas shadow-[0_0_20px_rgba(36,129,204,0.28)]'
                 : isMenuActive
@@ -2371,7 +3173,53 @@ export const TelegramBubbleStream: React.FC<TelegramBubbleStreamProps> = React.m
                 : '';
 
               return (
-                <div key={msg.id} id={`tg-msg-${msg.id}`} className="tg-stream-msg-item">
+                <div
+                  key={msg.id}
+                  id={`tg-msg-${msg.id}`}
+                  className={`tg-stream-msg-item${
+                    selectionMode ? ' relative pl-7 select-none' : ''
+                  }${
+                    isMailSelected
+                      ? ' rounded-2xl bg-tg-accent/[0.07] dark:bg-tg-accent/15 ring-1 ring-tg-accent/35 dark:ring-tg-accent-soft/40'
+                      : ''
+                  }`}
+                  onClickCapture={
+                    selectionMode
+                      ? (e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          handleToggleMailSelection(msg.id, e.shiftKey);
+                        }
+                      : undefined
+                  }
+                  onMouseDownCapture={
+                    selectionMode
+                      ? (e) => {
+                          if (e.shiftKey) e.preventDefault();
+                        }
+                      : undefined
+                  }
+                >
+                  {selectionMode && (
+                    <button
+                      type="button"
+                      role="checkbox"
+                      aria-checked={isMailSelected}
+                      aria-label={tr('选择此邮件', 'Select this email')}
+                      title={
+                        isMailSelected
+                          ? tr('取消选择此邮件', 'Deselect this email')
+                          : tr('选择此邮件（按住 Shift 可连选）', 'Select this email (Shift-click for a range)')
+                      }
+                      className={`absolute left-0.5 top-2 z-20 w-5 h-5 rounded-full flex items-center justify-center transition-colors cursor-pointer ${
+                        isMailSelected
+                          ? 'bg-tg-accent text-white shadow-2xs'
+                          : 'bg-white/90 dark:bg-tg-elevated/90 border border-black/[0.16] dark:border-white/[0.22]'
+                      }`}
+                    >
+                      {isMailSelected && <Check className="w-3 h-3 stroke-[3]" />}
+                    </button>
+                  )}
                   {showDateDivider && (
                     <div className="flex justify-center my-3 select-none">
                       <span className="text-[11.5px] font-medium text-[#86868b] dark:text-tg-subtle">
@@ -2505,6 +3353,7 @@ export const TelegramBubbleStream: React.FC<TelegramBubbleStreamProps> = React.m
                         collapseLongBubbles={collapseLongBubbles}
                         transErr={transErr}
                         copiedId={copiedId}
+                        prioritizeImages={prioritizeImages}
                         onToggleExpand={() => handleExpandText(msg, expanded)}
                         onContentResize={handleRichContentResize}
                         onCopyTextWithKey={handleCopyTextWithKey}
@@ -2596,6 +3445,7 @@ export const TelegramBubbleStream: React.FC<TelegramBubbleStreamProps> = React.m
                                 transErr={transErr}
                                 copiedId={copiedId}
                                 hideAttachments={true}
+                                prioritizeImages={prioritizeImages}
                                 onToggleExpand={() => handleExpandText(msg, expanded)}
                                 onContentResize={handleRichContentResize}
                                 onCopyTextWithKey={handleCopyTextWithKey}
@@ -2859,6 +3709,7 @@ export const TelegramBubbleStream: React.FC<TelegramBubbleStreamProps> = React.m
                                 copiedId={copiedId}
                                 hideInlineOTPActions={headerMeta.isOTPBot}
                                 hideAttachments={true}
+                                prioritizeImages={prioritizeImages}
                                 onToggleExpand={() => handleExpandText(msg, expanded)}
                                 onContentResize={handleRichContentResize}
                                 onCopyTextWithKey={handleCopyTextWithKey}
@@ -3206,6 +4057,7 @@ export const TelegramBubbleStream: React.FC<TelegramBubbleStreamProps> = React.m
           onOpenHTMLModal={onOpenHTMLModal}
           onToggleStar={onToggleStar}
           onToggleRead={onToggleRead}
+          onSelectForBatch={onBatchAction ? handleSelectForBatch : undefined}
           onChangeBodyMode={changeMessageBodyMode}
           onDelete={(target) => {
             if (quotedMsg && quotedMsg.id === target.id) {

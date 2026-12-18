@@ -8,6 +8,7 @@ import {
   BellOff,
   Check,
   CheckCheck,
+  CheckSquare,
   Copy,
   Download,
   Eye,
@@ -124,6 +125,7 @@ interface ClassicMessageContextMenuProps {
   onOpenCreateFolder: (initialSenderKey?: string) => void;
   onToggleRead: (msg: MessageSummary) => void;
   onToggleStar: (msg: MessageSummary) => void;
+  onSelectForBatch?: (msg: MessageSummary) => void;
   onCopyText: (text: string, toastLabel: string) => void;
   onDelete: (msg: MessageSummary) => void;
 }
@@ -152,6 +154,7 @@ export const ClassicMessageContextMenu: React.FC<
   onOpenCreateFolder,
   onToggleRead,
   onToggleStar,
+  onSelectForBatch,
   onCopyText,
   onDelete,
 }) => {
@@ -291,6 +294,23 @@ export const ClassicMessageContextMenu: React.FC<
           <span className="truncate">{tr('打开', 'Open')}</span>
         </span>
       </button>
+
+      {onSelectForBatch && (
+        <button
+          type="button"
+          role="menuitem"
+          onClick={() => {
+            onSelectForBatch(msg);
+            onClose();
+          }}
+          className={itemCls}
+        >
+          <span className="inline-flex items-center gap-2.5 min-w-0">
+            <CheckSquare className={iconCls} />
+            <span className="truncate">{tr('多选此邮件', 'Select email')}</span>
+          </span>
+        </button>
+      )}
 
       {!IS_LITE_EDITION && onReply && (
         <button
