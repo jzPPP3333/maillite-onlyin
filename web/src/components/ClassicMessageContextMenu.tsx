@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   Archive,
@@ -47,6 +47,11 @@ import {
   formatSceneShortLabel,
   getFolderColorStyles,
 } from '../tg/tgUtils';
+import {
+  runPopoverEnterAnimation,
+  runPopoverExitAnimation,
+  type CancellableMotionHandle,
+} from '../utils/animeMotion';
 import { isOfficialFeedbackEmail } from '../utils/officialFeedback';
 import {
   computeBubbleContextMenuPosition,
@@ -160,7 +165,26 @@ export const ClassicMessageContextMenu: React.FC<
 }) => {
   const { tr } = useI18n();
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const animHandleRef = useRef<CancellableMotionHandle | null>(null);
+  const closingRef = useRef(false);
   const { msg } = menu;
+
+  const dismissAnimated = useCallback(() => {
+    if (menuRef.current) {
+      menuRef.current.style.pointerEvents = 'none';
+    }
+    if (closingRef.current) return;
+    closingRef.current = true;
+    animHandleRef.current?.cancel();
+    animHandleRef.current = runPopoverExitAnimation(
+      menuRef.current,
+      () => {
+        closingRef.current = false;
+        onClose();
+      },
+      110
+    );
+  }, [onClose]);
   const isOutbound = msg.direction === 'outbound';
   const contact = useMemo(() => resolveMessageContactIdentity(msg), [msg]);
   const isFeedbackBot = isOfficialFeedbackEmail(
@@ -187,6 +211,9 @@ export const ClassicMessageContextMenu: React.FC<
   useLayoutEffect(() => {
     const el = menuRef.current;
     if (!el || typeof window === 'undefined') return;
+    el.style.pointerEvents = '';
+    closingRef.current = false;
+    animHandleRef.current?.cancel();
     const rect = el.getBoundingClientRect();
     const next = computeBubbleContextMenuPosition({
       anchorX: menu.anchorX,
@@ -199,19 +226,28 @@ export const ClassicMessageContextMenu: React.FC<
     setPos((prev) =>
       prev.x === next.x && prev.y === next.y ? prev : next
     );
+    const originX = Math.max(0, Math.round(menu.anchorX - next.x));
+    const originY = Math.max(0, Math.round(menu.anchorY - next.y));
+    animHandleRef.current = runPopoverEnterAnimation(
+      el,
+      `${originX}px ${originY}px`
+    );
+    return () => {
+      animHandleRef.current?.cancel();
+    };
   }, [menu.anchorX, menu.anchorY, msg.id, customFolders.length, isBlocked]);
 
   useEffect(() => {
     const onPointerDown = (ev: MouseEvent | PointerEvent) => {
       if (isEventTargetInsideMenu(ev.target, menuRef.current)) return;
-      onClose();
+      dismissAnimated();
     };
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.isComposing || ev.keyCode === 229) return;
       if (ev.key === 'Escape') {
         ev.preventDefault();
         ev.stopPropagation();
-        onClose();
+        dismissAnimated();
       }
     };
     const onExternalScroll = (ev: Event) => {
@@ -234,7 +270,7 @@ export const ClassicMessageContextMenu: React.FC<
       window.removeEventListener('resize', onDismiss);
       window.removeEventListener('blur', onDismiss);
     };
-  }, [onClose]);
+  }, [onClose, dismissAnimated]);
 
   const itemCls =
     'w-full px-3 py-1.5 rounded-lg flex items-center justify-between gap-2 text-left text-[12.5px] font-medium text-[#1d1d1f] dark:text-tg-text hover:bg-black/[0.06] dark:hover:bg-white/[0.09] transition-colors cursor-pointer';
@@ -253,7 +289,7 @@ export const ClassicMessageContextMenu: React.FC<
         e.preventDefault();
         e.stopPropagation();
       }}
-      className="fixed z-50 w-60 max-h-[84vh] overflow-y-auto p-1.5 rounded-2xl tg-mac-menu text-[#1d1d1f] dark:text-tg-text tg-pop-in select-none desktop-no-drag"
+      className="fixed z-50 w-60 max-h-[84vh] overflow-y-auto p-1.5 rounded-2xl tg-mac-menu text-[#1d1d1f] dark:text-tg-text select-none desktop-no-drag"
     >
       {msg.otp_code && (
         <>
@@ -737,7 +773,26 @@ export const ClassicContactContextMenu: React.FC<
 }) => {
   const { tr } = useI18n();
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const animHandleRef = useRef<CancellableMotionHandle | null>(null);
+  const closingRef = useRef(false);
   const { thread } = menu;
+
+  const dismissAnimated = useCallback(() => {
+    if (menuRef.current) {
+      menuRef.current.style.pointerEvents = 'none';
+    }
+    if (closingRef.current) return;
+    closingRef.current = true;
+    animHandleRef.current?.cancel();
+    animHandleRef.current = runPopoverExitAnimation(
+      menuRef.current,
+      () => {
+        closingRef.current = false;
+        onClose();
+      },
+      110
+    );
+  }, [onClose]);
   const ctxResolvedScene = useMemo<TGSceneKey>(
     () => resolveThreadScene(thread),
     [thread]
@@ -767,6 +822,9 @@ export const ClassicContactContextMenu: React.FC<
   useLayoutEffect(() => {
     const el = menuRef.current;
     if (!el || typeof window === 'undefined') return;
+    el.style.pointerEvents = '';
+    closingRef.current = false;
+    animHandleRef.current?.cancel();
     const rect = el.getBoundingClientRect();
     const next = computeBubbleContextMenuPosition({
       anchorX: menu.anchorX,
@@ -779,19 +837,28 @@ export const ClassicContactContextMenu: React.FC<
     setPos((prev) =>
       prev.x === next.x && prev.y === next.y ? prev : next
     );
+    const originX = Math.max(0, Math.round(menu.anchorX - next.x));
+    const originY = Math.max(0, Math.round(menu.anchorY - next.y));
+    animHandleRef.current = runPopoverEnterAnimation(
+      el,
+      `${originX}px ${originY}px`
+    );
+    return () => {
+      animHandleRef.current?.cancel();
+    };
   }, [menu.anchorX, menu.anchorY, thread.sender_key, customFolders.length]);
 
   useEffect(() => {
     const onPointerDown = (ev: MouseEvent | PointerEvent) => {
       if (isEventTargetInsideMenu(ev.target, menuRef.current)) return;
-      onClose();
+      dismissAnimated();
     };
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.isComposing || ev.keyCode === 229) return;
       if (ev.key === 'Escape') {
         ev.preventDefault();
         ev.stopPropagation();
-        onClose();
+        dismissAnimated();
       }
     };
     const onExternalScroll = (ev: Event) => {
@@ -814,7 +881,7 @@ export const ClassicContactContextMenu: React.FC<
       window.removeEventListener('resize', onDismiss);
       window.removeEventListener('blur', onDismiss);
     };
-  }, [onClose]);
+  }, [onClose, dismissAnimated]);
 
   const itemCls =
     'w-full px-3 py-1.5 rounded-lg flex items-center justify-between gap-2 text-left text-[12.5px] font-medium text-[#1d1d1f] dark:text-tg-text hover:bg-black/[0.06] dark:hover:bg-white/[0.09] transition-colors cursor-pointer';
@@ -832,7 +899,7 @@ export const ClassicContactContextMenu: React.FC<
         e.preventDefault();
         e.stopPropagation();
       }}
-      className="fixed z-50 w-60 max-h-[84vh] overflow-y-auto p-1.5 rounded-2xl tg-mac-menu text-[#1d1d1f] dark:text-tg-text tg-pop-in select-none desktop-no-drag"
+      className="fixed z-50 w-60 max-h-[84vh] overflow-y-auto p-1.5 rounded-2xl tg-mac-menu text-[#1d1d1f] dark:text-tg-text select-none desktop-no-drag"
     >
       <button
         type="button"

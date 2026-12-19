@@ -1,7 +1,7 @@
 .PHONY: all web build audit release test run seed-demo bump version-check doc-check release-notes-preview sync-formula desktop-icons desktop-test desktop-build desktop-dmg desktop-run
 
 BINARY      := bin/maillite-onlyin
-VERSION     ?= v1.3.16
+VERSION     ?= v1.3.17
 LDFLAGS     := -s -w -X main.version=$(VERSION)
 
 all: build
