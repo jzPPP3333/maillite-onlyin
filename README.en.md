@@ -82,7 +82,7 @@ brew services start maillite-onlyin
 
 Manual archive download:
 ```bash
-tar -xzf maillite-onlyin-v1.3.17-darwin-arm64.tar.gz && chmod +x maillite-onlyin-darwin-arm64
+tar -xzf maillite-onlyin-v1.3.18-darwin-arm64.tar.gz && chmod +x maillite-onlyin-darwin-arm64
 xattr -cr maillite-onlyin-darwin-arm64
 ./maillite-onlyin-darwin-arm64 serve --open
 ```

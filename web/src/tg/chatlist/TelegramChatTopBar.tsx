@@ -279,9 +279,16 @@ export const TelegramChatTopBar: React.FC<TelegramChatTopBarProps> = React.memo(
   }, []);
 
   useEffect(() => {
-    updateFoldersFade();
     const el = foldersScrollRef.current;
-    if (!el || typeof ResizeObserver === 'undefined') return;
+    if (!el) {
+      updateFoldersFade();
+      return;
+    }
+    // 首次溢出检测交给 ResizeObserver 首轮回调（浏览器完成布局后），避免挂载瞬间读取 scrollWidth 强制整树回流
+    if (typeof ResizeObserver === 'undefined') {
+      updateFoldersFade();
+      return;
+    }
     let pendingAfterPane = false;
     const onSettled = () => {
       if (!pendingAfterPane) return;
@@ -539,15 +546,34 @@ export const TelegramChatTopBar: React.FC<TelegramChatTopBarProps> = React.memo(
   }, []);
 
   // 测量精确数字像素宽度供胶囊 width 线性插值，避免 max-width 空转死区与首帧闪烁
+  // 数字宽度改由 ResizeObserver 在浏览器完成布局后回报（首次 observe 自动触发一次），
+  // 避免在 commit 阶段或首帧 rAF 里同步读取 offsetWidth 触发整棵会话列表的强制同步布局
   useLayoutEffect(() => {
-    const el = numMeasureRef.current;
-    if (isDefaultMailboxTrigger && el && el.offsetWidth > 0) {
-      const measured = Math.round(el.offsetWidth * 2) / 2;
-      setNumWidthPx((prev) => (Math.abs(prev - measured) > 0.2 ? measured : prev));
-    } else {
+    const applyEstimated = () => {
       const estimated = estimateRefreshDigitWidthPx(accounts.length);
       setNumWidthPx((prev) => (Math.abs(prev - estimated) > 0.2 ? estimated : prev));
+    };
+    const el = numMeasureRef.current;
+    if (!isDefaultMailboxTrigger || !el) {
+      applyEstimated();
+      return;
     }
+    const measure = () => {
+      const w = el.offsetWidth;
+      if (w > 0) {
+        const measured = Math.round(w * 2) / 2;
+        setNumWidthPx((prev) => (Math.abs(prev - measured) > 0.2 ? measured : prev));
+      } else {
+        applyEstimated();
+      }
+    };
+    if (typeof ResizeObserver === 'undefined') {
+      const raf = window.requestAnimationFrame(measure);
+      return () => window.cancelAnimationFrame(raf);
+    }
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
   }, [accounts.length, isDefaultMailboxTrigger]);
 
   // 融合刷新徽章状态机：整圈相位对齐后再进入 settling，在 3 点钟切点顺时针追收弧线并无断帧滑落回 [● N]
@@ -1141,7 +1167,7 @@ export const TelegramChatTopBar: React.FC<TelegramChatTopBarProps> = React.memo(
           </div>
         )}
 
-        {/* 右侧圆形动作按钮组（经典三栏与系统功能统一收纳于 App 与功能菜单；邮箱添加/详情归口至「全部邮箱」下拉菜单） */}
+        {/* 右侧圆形动作按钮组（系统功能统一收纳于 App 与功能菜单；邮箱添加/详情归口至「全部邮箱」下拉菜单） */}
         <div className="flex items-center gap-1 shrink-0 relative">
           {/* 1. App 与功能菜单 */}
           <button
@@ -1345,18 +1371,6 @@ export const TelegramChatTopBar: React.FC<TelegramChatTopBarProps> = React.memo(
                   <span>{tr('添加或批量导入邮箱', 'Add / Import Mailboxes')}</span>
                 </button>
               )}
-
-              <a
-                href="/"
-                onClick={(e) => {
-                  setAppMenuOpen(false);
-                  onSwitchClassic(e);
-                }}
-                className="w-full px-3 py-2 rounded-xl flex items-center gap-2.5 hover:bg-black/[0.06] dark:hover:bg-white/[0.09] cursor-pointer"
-              >
-                <Columns3 className="w-3.5 h-3.5 text-tg-accent dark:text-tg-accent-soft" />
-                <span>{tr('切换到经典三栏视图', 'Classic 3-Pane View')}</span>
-              </a>
 
               <div className="my-1 border-t border-black/[0.07] dark:border-white/[0.09]" />
 

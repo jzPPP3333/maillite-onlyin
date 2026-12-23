@@ -45,7 +45,6 @@ import {
   useRetainedValue,
 } from '../hooks/useAnimeMotion';
 import {
-  useListDrumScroll,
   useMiniRailDockDrum,
 } from '../hooks/useVerticalDockDrum';
 import { useUpdateAvailability } from '../hooks/useUpdateAvailability';
@@ -399,10 +398,7 @@ export const TelegramChatList: React.FC<TelegramChatListProps> = ({
     .join(',');
   const drumDockDepsKey = `${viewMode}:${folder}:${activeFolderId}:${groupSortMode}:${viewingArchived}:${accountScopeId}:${senders.length}:${pinnedSenders.length}:${channels.length}:${otpBotPinned ? 1 : 0}:${pinnedStripCollapsed ? 1 : 0}:${collapsedSceneKey}`;
 
-  // 展开态主列表：仅启用方案 1 顶底微距曲面滚筒景深（平直阅读无行放大）
-  useListDrumScroll(listScrollRef, drumDockDepsKey, !desktopCollapsed);
-
-  // 收起态窄轨：启用微距垂直 macOS 程序坞（1.22x）+ 顶底滚筒 + 高速滚动防抖阻尼 + 毛玻璃跟随胶囊（复用同一单轨滚动容器零双列表重影）
+  // 收起态窄轨：启用微距垂直 macOS 程序坞（1.22x）+ 滚动稳态锁平直保护 + 毛玻璃跟随胶囊（复用同一单轨滚动容器零双列表重影）
   const {
     railShellRef: tgRailShellRef,
     handleDockMouseMove: handleTgDockMouseMove,
@@ -660,7 +656,13 @@ export const TelegramChatList: React.FC<TelegramChatListProps> = ({
     [drivePinnedMorphTo]
   );
 
+  // 首次挂载列表本就位于顶部：跳过 scrollTop 写入，避免在整树刚挂载后同步刷新滚动几何触发全量强制布局
+  const listResetMountedRef = useRef(false);
   useEffect(() => {
+    if (!listResetMountedRef.current) {
+      listResetMountedRef.current = true;
+      return;
+    }
     stopPinnedMorphLoop();
     if (listScrollRef.current) {
       listScrollRef.current.scrollTop = 0;
@@ -1648,8 +1650,11 @@ export const TelegramChatList: React.FC<TelegramChatListProps> = ({
         setPinnedStripHeight((prev) => (prev === h ? prev : h));
       }
     };
-    measure();
-    if (typeof ResizeObserver === 'undefined') return;
+    // 首次高度交由 ResizeObserver 首轮回调（浏览器完成布局后）回报，避免挂载瞬间同步读取 offsetHeight 强制整棵会话列表回流
+    if (typeof ResizeObserver === 'undefined') {
+      measure();
+      return;
+    }
     let pendingAfterPane = false;
     const onPaneSettled = () => {
       if (!pendingAfterPane) return;
@@ -1691,10 +1696,11 @@ export const TelegramChatList: React.FC<TelegramChatListProps> = ({
         }
       }
     };
-    // 侧栏开合过渡期严禁在 commitLayoutEffects 同步读取 offsetHeight 触发全文档强制回流，顺延至过渡落定帧补测
+    // 侧栏开合过渡期严禁在 commitLayoutEffects 同步读取 offsetHeight 触发全文档强制回流，顺延至过渡落定帧补测；
+    // 常规挂载同样交给 ResizeObserver 首轮回调（布局完成后）测量，避免刚挂载整树时同步回流阻塞首帧
     if (isPaneTransitioning()) {
       pendingAfterPane = true;
-    } else {
+    } else if (typeof ResizeObserver === 'undefined') {
       updateFlowHeight();
     }
     const onPaneSettled = () => {
@@ -1726,6 +1732,8 @@ export const TelegramChatList: React.FC<TelegramChatListProps> = ({
     pinnedDialogsExpanded,
     syncScrollMorphFromElement,
   ]);
+
+  const morphMountedRef = useRef(false);
 
   // 当折叠态 / 手动模式 / 窥视态切换时同步刷新连续交接合成层，避免内联 style 残留
   useLayoutEffect(() => {
@@ -1762,7 +1770,13 @@ export const TelegramChatList: React.FC<TelegramChatListProps> = ({
     }
     const el = listScrollRef.current;
     if (el) {
-      syncScrollMorphFromElement(el, true);
+      if (!morphMountedRef.current) {
+        // 首次挂载列表必在顶部：直接落位 0 进度，避免在 commit 阶段读取置顶行 offsetHeight 强迫整棵会话树同步回流
+        morphMountedRef.current = true;
+        applyPinnedMorphVisualsToDom(0, false);
+      } else {
+        syncScrollMorphFromElement(el, true);
+      }
     } else {
       applyPinnedMorphVisualsToDom(0, false);
     }
@@ -2915,7 +2929,6 @@ export const TelegramChatList: React.FC<TelegramChatListProps> = ({
           {/* 顶部折叠「归档会话夹 (Archived Chats)」入口 */}
         {showArchiveBanner && (
           <div
-            data-drum-anchor="1"
             data-dock-slot="1"
             data-dock-title={tr('归档聊天', 'Archived Chats')}
             data-dock-badge={
@@ -2931,7 +2944,6 @@ export const TelegramChatList: React.FC<TelegramChatListProps> = ({
             )}
           >
             <div
-              data-drum-target="1"
               data-dock-item="1"
               onClick={() => onToggleArchivedView(true)}
               className="tg-chat-row flex items-center gap-2.5 px-2.5 py-2 rounded-[10px] cursor-pointer"

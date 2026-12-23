@@ -1,25 +1,25 @@
 class MailliteOnlyin < Formula
   desc "Read-only multi-mailbox IMAP inbox & local OTP hub (Zero non-IMAP outbound code)"
   homepage "https://github.com/jzPPP3333/maillite-onlyin"
-  version "1.3.17"
+  version "1.3.18"
   license "MIT"
 
   on_macos do
     if Hardware::CPU.arm?
-      url "https://github.com/jzPPP3333/maillite-onlyin/releases/download/v1.3.17/maillite-onlyin-v1.3.17-darwin-arm64.tar.gz"
+      url "https://github.com/jzPPP3333/maillite-onlyin/releases/download/v1.3.18/maillite-onlyin-v1.3.18-darwin-arm64.tar.gz"
       sha256 "PENDING_FIRST_ONLYIN_RELEASE_SHA256"
     else
-      url "https://github.com/jzPPP3333/maillite-onlyin/releases/download/v1.3.17/maillite-onlyin-v1.3.17-darwin-amd64.tar.gz"
+      url "https://github.com/jzPPP3333/maillite-onlyin/releases/download/v1.3.18/maillite-onlyin-v1.3.18-darwin-amd64.tar.gz"
       sha256 "PENDING_FIRST_ONLYIN_RELEASE_SHA256"
     end
   end
 
   on_linux do
     if Hardware::CPU.arm?
-      url "https://github.com/jzPPP3333/maillite-onlyin/releases/download/v1.3.17/maillite-onlyin-v1.3.17-linux-arm64.tar.gz"
+      url "https://github.com/jzPPP3333/maillite-onlyin/releases/download/v1.3.18/maillite-onlyin-v1.3.18-linux-arm64.tar.gz"
       sha256 "PENDING_FIRST_ONLYIN_RELEASE_SHA256"
     else
-      url "https://github.com/jzPPP3333/maillite-onlyin/releases/download/v1.3.17/maillite-onlyin-v1.3.17-linux-amd64.tar.gz"
+      url "https://github.com/jzPPP3333/maillite-onlyin/releases/download/v1.3.18/maillite-onlyin-v1.3.18-linux-amd64.tar.gz"
       sha256 "PENDING_FIRST_ONLYIN_RELEASE_SHA256"
     end
   end
