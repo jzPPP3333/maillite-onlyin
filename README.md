@@ -18,6 +18,11 @@
   <a href="#仓库定位与零外联验证">零外联验证</a> · <a href="#主要功能">主要功能</a> · <a href="#快速开始">快速开始</a> · <a href="#验证码与查询-api">验证码 API</a> · <a href="#参数与环境变量">配置参考</a>
 </p>
 
+> **仓库合并与后续更新说明**：`MailLite OnlyIn` 后续版本将迁回主仓库 **[jzPPP3333/MailLite](https://github.com/jzPPP3333/MailLite)**，通过独立的 `onlyin-v*` 标签持续发布（不与完整版混发，编译产物保持零非 IMAP 外联并附带纯收件源码归档）。
+> - **新安装与 CLI 升级**：执行 `curl -fsSL https://raw.githubusercontent.com/jzPPP3333/MailLite/main/install-onlyin.sh | sh`（原 `maillite-onlyin/main/install.sh` 已自动桥接至主仓最新 `onlyin-v*` 版本，并在主仓首个 `onlyin-v*` 发布前回退至本仓最新正式版）。
+> - **桌面端与自动下载更新**：安装本仓 `v1.3.19` 过渡封版后，应用内自动更新与一键升级会自动切向主仓 `onlyin-v*`（支持 GitHub 官方源 SHA-256 验签自动下载与原地替换重启）；原有 `~/.mailbox-hub`（或便携目录 `data/`）邮箱与本地数据直接保留。
+> - **Docker 容器**：主仓发布 `onlyin-v*` 时会同步推送 `ghcr.io/jzppp3333/maillite:onlyin` 与兼容镜像 `ghcr.io/jzppp3333/maillite-onlyin:latest`，现有容器可直接 `docker compose pull`。
+
 `maillite-onlyin` 是从 [MailLite](https://github.com/jzPPP3333/MailLite) 独立拆分出来的**纯收件仓库**，专门面向只需要集中看信和自动化脚本接码、要求程序除连接用户配置的 IMAP 邮局外不具备任何发信或第三方外联能力的场景。
 
 > 如果你需要日常双向收发邮件（SMTP 写信/回复/转发）、外文邮件中英互译、iOS Bark / Telegram 通知推送或原地自更新功能，请前往完整版主仓库：[jzPPP3333/MailLite](https://github.com/jzPPP3333/MailLite)。
@@ -82,7 +87,7 @@ brew services start maillite-onlyin
 
 手动下载压缩包直接运行：
 ```bash
-tar -xzf maillite-onlyin-v1.3.23-darwin-arm64.tar.gz && chmod +x maillite-onlyin-darwin-arm64
+tar -xzf maillite-onlyin-v1.3.19-darwin-arm64.tar.gz && chmod +x maillite-onlyin-darwin-arm64
 xattr -cr maillite-onlyin-darwin-arm64
 ./maillite-onlyin-darwin-arm64 serve --open
 ```

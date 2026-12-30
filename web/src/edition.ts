@@ -4,4 +4,4 @@
  */
 export const IS_LITE_EDITION: boolean = true;
 
-export const EDITION_GITHUB_REPO = 'jzPPP3333/maillite-onlyin';
+export const EDITION_GITHUB_REPO = 'jzPPP3333/MailLite';

@@ -18,6 +18,11 @@
   <a href="#zero-outbound-verification">Verification</a> · <a href="#features">Features</a> · <a href="#quick-start">Quick Start</a> · <a href="#otp-and-query-api">OTP API</a> · <a href="#configuration">Configuration</a>
 </p>
 
+> **Repository Consolidation Notice**: Future `MailLite OnlyIn` releases will move back to **[jzPPP3333/MailLite](https://github.com/jzPPP3333/MailLite)** under independent `onlyin-v*` release tags (keeping zero non-IMAP outbound symbols and stripped read-only source archives).
+> - **CLI Install & Upgrade**: Run `curl -fsSL https://raw.githubusercontent.com/jzPPP3333/MailLite/main/install-onlyin.sh | sh` (the existing `maillite-onlyin/main/install.sh` URL automatically bridges to the latest `onlyin-v*` release and falls back to this repository until the first `onlyin-v*` tag is published).
+> - **Desktop & Automatic Updates**: After upgrading to this `v1.3.19` transition release, in-app update checks and verified auto-download self-updates switch automatically to `onlyin-v*` tags on `jzPPP3333/MailLite`; existing `~/.mailbox-hub` (or portable `data/`) accounts and messages remain intact.
+> - **Docker**: `onlyin-v*` releases publish both `ghcr.io/jzppp3333/maillite:onlyin` and the backward-compatible `ghcr.io/jzppp3333/maillite-onlyin:latest` image.
+
 `maillite-onlyin` is the standalone **read-only inbox repository** split from [MailLite](https://github.com/jzPPP3333/MailLite). It is intended for users who only need multi-account IMAP reading and automated OTP extraction, where the executable must connect exclusively to user-configured IMAP servers.
 
 > Looking for two-way SMTP compose/reply/forward, `zh-CN ⇄ en` translation, iOS Bark / Telegram notifications, or verified in-place self-update? Use the full repository at [jzPPP3333/MailLite](https://github.com/jzPPP3333/MailLite).
@@ -82,7 +87,7 @@ brew services start maillite-onlyin
 
 Manual archive download:
 ```bash
-tar -xzf maillite-onlyin-v1.3.23-darwin-arm64.tar.gz && chmod +x maillite-onlyin-darwin-arm64
+tar -xzf maillite-onlyin-v1.3.19-darwin-arm64.tar.gz && chmod +x maillite-onlyin-darwin-arm64
 xattr -cr maillite-onlyin-darwin-arm64
 ./maillite-onlyin-darwin-arm64 serve --open
 ```

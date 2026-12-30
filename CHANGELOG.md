@@ -1,12 +1,34 @@
 # Changelog
 
-本仓库记录 `MailLite OnlyIn`（独立纯收件与验证码提取版）的版本变更。
+本仓库记录 `MailLite OnlyIn`（纯收件与验证码提取版）的版本变更。
 
 ## [Unreleased]
 
 ---
 
-## [v1.3.23] - 2026-12-30
+## [v1.3.19] - 2026-12-30
+
+### 更新说明（简体中文）
+
+#### 新增与改进
+- **对齐 MailLite v1.3.23 纯收件内核**：同步 Microsoft Graph 增量收信、Google 与 Microsoft 原生 OAuth2 只读授权、批量错峰验活与无痕快查模式。
+- **搜索增强与只读分享**：支持附件文件名检索、`from:` / `to:` / `has:` / `is:` / `after:` / `filename:` 算子、RE2 正则匹配、常用搜索保存、单账号代理媒体防追踪与 `/s#token` 免密只读分享。
+- **桌面端内存治理与日志诊断**：新增视图菜单「释放内存」（`Cmd/Ctrl+Shift+M`）、离屏两级休眠、缓存字节预算、本地轮转脱敏日志与原生诊断导出。
+- **交互与性能改进**：优化 `/tg` 与经典三栏会话切换响应，补齐气泡与时间流可点击完整时间戳、后台垃圾箱轻量 `STATUS` 探测及 `.mlbak` 备份防覆盖保护。
+- **后续版本迁回主仓并支持官方源自动下载**：接入 GitHub 官方源（`jzPPP3333/MailLite` `onlyin-v*`）SHA-256 验签自动下载、后台暂存与原地自更新，不接入第三方镜像。
+
+### What's New (English)
+
+#### Added & Changed
+- **Aligned with MailLite v1.3.23 Core**: Synced Microsoft Graph incremental inbox sync, read-only Google and Microsoft OAuth2 flows, staggered bulk verification, and zero-disk ephemeral inbox checks.
+- **Search Operators & Read-Only Shares**: Added attachment filename search, `from:` / `to:` / `has:` / `is:` / `after:` / `filename:` operators, RE2 regex matching, saved searches, per-account media proxy stripping, and `/s#token` read-only share links.
+- **Desktop Memory Control & Local Diagnostics**: Added the "Release Memory" menu action (`Cmd/Ctrl+Shift+M`), two-stage idle WebView hibernation, byte-budgeted caches, local rotated masked logs, and native desktop log export.
+- **UI & Sync Performance**: Speeded up `/tg` and classic pane switching, added click-to-expand full timestamps, lightweight background spam `STATUS` polling, and `.mlbak` overwrite protection.
+- **Main Repo Transition & Auto-Download Updates**: Enabled SHA-256 verified auto-download, background staging, and in-place self-update from GitHub Official (`onlyin-v*` on `jzPPP3333/MailLite`), preserving local `~/.mailbox-hub` data.
+
+---
+
+## [v1.3.18] - 2026-12-23
 
 ### 更新说明（简体中文）
 

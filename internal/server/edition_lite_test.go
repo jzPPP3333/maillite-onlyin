@@ -52,8 +52,6 @@ func TestLiteEditionPhysicalStrippingAndReadonlyTelegram(t *testing.T) {
 		"/api/messages/1/translate",
 		"/api/notify/test-bark",
 		"/api/notify/test-tg",
-		"/api/system/update/check",
-		"/api/system/update/apply",
 		"/api/settings/totp/setup",
 		"/api/settings/totp/enable",
 		"/api/settings/totp/disable",
