@@ -13,6 +13,8 @@ import {
   SlidersHorizontal,
   Sparkles,
   ChevronRight,
+  Download,
+  Loader2,
 } from 'lucide-react';
 import {
   api,
@@ -25,6 +27,7 @@ import { IS_LITE_EDITION } from '../edition';
 import { useAnimeSlidingPill, useModalPresence } from '../hooks/useAnimeMotion';
 import { useUpdateAvailability } from '../hooks/useUpdateAvailability';
 import { LangSwitchButton, useI18n } from '../i18n';
+import { downloadOrSaveTextFile } from '../platform/bridge';
 import {
   runPaperRevealAnimation,
   type CancellableMotionHandle,
@@ -38,6 +41,7 @@ import {
   formatUpdateShortLabel,
 } from '../utils/updateAvailability';
 import { DesktopSettingsCard } from './DesktopSettingsCard';
+import { DiagnosticLogModal } from './DiagnosticLogModal';
 import { UpdateModal } from './UpdateModal';
 import { AppearancePrefsSection } from './settings/AppearancePrefsSection';
 import { MobileAndNotifySection } from './settings/MobileAndNotifySection';
@@ -77,7 +81,26 @@ const INITIAL_SETTINGS: SystemSettings = {
   api_token: '',
   outlook_client_id: '',
   outlook_tenant: 'common',
+  ntfy_enabled: false,
+  ntfy_url: '',
+  ntfy_only_otp: false,
+  ntfy_token: '',
+  webhook_enabled: false,
+  webhook_url: '',
+  webhook_only_otp: false,
+  webhook_secret: '',
+  dnd_enabled: false,
+  dnd_start: '22:00',
+  dnd_end: '08:00',
 };
+
+function normalizeLoadedSettings(raw: SystemSettings): SystemSettings {
+  return {
+    ...raw,
+    dnd_start: raw.dnd_start || '22:00',
+    dnd_end: raw.dnd_end || '08:00',
+  };
+}
 
 const SettingsTabsBar: React.FC<{
   tabs: Array<{ key: SettingsTab; label: string; icon: React.ReactNode }>;
@@ -149,6 +172,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     bark: '',
     tg: '',
     apiToken: '',
+    ntfy: '',
+    webhook: '',
   });
   const [serverMeta, setServerMeta] = useState({
     dataDir: '',
@@ -163,6 +188,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     null
   );
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [diagModalOpen, setDiagModalOpen] = useState(false);
+  const [diagExporting, setDiagExporting] = useState(false);
   const [outlookAppOpen, setOutlookAppOpen] = useState(false);
   const [saving, setSaving] = useState(false);
   const [savedToast, triggerSavedToast] = useTimedValue(false);
@@ -201,7 +228,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   }, []);
 
   useEffect(() => {
-    if (!open || updateModalOpen) return;
+    if (!open || updateModalOpen || diagModalOpen) return;
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.isComposing || ev.keyCode === 229) return;
       if (ev.key === 'Escape') {
@@ -212,10 +239,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, updateModalOpen, onClose]);
+  }, [open, updateModalOpen, diagModalOpen, onClose]);
 
   useEffect(() => {
     if (!open) {
+      setDiagModalOpen(false);
       triggerSavedToast(false);
       return;
     }
@@ -227,11 +255,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       .getSettings()
       .then((res) => {
         if (cancelled) return;
-        setSettings(res.settings);
+        setSettings(normalizeLoadedSettings(res.settings));
         setMaskedSecrets({
           bark: res.bark_url_masked || '',
           tg: res.tg_bot_token_masked || '',
           apiToken: res.api_token_masked || '',
+          ntfy: res.ntfy_token_masked || '',
+          webhook: res.webhook_secret_masked || '',
         });
         setServerMeta({
           dataDir: res.data_dir,
@@ -271,7 +301,39 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setSettings((prev) => ({ ...prev, ...patch }));
   }, []);
 
+  const handleReplaceSettings = useCallback((next: SystemSettings) => {
+    setSettings(normalizeLoadedSettings(next));
+  }, []);
+
   if (!mounted) return null;
+
+  const handleExportDiagnostics = async () => {
+    if (diagExporting) return;
+    setDiagExporting(true);
+    setErrMsg('');
+    try {
+      const bundle = await api.getSystemDiagnosticsLog({ mode: 'recent' });
+      const res = await downloadOrSaveTextFile(
+        bundle.filename || 'maillite-diagnostics.txt',
+        bundle.content || '',
+        'text/plain;charset=utf-8'
+      );
+      if (!res.ok && !res.cancelled) {
+        setErrMsg(
+          res.error ||
+            tr('导出诊断日志失败', 'Failed to export diagnostic logs')
+        );
+      }
+    } catch (e: unknown) {
+      setErrMsg(
+        e instanceof Error
+          ? e.message
+          : tr('导出诊断日志失败', 'Failed to export diagnostic logs')
+      );
+    } finally {
+      setDiagExporting(false);
+    }
+  };
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -279,7 +341,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setErrMsg('');
     try {
       const res = await api.saveSettings(settings);
-      setSettings(res.settings);
+      setSettings(normalizeLoadedSettings(res.settings));
       setMaskedSecrets((prev) => ({
         bark: res.bark_url_masked !== undefined ? res.bark_url_masked : prev.bark,
         tg:
@@ -290,6 +352,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           res.api_token_masked !== undefined
             ? res.api_token_masked
             : prev.apiToken,
+        ntfy:
+          res.ntfy_token_masked !== undefined
+            ? res.ntfy_token_masked
+            : prev.ntfy,
+        webhook:
+          res.webhook_secret_masked !== undefined
+            ? res.webhook_secret_masked
+            : prev.webhook,
       }));
       setServerMeta((prev) => ({
         ...prev,
@@ -539,9 +609,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 lanUrls={serverMeta.lanUrls}
                 barkMasked={maskedSecrets.bark}
                 tgMasked={maskedSecrets.tg}
+                ntfyMasked={maskedSecrets.ntfy}
+                webhookMasked={maskedSecrets.webhook}
                 serviceStatus={serviceStatus}
                 onPatchSettings={handlePatchSettings}
-                onReplaceSettings={setSettings}
+                onReplaceSettings={handleReplaceSettings}
                 onLanUrlsChange={(urls) =>
                   setServerMeta((prev) => ({ ...prev, lanUrls: urls }))
                 }
@@ -611,6 +683,44 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   )}
                 </button>
               </div>
+
+              {/* 本地诊断日志（低频入口，按需脱敏查看或导出） */}
+              <div className="pt-3.5 border-t border-slate-100 dark:border-tg-border flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="font-semibold text-slate-900 dark:text-tg-text text-sm">
+                    {tr('本地诊断日志', 'Local Diagnostic Logs')}
+                  </div>
+                  <div className="text-[11px] text-slate-500 dark:text-tg-muted mt-0.5">
+                    {tr(
+                      '纯本地记录，仅在你主动查看或反馈时脱敏展示，绝不自动上传',
+                      'Stored locally only, sanitized on demand, never uploaded automatically'
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setDiagModalOpen(true)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-tg-border-strong bg-white hover:bg-slate-50 dark:bg-tg-elevated dark:hover:bg-tg-hover text-slate-700 dark:text-tg-text font-medium text-[11px] cursor-pointer mh-pressable"
+                  >
+                    <span>{tr('查看日志', 'View Logs')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={diagExporting}
+                    onClick={() => void handleExportDiagnostics()}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-tg-border-strong bg-white hover:bg-slate-50 dark:bg-tg-elevated dark:hover:bg-tg-hover text-slate-700 dark:text-tg-text font-medium text-[11px] cursor-pointer disabled:opacity-50 disabled:cursor-default mh-pressable"
+                  >
+                    {diagExporting ? (
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                    ) : (
+                      <Download className="w-3 h-3" />
+                    )}
+                    <span>{tr('导出', 'Export')}</span>
+                  </button>
+                </div>
+              </div>
             </div>
 
             <div
@@ -633,9 +743,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 lanUrls={serverMeta.lanUrls}
                 barkMasked={maskedSecrets.bark}
                 tgMasked={maskedSecrets.tg}
+                ntfyMasked={maskedSecrets.ntfy}
+                webhookMasked={maskedSecrets.webhook}
                 serviceStatus={serviceStatus}
                 onPatchSettings={handlePatchSettings}
-                onReplaceSettings={setSettings}
+                onReplaceSettings={handleReplaceSettings}
                 onLanUrlsChange={(urls) =>
                   setServerMeta((prev) => ({ ...prev, lanUrls: urls }))
                 }
@@ -748,6 +860,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         open={updateModalOpen}
         initialVersionInfo={systemVersion}
         onClose={() => setUpdateModalOpen(false)}
+      />
+      <DiagnosticLogModal
+        open={diagModalOpen}
+        mode="viewer"
+        onClose={() => setDiagModalOpen(false)}
       />
     </div>
   );

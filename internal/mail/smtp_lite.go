@@ -13,6 +13,18 @@ import (
 
 type sentAppendOp struct{}
 
+type outboxWorker struct{}
+
+func newOutboxWorker(_ *Manager) *outboxWorker {
+	return nil
+}
+
+func (*outboxWorker) Stop() {}
+
+func (m *Manager) resetAndStartOutboxWorker() error {
+	return nil
+}
+
 func (w *AccountWorker) hasPendingSentAppends() bool {
 	return false
 }
@@ -27,7 +39,7 @@ func (w *AccountWorker) flushSentAppendOps(
 	return nil, sentMailbox, nil
 }
 
-// OutgoingAttachment 保持结构体类型兼容（纯收件版不编译 SMTP 发信实现）
+// OutgoingAttachment 保持结构体类型兼容（纯收件版不编译 SMTP/Graph 发信实现）
 type OutgoingAttachment struct {
 	Filename    string `json:"filename"`
 	ContentType string `json:"content_type"`
@@ -37,6 +49,10 @@ type OutgoingAttachment struct {
 // SendMailInput 保持结构体类型兼容
 type SendMailInput struct {
 	AccountID        int64                `json:"account_id"`
+	IdentityID       int64                `json:"identity_id,omitempty"`
+	FromEmail        string               `json:"from_email,omitempty"`
+	FromName         string               `json:"from_name,omitempty"`
+	ReplyTo          string               `json:"reply_to,omitempty"`
 	To               string               `json:"to"`
 	Cc               string               `json:"cc"`
 	Bcc              string               `json:"bcc"`
@@ -44,10 +60,11 @@ type SendMailInput struct {
 	TextBody         string               `json:"text_body"`
 	ReplyToMsgID     int64                `json:"reply_to_msg_id"`
 	ForwardFromMsgID int64                `json:"forward_from_msg_id"`
+	ExcludeSelf      bool                 `json:"exclude_self,omitempty"`
 	Attachments      []OutgoingAttachment `json:"attachments"`
 }
 
-// SendMail 在 Lite 纯收件版中物理禁用 SMTP 发信能力
+// SendMail 在 Lite 纯收件版中物理禁用 SMTP/Graph 发信能力
 func (m *Manager) SendMail(_ context.Context, _ SendMailInput) (*store.MessageSummary, error) {
-	return nil, errors.New("当前运行的是 Lite 纯收件版，已物理移除 SMTP 发信模块")
+	return nil, errors.New("当前运行的是 Lite 纯收件版，已物理移除发信模块")
 }

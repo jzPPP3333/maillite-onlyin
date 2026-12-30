@@ -1,15 +1,26 @@
-import React, { startTransition, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, {
+  startTransition,
+  Suspense,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { RotateCcw, X } from 'lucide-react';
 import {
-  api, type Account, type ArchivedSummary, type Attachment, type ChannelThread,
-  type ChatBubbleMessage, type MessageSummary, type OTPBotSummary,
-  type OverviewCounts, type ProviderPreset, type SenderThread,
+  api, ApiRequestError, copyText, type Account, type ArchivedSummary, type Attachment, type ChannelThread,
+  type ChatBubbleMessage, type MailFilter, type MessageSummary, type OutboxItemSummary, type OTPBotSummary,
+  type OverviewCounts, type ProviderPreset, type SavedSearch, type SenderThread,
   type TGCategoryCounts, type TGCustomFolder, type TGCustomFolderInput,
   type TGListGroupSortMode, type TGPrefAction, type TGSceneKey,
 } from '../api/client';
 import { AccountModal } from '../components/AccountModal';
 import { PaneResizeHandle } from '../components/PaneResizeHandle';
 import { SettingsModal } from '../components/SettingsModal';
+import { ShareLinksModal } from '../components/ShareLinksModal';
+import { ShortcutsModal } from '../components/ShortcutsModal';
 import { UpdateModal } from '../components/UpdateModal';
 import { WallpaperStage } from '../components/WallpaperStage';
 import { IS_LITE_EDITION } from '../edition';
@@ -31,7 +42,14 @@ import {
   useWakeAutoSync,
 } from '../hooks/useMailboxSSE';
 import { useI18n } from '../i18n';
-import { onHostNavigate } from '../platform/bridge';
+import {
+  MEMORY_RELEASED_EVENT,
+  registerMemoryReleaser,
+  setRenderScope,
+  type MemoryReleaseStats,
+} from '../utils/renderMemory';
+import { onHostNavigate, syncHostDraftState, syncHostRoute } from '../platform/bridge';
+import { buildTGResumeRoute, nextTelegramResumeURL } from '../utils/resumeRoute';
 import { useTheme } from '../theme';
 import {
   computeSilentRefreshLimit,
@@ -62,6 +80,23 @@ import {
   type UnreadBannerSnapshot,
 } from './TelegramBubbleStream';
 type ComposeMode = 'compose' | 'reply' | 'reply_all' | 'forward';
+interface ComposeUndoSnapshot {
+  mode: ComposeMode;
+  accountId: number;
+  identityId: number;
+  fromEmail: string;
+  fromName: string;
+  replyTo: string;
+  to: string;
+  cc: string;
+  bcc: string;
+  subject: string;
+  body: string;
+  files: File[];
+  replyToMsgId?: number;
+  forwardFromMsgId?: number;
+  forwardedAttachmentsHint?: Attachment[];
+}
 import type { OTPBotSubFilter } from './stream/TelegramBotComposer';
 import {
   TelegramChatList, type ActiveChatTarget, type TGFolderFilter, type TGViewMode,
@@ -73,6 +108,7 @@ import { TelegramHTMLModal } from './TelegramHTMLModal';
 import { TelegramTriageModal, type TriageExecutionResult } from './TelegramTriageModal';
 import { resolveThreadScene } from './chatlist/TelegramChatRows';
 import { shouldHideFeedbackBotForOfficialSelf } from '../utils/officialFeedback';
+import { pickBestOTPMessageForShortcut } from '../utils/mailShortcuts';
 import { TG_SCENE_ORDER, computeConversationKey } from './tgUtils';
 import {
   doesMessageMatchActiveRoom, getChatIdentity, parseInitialChatFromLocation,
@@ -81,10 +117,14 @@ import {
 } from './useTelegramShortcuts';
 import {
   buildTGStreamKey,
-  createTGStreamSnapshotCache,
   shouldInvalidateStreamKeyForIncomingMessage,
   type SnapBottomRequest,
 } from '../utils/tgScrollState';
+import {
+  createByteBudgetedTGStreamCache,
+  parseHostVisibilityEvent,
+  reportHostDraftState,
+} from '../utils/byteBudgetLru';
 import {
   collectThreadAccountIds,
   resolveInitialTGViewMode,
@@ -159,6 +199,8 @@ export const TelegramApp: React.FC<{ onNavigateClassic: () => void }> = ({ onNav
   );
 
   const initialRoute = useMemo(() => parseInitialChatFromLocation(), []);
+  // 地址栏同步会把一次性 message_id 参数替换成当前会话路由，挂载前先记下待定位邮件
+  const initialFocusTarget = useMemo(() => peekFocusMessageFromLocation(), []);
   const [viewMode, setViewModePersisted] = usePersistedState<TGViewMode>(
     'mh_tg_view_mode',
     (raw) =>
@@ -400,10 +442,20 @@ export const TelegramApp: React.FC<{ onNavigateClassic: () => void }> = ({ onNav
   const [totalChatMessages, setTotalChatMessages] = useState(0);
   const [loadedStreamKey, setLoadedStreamKey] = useState<string>('');
   const loadedStreamKeyRef = useRef<string>('');
-  loadedStreamKeyRef.current = loadedStreamKey;
+  const lastRenderedLoadedStreamKeyRef = useRef(loadedStreamKey);
+  if (lastRenderedLoadedStreamKeyRef.current !== loadedStreamKey) {
+    lastRenderedLoadedStreamKeyRef.current = loadedStreamKey;
+    loadedStreamKeyRef.current = loadedStreamKey;
+  }
+  const targetStreamKeyRef = useRef<string>('');
   const isLiveStreamSyncedRef = useRef(false);
   const [snapBottomRequest, setSnapBottomRequest] = useState<SnapBottomRequest | null>(null);
-  const streamCacheRef = useRef(createTGStreamSnapshotCache<ChatBubbleMessage>(48));
+  const streamCacheRef = useRef(
+    createByteBudgetedTGStreamCache<ChatBubbleMessage>({
+      maxEntries: 16,
+      maxBytes: 10 * 1024 * 1024,
+    })
+  );
   const prefetchInFlightRef = useRef<Set<string>>(new Set());
   const [unreadBanner, setUnreadBanner] = useState<UnreadBannerSnapshot | null>(null);
   const [loadingChat, setLoadingChat] = useState(false);
@@ -415,6 +467,7 @@ export const TelegramApp: React.FC<{ onNavigateClassic: () => void }> = ({ onNav
 
   const [htmlModalMessage, setHtmlModalMessage] = useState<ChatBubbleMessage | null>(null);
   const [composeOpen, setComposeOpen] = useState(false);
+  const [composeDirty, setComposeDirty] = useState(false);
   const [composeChunkMounted, setComposeChunkMounted] = useState(false);
   if (composeOpen && !composeChunkMounted) {
     setComposeChunkMounted(true);
@@ -436,6 +489,204 @@ export const TelegramApp: React.FC<{ onNavigateClassic: () => void }> = ({ onNav
     useState<import('../utils/officialFeedback').FeedbackVersionSelection | null>(
       null
     );
+  const [composeDefaultIdentityId, setComposeDefaultIdentityId] = useState<number | undefined>(undefined);
+  const [composeDefaultFromEmail, setComposeDefaultFromEmail] = useState<string | undefined>(undefined);
+  const [composeDefaultFromName, setComposeDefaultFromName] = useState<string | undefined>(undefined);
+  const [composeDefaultReplyTo, setComposeDefaultReplyTo] = useState<string | undefined>(undefined);
+  const [composeRestoredUndoSnapshot, setComposeRestoredUndoSnapshot] =
+    useState<ComposeUndoSnapshot | null>(null);
+
+  // 写信弹窗打开期间监听输入/变更事件，识别未保存草稿；关闭后立即复位
+  useEffect(() => {
+    if (!composeOpen) {
+      setComposeDirty(false);
+      return;
+    }
+    const markComposeDirty = () => setComposeDirty(true);
+    document.addEventListener('input', markComposeDirty, true);
+    document.addEventListener('change', markComposeDirty, true);
+    return () => {
+      document.removeEventListener('input', markComposeDirty, true);
+      document.removeEventListener('change', markComposeDirty, true);
+    };
+  }, [composeOpen]);
+
+  const hasInitialComposeDraft = Boolean(
+    composeMode !== 'compose' ||
+      composeInitialBody.trim() ||
+      composeInitialSubject.trim() ||
+      composeInitialCc.trim() ||
+      composeDefaultTo.trim() ||
+      composeInitialFiles.length > 0 ||
+      composeReplyToMsgId ||
+      composeForwardFromMsgId ||
+      (composeForwardedAttachmentsHint &&
+        composeForwardedAttachmentsHint.length > 0) ||
+      composeRestoredUndoSnapshot?.body?.trim() ||
+      composeRestoredUndoSnapshot?.subject?.trim() ||
+      composeRestoredUndoSnapshot?.to?.trim() ||
+      composeRestoredUndoSnapshot?.cc?.trim() ||
+      composeRestoredUndoSnapshot?.bcc?.trim() ||
+      (composeRestoredUndoSnapshot?.files &&
+        composeRestoredUndoSnapshot.files.length > 0)
+  );
+  const hasUnsavedComposeDraft = Boolean(
+    composeOpen && (composeDirty || hasInitialComposeDraft)
+  );
+
+  // 宿主路由同步带当前会话参数（sender / channel / chat），关窗卸载或休眠后重开能恢复同一聊天
+  const tgResumeRoute = useMemo(() => buildTGResumeRoute(activeChat), [activeChat]);
+
+  useEffect(() => {
+    syncHostRoute(tgResumeRoute);
+    if (typeof window === 'undefined') return;
+    // 地址栏同步为当前会话路由：切换会话后按 Cmd+R 重新加载不会回跳到初始 URL 里的旧会话
+    const nextURL = nextTelegramResumeURL(
+      window.location.pathname,
+      window.location.search,
+      tgResumeRoute
+    );
+    if (nextURL) {
+      window.history.replaceState(window.history.state, '', nextURL);
+    }
+  }, [tgResumeRoute]);
+
+  // 草稿防误休眠上报：挂载及草稿状态变化时同步
+  useEffect(() => {
+    syncHostDraftState(hasUnsavedComposeDraft);
+    reportHostDraftState({
+      hasUnsavedDraft: hasUnsavedComposeDraft,
+      route: '/tg',
+    });
+  }, [hasUnsavedComposeDraft]);
+
+  useEffect(() => {
+    return () => {
+      syncHostDraftState(false);
+      reportHostDraftState({ hasUnsavedDraft: false, route: '/tg' });
+    };
+  }, []);
+
+  // 切后台/宿主不可见 60s 后裁剪大正文会话快照缓存，仅保留当前会话
+  useEffect(() => {
+    let pruneTimer: ReturnType<typeof setTimeout> | null = null;
+    const clearPruneTimer = () => {
+      if (pruneTimer !== null) {
+        clearTimeout(pruneTimer);
+        pruneTimer = null;
+      }
+    };
+    const pruneCaches = () => {
+      pruneTimer = null;
+      streamCacheRef.current.pruneExcept(
+        loadedStreamKeyRef.current || targetStreamKeyRef.current
+      );
+    };
+    const handleHiddenChange = (hidden: boolean) => {
+      if (!hidden) {
+        clearPruneTimer();
+        return;
+      }
+      if (pruneTimer !== null) return;
+      pruneTimer = setTimeout(pruneCaches, 60_000);
+    };
+    const onVisibilityChange = () => {
+      handleHiddenChange(
+        document.visibilityState === 'hidden' || document.hidden === true
+      );
+    };
+    const onHostVisibility = (ev: Event) => {
+      const visible = parseHostVisibilityEvent(ev);
+      if (visible === null) return;
+      handleHiddenChange(!visible);
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('maillite:host-visibility', onHostVisibility);
+    if (
+      typeof document !== 'undefined' &&
+      (document.visibilityState === 'hidden' || document.hidden === true)
+    ) {
+      handleHiddenChange(true);
+    }
+    return () => {
+      clearPruneTimer();
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('maillite:host-visibility', onHostVisibility);
+    };
+  }, []);
+
+  // 会话切换即释放上一会话的已渲染正文与快照缓存，不再等 60s 后台裁剪：
+  // 每份 HTML 正文都会留下一份解析文档与监听器，跨会话累积是内存上涨的主要来源。
+  const renderScopeKey = useMemo(
+    () =>
+      'tg:' +
+      (messagesChatIdentity ||
+        (activeChat ? getChatIdentity(activeChat) : '') ||
+        'idle'),
+    [messagesChatIdentity, activeChat]
+  );
+
+  useLayoutEffect(() => {
+    setRenderScope(renderScopeKey);
+    streamCacheRef.current.pruneExcept(
+      loadedStreamKeyRef.current || targetStreamKeyRef.current || null
+    );
+  }, [renderScopeKey]);
+
+  // 宿主「释放内存」时同步裁剪会话快照缓存
+  useEffect(() => {
+    return registerMemoryReleaser(() =>
+      streamCacheRef.current.pruneExcept(
+        loadedStreamKeyRef.current || targetStreamKeyRef.current || null
+      )
+    );
+  }, []);
+
+  const [outboxToast, setOutboxToast] = useState<{
+    id: number;
+    message: string;
+    snapshot: ComposeUndoSnapshot | null;
+  } | null>(null);
+  const retainedOutboxToast = useRetainedValue(outboxToast);
+  const outboxToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const outboxToastIdRef = useRef<number | null>(null);
+
+  const clearOutboxToastTimer = useCallback(() => {
+    if (outboxToastTimerRef.current) {
+      clearTimeout(outboxToastTimerRef.current);
+      outboxToastTimerRef.current = null;
+    }
+  }, []);
+
+  const showOutboxToast = useCallback(
+    (
+      id: number,
+      message: string,
+      snapshot: ComposeUndoSnapshot | null,
+      durationMs = 6000
+    ) => {
+      clearOutboxToastTimer();
+      outboxToastIdRef.current = id;
+      setOutboxToast({ id, message, snapshot });
+      outboxToastTimerRef.current = setTimeout(() => {
+        outboxToastTimerRef.current = null;
+        if (outboxToastIdRef.current === id) outboxToastIdRef.current = null;
+        setOutboxToast((prev) => (prev && prev.id === id ? null : prev));
+      }, durationMs);
+    },
+    [clearOutboxToastTimer]
+  );
+
+  const dismissOutboxToastById = useCallback(
+    (id: number) => {
+      // 只清理与当前展示一致的撤销胶囊：连续发信时上一封邮件的 SSE 到达不得误清下一封邮件的消失定时器
+      if (outboxToastIdRef.current !== id) return;
+      outboxToastIdRef.current = null;
+      clearOutboxToastTimer();
+      setOutboxToast((prev) => (prev && prev.id === id ? null : prev));
+    },
+    [clearOutboxToastTimer]
+  );
 
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [triageOpen, setTriageOpen] = useState(false);
@@ -478,14 +729,39 @@ export const TelegramApp: React.FC<{ onNavigateClassic: () => void }> = ({ onNav
   useEffect(() => {
     return () => {
       if (quickToastTimerRef.current) clearTimeout(quickToastTimerRef.current);
+      if (outboxToastTimerRef.current) clearTimeout(outboxToastTimerRef.current);
     };
   }, []);
+
+  useEffect(() => {
+    const onReleased = (ev: Event) => {
+      const detail = (ev as CustomEvent<MemoryReleaseStats>).detail;
+      const bodies =
+        detail && typeof detail.releasedBodies === 'number' ? detail.releasedBodies : 0;
+      showQuickToast(
+        bodies > 0
+          ? tr(
+              '已释放内存：' + bodies + ' 处正文已回收',
+              'Memory released: ' + bodies + ' bodies reclaimed'
+            )
+          : tr('已释放内存', 'Memory released'),
+        2200
+      );
+    };
+    window.addEventListener(MEMORY_RELEASED_EVENT, onReleased);
+    return () => window.removeEventListener(MEMORY_RELEASED_EVENT, onReleased);
+  }, [showQuickToast, tr]);
+
 
   const [accountModalOpen, setAccountModalOpen] = useState(false);
   const [accountModalTab, setAccountModalTab] = useState<'single' | 'batch' | 'backup'>('single');
   const [editingAccount, setEditingAccount] = useState<Account | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [shareLinksOpen, setShareLinksOpen] = useState(false);
+  const [shareLinksAccountId, setShareLinksAccountId] = useState<number | null>(null);
+  const [savedSearches, setSavedSearches] = useState<SavedSearch[]>([]);
   const [focusAliasNonce, setFocusAliasNonce] = useState(0);
   const [sseConnected, setSseConnected] = useState(false);
   const [focusedMessageTarget, setFocusedMessageTarget] = useState<FocusedMessageTarget | null>(null);
@@ -495,6 +771,23 @@ export const TelegramApp: React.FC<{ onNavigateClassic: () => void }> = ({ onNav
   useEffect(() => {
     return () => {
       if (historyRefreshTimerRef.current) clearTimeout(historyRefreshTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .listSavedSearches()
+      .then((items) => {
+        if (!cancelled) {
+          setSavedSearches(Array.isArray(items) ? items : []);
+        }
+      })
+      .catch(() => {
+        // 已保存搜索加载失败不阻塞主界面
+      });
+    return () => {
+      cancelled = true;
     };
   }, []);
 
@@ -763,9 +1056,17 @@ export const TelegramApp: React.FC<{ onNavigateClassic: () => void }> = ({ onNav
 
   const chatReqSeqRef = useRef(0);
   const messagesDescRef = useRef(messagesDesc);
-  messagesDescRef.current = messagesDesc;
+  const lastRenderedMessagesDescRef = useRef(messagesDesc);
+  if (lastRenderedMessagesDescRef.current !== messagesDesc) {
+    lastRenderedMessagesDescRef.current = messagesDesc;
+    messagesDescRef.current = messagesDesc;
+  }
   const messagesChatIdentityRef = useRef(messagesChatIdentity);
-  messagesChatIdentityRef.current = messagesChatIdentity;
+  const lastRenderedChatIdentityRef = useRef(messagesChatIdentity);
+  if (lastRenderedChatIdentityRef.current !== messagesChatIdentity) {
+    lastRenderedChatIdentityRef.current = messagesChatIdentity;
+    messagesChatIdentityRef.current = messagesChatIdentity;
+  }
   const loadThreadsRef = useRef(loadThreads);
   loadThreadsRef.current = loadThreads;
 
@@ -820,11 +1121,30 @@ export const TelegramApp: React.FC<{ onNavigateClassic: () => void }> = ({ onNav
       }
 
       const seq = ++chatReqSeqRef.current;
+      const pendingFocusConflict =
+        pendingFocusBubbleRef.current?.chatKey === targetIdentity;
+      const cached =
+        resetOffset && !silent && !pendingFocusConflict
+          ? streamCacheRef.current.get(reqStreamKey)
+          : undefined;
+      const effectiveSilent = silent || Boolean(cached);
+
       if (resetOffset) {
         loadingOlderRef.current = false;
         setLoadingOlder(false);
         setLoadOlderFailed(false);
-        if (!silent) {
+        if (cached) {
+          messagesChatIdentityRef.current = targetIdentity;
+          messagesDescRef.current = cached.items;
+          loadedStreamKeyRef.current = reqStreamKey;
+          setMessagesChatIdentity(targetIdentity);
+          setTotalChatMessages(cached.total);
+          setMessagesDesc(cached.items);
+          setLoadedStreamKey(reqStreamKey);
+          chatNextOffsetRef.current = cached.items.length;
+          setChatOlderExhausted(cached.items.length >= cached.total);
+          setLoadingChat(false);
+        } else if (!effectiveSilent) {
           setLoadingChat(true);
           setChatOlderExhausted(false);
           chatNextOffsetRef.current = 0;
@@ -837,13 +1157,16 @@ export const TelegramApp: React.FC<{ onNavigateClassic: () => void }> = ({ onNav
 
       try {
         const isSameStreamSilent =
-          resetOffset && silent && loadedStreamKeyRef.current === reqStreamKey;
+          resetOffset &&
+          effectiveSilent &&
+          (Boolean(cached) || loadedStreamKeyRef.current === reqStreamKey);
         const offset = resetOffset
           ? 0
           : Math.max(chatNextOffsetRef.current, currentLen);
+        const silentBaseCount = messagesDescRef.current.length;
         const requestLimit = isSameStreamSilent
           ? computeSilentRefreshLimit(
-              messagesDescRef.current.length,
+              silentBaseCount,
               CHAT_PAGE_SIZE,
               MAX_CHAT_SILENT_REFRESH_LIMIT
             )
@@ -991,7 +1314,7 @@ export const TelegramApp: React.FC<{ onNavigateClassic: () => void }> = ({ onNav
         if (seq === chatReqSeqRef.current) {
           if (!resetOffset) {
             setLoadOlderFailed(true);
-          } else if (!silent) {
+          } else if (!effectiveSilent) {
             setMessagesChatIdentity(targetIdentity);
             setMessagesDesc([]);
             setTotalChatMessages(0);
@@ -1203,10 +1526,93 @@ export const TelegramApp: React.FC<{ onNavigateClassic: () => void }> = ({ onNav
       setComposeForwardFromMsgId(options?.forwardFromMsgId);
       setComposeForwardedAttachmentsHint(options?.forwardedAttachmentsHint);
       setComposeInitialFeedbackVersion(options?.feedbackVersion ?? null);
+      setComposeDefaultIdentityId(options?.defaultIdentityId);
+      setComposeDefaultFromEmail(options?.defaultFromEmail);
+      setComposeDefaultFromName(options?.defaultFromName);
+      setComposeDefaultReplyTo(options?.defaultReplyTo);
       setComposeOpen(true);
     },
     [activeChat, accountScopeId, roomAccountScopeId]
   );
+
+  const openComposeFromUndoSnapshot = useCallback((snap: ComposeUndoSnapshot) => {
+    setComposeMode(snap.mode);
+    setComposeDefaultTo(snap.to);
+    setComposeDefaultAccountId(snap.accountId);
+    setComposeInitialCc(snap.cc);
+    setComposeInitialSubject(snap.subject);
+    setComposeFallbackSubject('');
+    setComposeInitialBody(snap.body);
+    setComposeInitialFiles([]);
+    setComposeReplyToMsgId(snap.replyToMsgId);
+    setComposeForwardFromMsgId(snap.forwardFromMsgId);
+    setComposeForwardedAttachmentsHint(snap.forwardedAttachmentsHint);
+    setComposeInitialFeedbackVersion(null);
+    setComposeDefaultIdentityId(snap.identityId > 0 ? snap.identityId : undefined);
+    setComposeDefaultFromEmail(snap.fromEmail || undefined);
+    setComposeDefaultFromName(snap.fromName || undefined);
+    setComposeDefaultReplyTo(snap.replyTo || undefined);
+    setComposeRestoredUndoSnapshot(snap);
+    setComposeOpen(true);
+  }, []);
+
+  const handleOutboxQueued = useCallback(
+    (queued: OutboxItemSummary, snapshot: ComposeUndoSnapshot) => {
+      const deliverMs = new Date(queued.deliver_at).getTime();
+      const isScheduled = Number.isFinite(deliverMs) && deliverMs - Date.now() > 15000;
+      if (isScheduled) {
+        const d = new Date(deliverMs);
+        const hh = String(d.getHours()).padStart(2, '0');
+        const mm = String(d.getMinutes()).padStart(2, '0');
+        showOutboxToast(
+          queued.id,
+          tr(`已设于 ${hh}:${mm} 定时发出`, `Scheduled for ${hh}:${mm}`),
+          snapshot,
+          8000
+        );
+      } else {
+        showOutboxToast(
+          queued.id,
+          tr('邮件正在发送（5 秒内可撤回）', 'Sending email (undo within 5s)'),
+          snapshot,
+          5500
+        );
+      }
+    },
+    [showOutboxToast, tr]
+  );
+
+  const handleOutboxUndo = useStableCallback(async () => {
+    if (!outboxToast) return;
+    const cur = outboxToast;
+    dismissOutboxToastById(cur.id);
+    try {
+      await api.cancelOutbox(cur.id);
+      if (cur.snapshot) {
+        openComposeFromUndoSnapshot(cur.snapshot);
+      } else {
+        showQuickToast(tr('已撤回发送', 'Send canceled'));
+      }
+    } catch (err: unknown) {
+      if (err instanceof ApiRequestError && err.status === 409) {
+        showQuickToast(tr('邮件已投递，无法撤回', 'Email already sent; cannot undo'), 4200);
+      } else {
+        showQuickToast(
+          err instanceof Error
+            ? err.message
+            : tr('撤回发送失败', 'Failed to cancel send'),
+          4200
+        );
+      }
+      streamCacheRef.current.clear();
+      loadOverview();
+      const curRuntime = runtimeRef.current;
+      curRuntime.loadThreads(true);
+      if (curRuntime.activeChat && !curRuntime.debouncedChatSearch) {
+        curRuntime.loadChatMessages(curRuntime.activeChat, true, 0, true).catch(() => null);
+      }
+    }
+  });
 
   const senderNavTargets = useMemo<ActiveChatTarget[]>(() => {
     const toSenderTarget = (s: SenderThread): ActiveChatTarget => ({
@@ -1398,18 +1804,155 @@ export const TelegramApp: React.FC<{ onNavigateClassic: () => void }> = ({ onNav
     otpBotPinned,
   ]);
 
+  const handleCopyOTPForShortcut = useStableCallback(async () => {
+    const roomPicked = pickBestOTPMessageForShortcut(
+      htmlModalMessage,
+      null,
+      messagesDescRef.current
+    );
+    let code = roomPicked?.otp_code?.trim() || otpBot.last_otp_code?.trim() || '';
+    if (!code) {
+      try {
+        const scoped = await api.listMessages({
+          account_id: accountScopeId > 0 ? accountScopeId : undefined,
+          filter: 'otp',
+          limit: 1,
+        });
+        code = scoped.items?.[0]?.otp_code?.trim() || '';
+        if (!code && accountScopeId > 0) {
+          const globalRes = await api.listMessages({
+            filter: 'otp',
+            limit: 1,
+          });
+          code = globalRes.items?.[0]?.otp_code?.trim() || '';
+        }
+      } catch {
+        // ignore
+      }
+    }
+    if (!code) {
+      showQuickToast(
+        tr('当前没有可复制的验证码', 'No verification code available'),
+        2200
+      );
+      return;
+    }
+    const copied = await copyText(code);
+    showQuickToast(
+      copied
+        ? tr(`已一键复制验证码 ${code}`, `Copied OTP ${code}`)
+        : tr('复制验证码失败', 'Failed to copy verification code'),
+      2200
+    );
+  });
+
+  const handleOpenShareLinksModal = useCallback(
+    (acc?: Account | null) => {
+      const preferredId =
+        acc?.id ??
+        (accountScopeId > 0
+          ? accounts.find((a) => a.id === accountScopeId)?.id ?? null
+          : null);
+      setShareLinksAccountId(preferredId);
+      setShareLinksOpen(true);
+    },
+    [accountScopeId, accounts]
+  );
+
+  const handleApplySavedSearch = useStableCallback((item: SavedSearch) => {
+    if (viewMode !== 'sender') {
+      setViewModePersisted('sender');
+    }
+    setViewingArchived(false);
+    const allowedFolders: ReadonlyArray<TGFolderFilter> = [
+      'all',
+      'unread',
+      'otp',
+      'starred',
+      'spam',
+    ];
+    const nextFolder: TGFolderFilter = allowedFolders.includes(
+      item.filter as TGFolderFilter
+    )
+      ? (item.filter as TGFolderFilter)
+      : 'all';
+    setFolder(nextFolder);
+    if (item.account_id > 0 && accounts.some((a) => a.id === item.account_id)) {
+      setAccountScopeId(item.account_id);
+    } else if (item.account_id === 0) {
+      setAccountScopeId(0);
+    }
+    setSearchInput(item.query);
+    setMobileInRoom(false);
+  });
+
+  const handleSaveSearchInTG = useStableCallback(async (rawQuery: string) => {
+    const trimmed = rawQuery.trim();
+    if (!trimmed) {
+      showQuickToast(tr('请先输入搜索关键词', 'Enter a search query first'));
+      return;
+    }
+    try {
+      const filterForSave: MailFilter =
+        folder === 'unread' ||
+        folder === 'otp' ||
+        folder === 'starred' ||
+        folder === 'spam'
+          ? folder
+          : 'all';
+      await api.createSavedSearch({
+        name: trimmed.slice(0, 64),
+        query: trimmed,
+        account_id: viewMode === 'sender' ? accountScopeId : 0,
+        filter: filterForSave,
+      });
+      const refreshed = await api.listSavedSearches().catch(() => null);
+      if (refreshed) {
+        setSavedSearches(Array.isArray(refreshed) ? refreshed : []);
+      }
+      showQuickToast(tr('已保存搜索条件', 'Search saved'));
+      setPaletteOpen(false);
+    } catch (err) {
+      showQuickToast(
+        err instanceof Error
+          ? err.message
+          : tr('保存搜索条件失败', 'Failed to save search')
+      );
+    }
+  });
+
+  const handleDeleteSavedSearchInTG = useStableCallback(
+    async (item: SavedSearch) => {
+      try {
+        await api.deleteSavedSearch(item.id);
+        setSavedSearches((prev) => prev.filter((s) => s.id !== item.id));
+        showQuickToast(
+          tr(`已删除搜索「${item.name}」`, `Deleted search "${item.name}"`)
+        );
+      } catch (err) {
+        showQuickToast(
+          err instanceof Error
+            ? err.message
+            : tr('删除已保存搜索失败', 'Failed to delete saved search')
+        );
+      }
+    }
+  );
+
   const { handleOpenHTMLModal, handleCloseHTMLModal, handleBackMobileRoom } = useTelegramShortcuts({
     viewMode, senders, senderNavTargets, channels, activeChat, paletteOpen, triageOpen,
     htmlModalMessage, composeOpen, accountModalOpen, settingsOpen,
-    folderModalOpen, chatSearchInput, inspectorOpen, sidebarCollapsed,
-    setPaletteOpen, setTriageOpen, setHtmlModalMessage, setComposeOpen,
+    folderModalOpen, shortcutsOpen, shareLinksOpen,
+    chatSearchInput, inspectorOpen, sidebarCollapsed,
+    setPaletteOpen, setTriageOpen, setShortcutsOpen, setShareLinksOpen, setHtmlModalMessage, setComposeOpen,
     setChatSearchInput, setInspectorOpen, setSidebarCollapsed, setActiveChat,
     setMobileInRoom, onSelectChat: handleSelectChat,
     onOpenCompose: !IS_LITE_EDITION ? () => handleOpenComposeModal('', undefined) : undefined,
+    onCopyOTPShortcut: handleCopyOTPForShortcut,
   });
 
-  const runtimeRef = useRef({ activeChat, roomAccountScopeId, debouncedChatSearch, loadThreads, loadChatMessages });
-  runtimeRef.current = { activeChat, roomAccountScopeId, debouncedChatSearch, loadThreads, loadChatMessages };
+  const runtimeRef = useRef({ activeChat, roomAccountScopeId, debouncedChatSearch, loadThreads, loadChatMessages, accounts, accountScopeId, activeFolderId });
+  runtimeRef.current = { activeChat, roomAccountScopeId, debouncedChatSearch, loadThreads, loadChatMessages, accounts, accountScopeId, activeFolderId };
 
   useMailboxSSE({
     onConnectionChange: setSseConnected,
@@ -1463,7 +2006,49 @@ export const TelegramApp: React.FC<{ onNavigateClassic: () => void }> = ({ onNav
         }, 2500);
       }
     },
+    onOutboxUpdated: (payload) => {
+      if (payload.status === 'sent') {
+        dismissOutboxToastById(payload.id);
+        streamCacheRef.current.clear();
+        loadOverview();
+        const cur = runtimeRef.current;
+        cur.loadThreads(true);
+        if (cur.activeChat && !cur.debouncedChatSearch) {
+          cur.loadChatMessages(cur.activeChat, true, 0, true).catch(() => null);
+        }
+        showQuickToast(tr('邮件已发送', 'Email sent'), 3200);
+      } else if (payload.status === 'failed') {
+        dismissOutboxToastById(payload.id);
+        const reason = payload.error || payload.last_error || '';
+        showQuickToast(
+          reason
+            ? tr(`邮件发送失败：${reason}`, `Failed to send email: ${reason}`)
+            : tr('邮件发送失败', 'Failed to send email'),
+          5000
+        );
+        streamCacheRef.current.clear();
+        loadOverview();
+        runtimeRef.current.loadThreads(true);
+      } else if (payload.status === 'canceled') {
+        dismissOutboxToastById(payload.id);
+      }
+    },
     onNewMessage: (incoming) => {
+      const cur = runtimeRef.current;
+      const excludedFromUnified =
+        incoming.exclude_from_unified === true ||
+        cur.accounts.some(
+          (a) => a.id === incoming.account_id && a.exclude_from_unified === true
+        );
+      const explicitChannelAccount =
+        cur.activeChat?.kind === 'channel' &&
+        cur.activeChat.accountId === incoming.account_id;
+      const inGlobalUnified =
+        cur.accountScopeId <= 0 && cur.activeFolderId <= 0;
+      if (inGlobalUnified && excludedFromUnified && !explicitChannelAccount) {
+        // 全局统一视图排除保护：跳过瞬时插入与统一列表重刷
+        return;
+      }
       const incomingConvKey = computeConversationKey(
         incoming.direction,
         incoming.from_address,
@@ -1478,7 +2063,6 @@ export const TelegramApp: React.FC<{ onNavigateClassic: () => void }> = ({ onNav
           hasOtpCode: Boolean(incoming.otp_code),
         })
       );
-      const cur = runtimeRef.current;
       cur.loadThreads(true);
       const target = cur.activeChat;
       if (!target || cur.debouncedChatSearch) return;
@@ -1534,6 +2118,8 @@ export const TelegramApp: React.FC<{ onNavigateClassic: () => void }> = ({ onNav
       setTriageOpen(false);
       setFolderModalOpen(false);
       setAccountModalOpen(false);
+      setShortcutsOpen(false);
+      setShareLinksOpen(false);
       setHtmlModalMessage(null);
 
       let msgId = typeof target === 'number' ? target : 0;
@@ -1650,9 +2236,8 @@ export const TelegramApp: React.FC<{ onNavigateClassic: () => void }> = ({ onNav
   focusMessageByIdRef.current = focusMessageById;
 
   useEffect(() => {
-    const initialTarget = peekFocusMessageFromLocation();
-    if (initialTarget !== null) {
-      focusMessageByIdRef.current(initialTarget);
+    if (initialFocusTarget !== null) {
+      focusMessageByIdRef.current(initialFocusTarget);
     }
     const onPopState = () => {
       const popTarget = peekFocusMessageFromLocation();
@@ -2196,6 +2781,10 @@ export const TelegramApp: React.FC<{ onNavigateClassic: () => void }> = ({ onNav
         setComposeInitialBody('');
         setComposeInitialSubject('');
         setComposeInitialFiles([]);
+        setComposeDefaultIdentityId(undefined);
+        setComposeDefaultFromEmail(undefined);
+        setComposeDefaultFromName(undefined);
+        setComposeDefaultReplyTo(undefined);
         setComposeOpen(true);
       }
       const isOTPBotTarget =
@@ -2602,6 +3191,7 @@ export const TelegramApp: React.FC<{ onNavigateClassic: () => void }> = ({ onNav
       }),
     [activeChat, viewMode, roomAccountScopeId, channelFilter, otpBotSubFilter, folder, debouncedChatSearch]
   );
+  targetStreamKeyRef.current = targetStreamKey;
 
   const isLiveStreamSynced = Boolean(targetStreamKey && loadedStreamKey === targetStreamKey);
   isLiveStreamSyncedRef.current = isLiveStreamSynced;
@@ -2761,6 +3351,8 @@ export const TelegramApp: React.FC<{ onNavigateClassic: () => void }> = ({ onNav
           onOpenCompose={handleOpenComposeNew}
           onSyncAll={handleSyncAll} onSyncAccount={handleSyncSingleAccount}
           onFullSyncAccount={handleFullSyncSingleAccount} onOpenAddAccount={openAddAccountModal}
+          onOpenShareLinks={() => handleOpenShareLinksModal(null)}
+          onOpenShortcuts={() => setShortcutsOpen(true)}
           onEditAccount={openEditAccountModal} onOpenSettings={handleOpenSettings}
           onOpenUpdates={handleOpenUpdates}
           onToggleTheme={toggleQuickTheme}
@@ -2837,6 +3429,7 @@ export const TelegramApp: React.FC<{ onNavigateClassic: () => void }> = ({ onNav
           onToggleStar={handleToggleStar} onToggleRead={handleToggleRead}
           onDeleteMessage={handleDeleteMessage} onMarkChatAllRead={handleMarkChatAllRead}
           onPrefAction={handlePrefAction} onSentMessage={handleSentMessage}
+          onOutboxQueued={handleOutboxQueued}
           onSyncAccount={handleSyncSingleAccount} onEditAccount={openEditAccountModal}
           onUpdateCachedTranslation={handleUpdateCachedTranslation}
           onBatchAction={handleBatchBubbleAction}
@@ -2895,6 +3488,45 @@ export const TelegramApp: React.FC<{ onNavigateClassic: () => void }> = ({ onNav
 
       <div className="fixed inset-x-0 bottom-5 z-50 flex justify-center pointer-events-none px-4">
         <AnimatedFloatingPresence
+          show={Boolean(outboxToast)}
+          kind="toast-bottom"
+          className="pointer-events-auto desktop-no-drag"
+        >
+          <div className="px-4 py-2.5 rounded-full bg-slate-900/92 dark:bg-tg-elevated/96 backdrop-blur-xl border border-white/12 text-white text-xs shadow-2xl flex items-center gap-3 max-w-[92vw]">
+            <span className="truncate">
+              {outboxToast?.message ?? retainedOutboxToast?.message}
+            </span>
+            {(outboxToast ?? retainedOutboxToast) ? (
+              <button
+                type="button"
+                onClick={() => void handleOutboxUndo()}
+                className="mh-pressable shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-tg-accent hover:bg-tg-accent-hover text-white font-semibold cursor-pointer"
+              >
+                <RotateCcw className="w-3 h-3" />
+                <span>{tr('撤销', 'Undo')}</span>
+              </button>
+            ) : null}
+            <button
+              type="button"
+              onClick={() => {
+                outboxToastIdRef.current = null;
+                clearOutboxToastTimer();
+                setOutboxToast(null);
+              }}
+              className="mh-pressable p-0.5 rounded-full text-white/60 hover:text-white cursor-pointer shrink-0"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </AnimatedFloatingPresence>
+      </div>
+
+      <div
+        className={`fixed inset-x-0 z-50 flex justify-center pointer-events-none px-4 ${
+          outboxToast ? 'bottom-18' : 'bottom-5'
+        }`}
+      >
+        <AnimatedFloatingPresence
           show={Boolean(undoToast)}
           kind="toast-bottom"
           className="pointer-events-auto desktop-no-drag"
@@ -2922,7 +3554,11 @@ export const TelegramApp: React.FC<{ onNavigateClassic: () => void }> = ({ onNav
 
       <div
         className={`fixed inset-x-0 z-50 flex justify-center pointer-events-none px-4 transition-[bottom] duration-250 ease-out ${
-          undoToast ? 'bottom-18' : 'bottom-5'
+          outboxToast && undoToast
+            ? 'bottom-30'
+            : outboxToast || undoToast
+            ? 'bottom-18'
+            : 'bottom-5'
         }`}
       >
         <AnimatedFloatingPresence
@@ -2959,7 +3595,27 @@ export const TelegramApp: React.FC<{ onNavigateClassic: () => void }> = ({ onNav
         onEditAccount={openEditAccountModal}
         onOpenSettings={() => setSettingsOpen(true)}
         onOpenUpdates={() => setUpdateModalOpen(true)}
+        onOpenShareLinks={() => handleOpenShareLinksModal(null)}
+        onOpenShortcuts={() => setShortcutsOpen(true)}
+        onMarkAllRead={handleMarkAllChatsRead}
+        currentSearch={searchInput}
+        savedSearches={savedSearches}
+        onApplySavedSearch={handleApplySavedSearch}
+        onSaveSearch={handleSaveSearchInTG}
+        onDeleteSavedSearch={handleDeleteSavedSearchInTG}
         onSwitchClassic={onNavigateClassic}
+      />
+
+      <ShortcutsModal
+        open={shortcutsOpen}
+        onClose={() => setShortcutsOpen(false)}
+      />
+
+      <ShareLinksModal
+        open={shareLinksOpen}
+        accounts={accounts}
+        initialAccountId={shareLinksAccountId}
+        onClose={() => setShareLinksOpen(false)}
       />
 
       <TelegramTriageModal
@@ -2976,7 +3632,7 @@ export const TelegramApp: React.FC<{ onNavigateClassic: () => void }> = ({ onNav
       />
 
       <TelegramHTMLModal
-        message={htmlModalMessage} resolvedTheme={resolvedTheme}
+        message={htmlModalMessage} accounts={accounts} resolvedTheme={resolvedTheme}
         onClose={handleCloseHTMLModal} onTranslationCached={handleUpdateCachedTranslation}
       />
 
@@ -2997,8 +3653,14 @@ export const TelegramApp: React.FC<{ onNavigateClassic: () => void }> = ({ onNav
             forwardFromMsgId={composeForwardFromMsgId}
             forwardedAttachmentsHint={composeForwardedAttachmentsHint}
             initialFeedbackVersion={composeInitialFeedbackVersion}
+            defaultIdentityId={composeDefaultIdentityId}
+            defaultFromEmail={composeDefaultFromEmail}
+            defaultFromName={composeDefaultFromName}
+            defaultReplyTo={composeDefaultReplyTo}
+            restoredUndoSnapshot={composeRestoredUndoSnapshot}
             onClose={() => {
               setComposeOpen(false);
+              setComposeRestoredUndoSnapshot(null);
               setComposeMode('compose');
               setComposeInitialCc('');
               setComposeInitialSubject('');
@@ -3009,8 +3671,13 @@ export const TelegramApp: React.FC<{ onNavigateClassic: () => void }> = ({ onNav
               setComposeForwardFromMsgId(undefined);
               setComposeForwardedAttachmentsHint(undefined);
               setComposeInitialFeedbackVersion(null);
+              setComposeDefaultIdentityId(undefined);
+              setComposeDefaultFromEmail(undefined);
+              setComposeDefaultFromName(undefined);
+              setComposeDefaultReplyTo(undefined);
             }}
             onSent={handleSentMessage}
+            onQueued={handleOutboxQueued}
           />
         </Suspense>
       )}

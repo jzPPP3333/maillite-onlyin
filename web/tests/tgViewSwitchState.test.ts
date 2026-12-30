@@ -403,8 +403,16 @@ function assert(cond: unknown, msg: string): void {
     '/tg 四方栏（App 与功能菜单）内不应再包含切换三栏选项'
   );
   assert(
+    appMenuBody.includes('yieldClassicForOtp && onMarkAllChatsRead'),
+    '/tg 四方栏（App 与功能菜单）内的「一键全部已读」仅当 yieldClassicForOtp 为 true（为新鲜验证码让位隐藏顶栏按钮时）条件展示，平时不重复、验证码态不断路'
+  );
+  assert(
     topBarSrc.includes('data-tg-classic-entry="1"'),
     '/tg 二级控制条右侧独立切换三栏胶囊入口应继续保留'
+  );
+  assert(
+    topBarSrc.includes('data-tg-mark-all-read="1"'),
+    '/tg 二级控制条右侧停靠区应提供一键已读入口'
   );
 }
 

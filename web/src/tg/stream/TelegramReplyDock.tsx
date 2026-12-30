@@ -62,6 +62,7 @@ interface TelegramReplyDockProps {
     sent: MessageSummary,
     context?: { stillInOriginChat?: boolean }
   ) => void;
+  onQueued?: (...args: never[]) => void;
 }
 
 export const TelegramReplyDock: React.FC<TelegramReplyDockProps> = ({

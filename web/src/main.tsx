@@ -14,7 +14,7 @@ import { PrivacyModePill } from './components/PrivacyModePill';
 import { IS_LITE_EDITION } from './edition';
 import { useGlobalPrivacyMaskShortcut } from './hooks/usePrivacyMask';
 import { getCurrentLocale, I18nProvider, useI18n } from './i18n';
-import { initPlatformBridge, onHostNavigate, syncHostRoute } from './platform/bridge';
+import { initPlatformBridge, onHostNavigate, syncRouteRootClasses } from './platform/bridge';
 import { TelegramApp } from './tg/TelegramApp';
 import {
   buildWorkbenchFallbackPlan,
@@ -24,6 +24,7 @@ import {
   safeRevertAnimations,
 } from './utils/animeMotion';
 import { applyPrivacyMaskDomAttrs, readPrivacyMaskPrefs } from './utils/privacyPrefs';
+import { notifyMemoryReleased, releaseRuntimeMemory } from './utils/renderMemory';
 import './index.css';
 
 // 首帧挂载前同步隐私屏蔽属性，避免录屏途中刷新页面闪露真实邮箱
@@ -270,17 +271,7 @@ const RootRouter: React.FC = () => {
         startViewTransition?: (cb: () => void) => ViewTransitionLike;
       };
 
-      // 实测：当前工作台约 6000 节点，startViewTransition 在旧/新快照捕获时各触发一次全量样式重算（约 90ms/次），
-      // 叠加 clip-path 光圈逐帧栅格化还会再掉一帧，切回邮箱时首帧延迟可达 230–280ms。
-      // 重 DOM 页面改用下方合成器级 opacity/transform 兜底过渡（仅约 1 次挂载任务），轻量页面仍保留光学光圈。
-      const WORKBENCH_VT_MAX_DOM_ELEMENTS = 2500;
-      const domTooHeavyForViewTransition =
-        document.getElementsByTagName('*').length > WORKBENCH_VT_MAX_DOM_ELEMENTS;
-
-      if (
-        !domTooHeavyForViewTransition &&
-        typeof docWithVT.startViewTransition === 'function'
-      ) {
+      if (typeof docWithVT.startViewTransition === 'function') {
         const supportsClipCircle =
           typeof CSS !== 'undefined' &&
           typeof CSS.supports === 'function' &&
@@ -363,7 +354,7 @@ const RootRouter: React.FC = () => {
       setIsTG(nextIsTG);
       setFallbackSwitchSeq((s) => s + 1);
     },
-    [cancelActiveVTAnimations]
+    [cancelActiveVTAnimations, scheduleWorkbenchVtAttrCleanup]
   );
 
   // 不支持 ViewTransition 的旧版引擎单实例合成器显影兜底（结束与中断严格 revert 归零内联样式）
@@ -432,7 +423,7 @@ const RootRouter: React.FC = () => {
     }
 
     syncRouteHeadBranding(isTG, tr);
-    syncHostRoute(isTG ? '/tg' : '/');
+    syncRouteRootClasses(isTG);
     const prevState =
       window.history.state && typeof window.history.state === 'object'
         ? (window.history.state as Record<string, unknown>)
@@ -518,6 +509,10 @@ const RootRouter: React.FC = () => {
 
   useEffect(() => {
     return onHostNavigate((payload) => {
+      // 宿主菜单「释放内存」：只释放已渲染正文与缓存，不重新加载界面、不丢当前会话
+      if (payload.release_memory) {
+        notifyMemoryReleased(releaseRuntimeMemory());
+      }
       const rawRoute = typeof payload.route === 'string' ? payload.route.trim() : '';
       let targetPath: '/' | '/tg' | null = null;
       const params = new URLSearchParams();

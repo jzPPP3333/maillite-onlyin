@@ -66,4 +66,4 @@ template: |
 
   $CHANGES
 
-  **Full Changelog**: https://github.com/jzPPP3333/MailLite/compare/$PREVIOUS_TAG...v$RESOLVED_VERSION
+  **Full Changelog**: https://github.com/jzPPP3333/maillite-onlyin/compare/$PREVIOUS_TAG...v$RESOLVED_VERSION

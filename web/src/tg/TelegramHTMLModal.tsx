@@ -21,6 +21,7 @@ import {
 import {
   api,
   copyText,
+  type Account,
   type ChatBubbleMessage,
   type MessageSummary,
 } from '../api/client';
@@ -43,12 +44,16 @@ import {
   handleRawMessageExportClick,
   useIsHostApp,
 } from '../platform/bridge';
-import { useMailDisplayPrefs } from '../mailPrefs';
+import {
+  resolveInitialMailRemoteMode,
+  useMailDisplayPrefs,
+} from '../mailPrefs';
 import type { ResolvedTheme } from '../theme';
 import {
   formatSmartActionButtonLabel,
   resolveSmartMailActionLink,
 } from '../utils/mailActionLink';
+import { resolveOneClickUnsubscribeEndpoint } from '../utils/mailUnsubscribe';
 import { resolveMailRouteDisplay } from '../utils/mailRouteDisplay';
 import { formatTGBytes } from './tgUtils';
 
@@ -57,6 +62,7 @@ export type TelegramHTMLModalMessage = MessageSummary &
 
 export interface TelegramHTMLModalProps {
   message: TelegramHTMLModalMessage | null;
+  accounts?: Account[];
   resolvedTheme: ResolvedTheme;
   onClose: () => void;
   onTranslationCached?: (
@@ -157,6 +163,7 @@ const HTMLTranslateModeTabs: React.FC<{
 
 export const TelegramHTMLModal: React.FC<TelegramHTMLModalProps> = ({
   message,
+  accounts,
   resolvedTheme,
   onClose,
   onTranslationCached,
@@ -165,7 +172,15 @@ export const TelegramHTMLModal: React.FC<TelegramHTMLModalProps> = ({
   const hostApp = useIsHostApp();
   const retainedMsg = useRetainedValue(message);
   const { mounted, backdropRef, panelRef } = useModalPresence(Boolean(message));
-  const { allowRemoteImages: defaultAllowRemoteImages } = useMailDisplayPrefs();
+  const { remoteImagePolicy } = useMailDisplayPrefs();
+  const targetAccId = retainedMsg?.account_id ?? message?.account_id;
+  const accountProxyMode =
+    retainedMsg?.account_proxy_mode ||
+    message?.account_proxy_mode ||
+    accounts?.find((a) => a.id === targetAccId)?.proxy_mode ||
+    '';
+  const isCustomProxyAccount =
+    accountProxyMode.trim().toLowerCase() === 'custom';
   const [mode, setMode] = useState<'orig' | 'zh' | 'bilingual'>('orig');
   const [translating, setTranslating] = useState(false);
   const [transRev, setTransRev] = useState(0);
@@ -180,11 +195,19 @@ export const TelegramHTMLModal: React.FC<TelegramHTMLModalProps> = ({
     setTrackedResolvedTheme(resolvedTheme);
     setMailDarkOverride(null);
   }
-  const [allowRemoteImages, setAllowRemoteImages] = useState<boolean>(
-    defaultAllowRemoteImages
+  const [remoteImageMode, setRemoteImageMode] = useState<
+    'strict' | 'smart' | 'always' | 'proxy'
+  >(() =>
+    resolveInitialMailRemoteMode(remoteImagePolicy, accountProxyMode)
   );
+  const allowRemoteImages = remoteImageMode !== 'strict';
   const [copiedOTP, setCopiedOTP] = useState(false);
   const [copiedVerify, setCopiedVerify] = useState(false);
+  const [unsubscribeBusy, setUnsubscribeBusy] = useState(false);
+  const [unsubscribeFeedback, setUnsubscribeFeedback] = useState<{
+    tone: 'ok' | 'err';
+    text: string;
+  } | null>(null);
   const [previewTarget, setPreviewTarget] =
     useState<PreviewAttachmentTarget | null>(null);
   const translateReqSeqRef = useRef(0);
@@ -192,6 +215,8 @@ export const TelegramHTMLModal: React.FC<TelegramHTMLModalProps> = ({
   useEffect(() => {
     translateReqSeqRef.current++;
     setPreviewTarget(null);
+    setUnsubscribeBusy(false);
+    setUnsubscribeFeedback(null);
     if (!message) return;
     setMode('orig');
     setTranslating(false);
@@ -199,11 +224,13 @@ export const TelegramHTMLModal: React.FC<TelegramHTMLModalProps> = ({
     setTranslatedSubject(message.translated_subject || '');
     setHasTranslatedHTML(Boolean(message.has_translated_html));
     setMailDarkOverride(null);
-    setAllowRemoteImages(defaultAllowRemoteImages);
+    setRemoteImageMode(
+      resolveInitialMailRemoteMode(remoteImagePolicy, accountProxyMode)
+    );
     setTransRev(0);
     setCopiedOTP(false);
     setCopiedVerify(false);
-  }, [message?.id, defaultAllowRemoteImages]);
+  }, [message?.id, remoteImagePolicy, accountProxyMode]);
 
   useEffect(() => {
     if (!message) return;
@@ -294,17 +321,26 @@ export const TelegramHTMLModal: React.FC<TelegramHTMLModalProps> = ({
     setTimeout(() => setCopiedOTP(false), 1800);
   };
 
-  const iframeSrc = buildMailSandboxUrl({
-    messageId: retainedMsg.id,
-    translatedMode: mode === 'orig' ? 'off' : mode,
-    transRev,
-    dark: effectiveMailDark,
-    allowRemoteImages,
-    hostApp,
-  });
+  const iframeSrc = (() => {
+    const base = buildMailSandboxUrl({
+      messageId: retainedMsg.id,
+      translatedMode: mode === 'orig' ? 'off' : mode,
+      transRev,
+      dark: effectiveMailDark,
+      allowRemoteImages,
+      hostApp,
+    });
+    if (remoteImageMode === 'strict') return base;
+    const sep = base.includes('?') ? '&' : '?';
+    return `${base}${sep}remote_img=${remoteImageMode}`;
+  })();
 
   const nonInlineAttachments = (retainedMsg.attachments || []).filter(
     (att) => !att.is_inline
+  );
+  const oneClickUnsubscribeEndpoint = resolveOneClickUnsubscribeEndpoint(
+    retainedMsg.list_unsubscribe,
+    retainedMsg.list_unsubscribe_post
   );
 
   const isModalOpen = Boolean(message);
@@ -398,9 +434,29 @@ export const TelegramHTMLModal: React.FC<TelegramHTMLModalProps> = ({
             {retainedMsg.has_remote_images && (
               <button
                 type="button"
-                onClick={() => setAllowRemoteImages((v) => !v)}
+                onClick={() =>
+                  setRemoteImageMode((m) =>
+                    isCustomProxyAccount
+                      ? m === 'proxy'
+                        ? 'strict'
+                        : 'proxy'
+                      : m === 'strict'
+                      ? 'always'
+                      : 'strict'
+                  )
+                }
                 title={
-                  allowRemoteImages
+                  isCustomProxyAccount
+                    ? remoteImageMode === 'proxy'
+                      ? tr(
+                          '当前已通过该账号独立代理加载图片，点击重新屏蔽',
+                          'Images loaded via account proxy; click to block again'
+                        )
+                      : tr(
+                          '零外联：独立代理邮箱默认拦截外部图片，点击经账号代理加载',
+                          'Zero outbound: click to load images via account proxy'
+                        )
+                    : allowRemoteImages
                     ? tr(
                         '当前已加载外部图片，点击可临时屏蔽本封外链图',
                         'Remote images loaded; click to block external images for this email'
@@ -422,12 +478,75 @@ export const TelegramHTMLModal: React.FC<TelegramHTMLModalProps> = ({
                   <ShieldCheck className="w-3.5 h-3.5 text-amber-500" />
                 )}
                 <span className="hidden sm:inline">
-                  {allowRemoteImages
+                  {isCustomProxyAccount
+                    ? remoteImageMode === 'proxy'
+                      ? tr('重新屏蔽', 'Block Again')
+                      : tr('经代理加载', 'Load via Proxy')
+                    : allowRemoteImages
                     ? tr('屏蔽外链图', 'Block Images')
                     : tr('显示图片', 'Load Images')}
                 </span>
               </button>
             )}
+
+            {oneClickUnsubscribeEndpoint &&
+              (retainedMsg.dkim_status === 'pass' ? (
+                <button
+                  type="button"
+                  disabled={unsubscribeBusy}
+                  onClick={async () => {
+                    if (unsubscribeBusy) return;
+                    setUnsubscribeBusy(true);
+                    setUnsubscribeFeedback(null);
+                    try {
+                      await api.unsubscribeMessage(retainedMsg.id, false);
+                      setUnsubscribeFeedback({
+                        tone: 'ok',
+                        text: tr(
+                          '已提交一键退订请求',
+                          'One-click unsubscribe request sent'
+                        ),
+                      });
+                    } catch (err) {
+                      setUnsubscribeFeedback({
+                        tone: 'err',
+                        text:
+                          err instanceof Error && err.message
+                            ? err.message
+                            : tr('退订失败，请稍后重试', 'Unsubscribe failed'),
+                      });
+                    } finally {
+                      setUnsubscribeBusy(false);
+                    }
+                  }}
+                  title={tr('RFC 8058 一键退订', 'RFC 8058 One-click unsubscribe')}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-xs font-medium border border-rose-200 dark:border-rose-500/35 bg-rose-50 hover:bg-rose-100 dark:bg-rose-500/15 dark:hover:bg-rose-500/25 text-rose-700 dark:text-rose-300 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed mh-pressable"
+                >
+                  {unsubscribeBusy ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <ExternalLink className="w-3.5 h-3.5" />
+                  )}
+                  <span className="hidden sm:inline">
+                    {unsubscribeBusy
+                      ? tr('正在退订…', 'Unsubscribing…')
+                      : tr('一键退订', 'Unsubscribe')}
+                  </span>
+                </button>
+              ) : (
+                <span
+                  title={tr(
+                    '该邮件 DKIM 未通过可信验证，已禁用一键退订',
+                    'DKIM verification not trusted — one-click unsubscribe disabled'
+                  )}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium border border-amber-200 dark:border-amber-800/60 bg-amber-50/85 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 cursor-not-allowed select-none"
+                >
+                  <ShieldCheck className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                  <span className="hidden sm:inline">
+                    {tr('DKIM 未验证·禁退订', 'DKIM unverified')}
+                  </span>
+                </span>
+              ))}
 
             <a
               href={api.getRawMessageUrl(retainedMsg.id)}
@@ -459,6 +578,18 @@ export const TelegramHTMLModal: React.FC<TelegramHTMLModalProps> = ({
         {translateErr && (
           <div className="px-4 py-2 bg-rose-50 dark:bg-rose-950/50 text-xs text-rose-600 dark:text-rose-300 border-b border-rose-200 dark:border-rose-800/60">
             {translateErr}
+          </div>
+        )}
+
+        {unsubscribeFeedback && (
+          <div
+            className={`px-4 py-2 text-xs border-b ${
+              unsubscribeFeedback.tone === 'ok'
+                ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800/60'
+                : 'bg-rose-50 dark:bg-rose-950/50 text-rose-600 dark:text-rose-300 border-rose-200 dark:border-rose-800/60'
+            }`}
+          >
+            {unsubscribeFeedback.text}
           </div>
         )}
 
@@ -622,7 +753,7 @@ export const TelegramHTMLModal: React.FC<TelegramHTMLModalProps> = ({
           <MailSandboxFrame
             frameKey={`${retainedMsg.id}-${mode}-${transRev}-${
               effectiveMailDark ? 'dark' : 'light'
-            }-${allowRemoteImages ? 'img1' : 'img0'}-${hostApp ? 'host1' : 'host0'}`}
+            }-${remoteImageMode}-${hostApp ? 'host1' : 'host0'}`}
             contentIdentity={String(retainedMsg.id)}
             title={`tg-html-${retainedMsg.id}`}
             src={iframeSrc}

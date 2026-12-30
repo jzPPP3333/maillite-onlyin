@@ -29,6 +29,7 @@ import {
   runPopoverExitAnimation,
   type CancellableMotionHandle,
 } from '../../utils/animeMotion';
+import { resolveOneClickUnsubscribeEndpoint } from '../../utils/mailUnsubscribe';
 import {
   computeBubbleContextMenuPosition,
   isEventTargetInsideMenu,
@@ -65,6 +66,7 @@ interface TelegramMessageContextMenuProps {
   onChangeBodyMode: (msg: ChatBubbleMessage, mode: DefaultMailBodyMode) => void;
   onDelete: (msg: ChatBubbleMessage) => void;
   onSelectForBatch?: (msg: ChatBubbleMessage) => void;
+  onUnsubscribe?: (msg: ChatBubbleMessage) => void | Promise<void>;
 }
 
 const ESTIMATED_MENU_WIDTH = 212;
@@ -88,6 +90,7 @@ export const TelegramMessageContextMenu: React.FC<
   onChangeBodyMode,
   onDelete,
   onSelectForBatch,
+  onUnsubscribe,
 }) => {
   const { tr } = useI18n();
   const menuRef = useRef<HTMLDivElement | null>(null);
@@ -224,6 +227,12 @@ export const TelegramMessageContextMenu: React.FC<
 
   const hasTopContextCopy =
     actions.copySelection || actions.copyLink || actions.copyOTP;
+  const oneClickUnsubscribeEndpoint = !isOutbound
+    ? resolveOneClickUnsubscribeEndpoint(
+        msg.list_unsubscribe,
+        msg.list_unsubscribe_post
+      )
+    : null;
 
   const targetTransLang = 'zh-CN' as 'zh-CN' | 'en';
 
@@ -541,6 +550,36 @@ export const TelegramMessageContextMenu: React.FC<
       )}
 
       <div className="my-1 border-t border-black/[0.07] dark:border-white/[0.09]" />
+
+      {oneClickUnsubscribeEndpoint && onUnsubscribe && (
+        <>
+          {msg.dkim_status === 'pass' ? (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                void onUnsubscribe(msg);
+                onClose();
+              }}
+              className="w-full px-3 py-1.5 rounded-lg flex items-center gap-2.5 text-left text-[12.5px] font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 dark:hover:bg-rose-500/15 transition-colors cursor-pointer"
+            >
+              <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+              <span>{tr('一键退订', 'One-click unsubscribe')}</span>
+            </button>
+          ) : (
+            <div
+              role="note"
+              className="mx-1 px-2.5 py-1.5 rounded-lg bg-amber-50/85 dark:bg-amber-500/12 text-[11px] leading-snug text-amber-700 dark:text-amber-300"
+            >
+              {tr(
+                '该邮件 DKIM 未通过可信验证，已禁用一键退订',
+                'DKIM verification not trusted — one-click unsubscribe disabled'
+              )}
+            </div>
+          )}
+          <div className="my-1 border-t border-black/[0.07] dark:border-white/[0.09]" />
+        </>
+      )}
 
       <button
         type="button"

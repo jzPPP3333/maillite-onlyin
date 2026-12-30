@@ -25,6 +25,7 @@ import (
 	"golang.org/x/net/proxy"
 
 	"mailbox-hub/internal/httputil"
+	"mailbox-hub/internal/obs"
 )
 
 // MissingCustomProxySentinel 表示账号已设为单独指定代理但未配置代理地址的阻断哨兵，严禁静默退化为本机直连
@@ -38,6 +39,15 @@ var testHTTPSProxyRootCAs *x509.CertPool
 
 // testIMAPTLSRootCAs 仅供同包单测注入本地自签 IMAP TLS 测试证书池，生产运行态恒为 nil
 var testIMAPTLSRootCAs *x509.CertPool
+
+// SetIMAPTLSRootCAsForTest 仅供跨包自动化测试注入本地自签 IMAP TLS 测试根证书池，返回恢复函数
+func SetIMAPTLSRootCAsForTest(pool *x509.CertPool) func() {
+	prev := testIMAPTLSRootCAs
+	testIMAPTLSRootCAs = pool
+	return func() {
+		testIMAPTLSRootCAs = prev
+	}
+}
 
 // bufferedConn 保证 HTTP CONNECT 握手期间 bufio.Reader 预读的字节不丢失
 type bufferedConn struct {
@@ -168,9 +178,17 @@ func DialIMAPTLS(ctx context.Context, host string, port int, proxyURL string, un
 		UnilateralDataHandler: unilateral,
 	}
 	client := imapclient.New(newIMAPWireNormalizerConn(tlsConn), opts)
-	if err := client.WaitGreeting(); err != nil {
+	stopCancelWatch := context.AfterFunc(dialCtx, func() {
 		_ = tlsConn.Close()
-		return nil, nil, fmt.Errorf("等待 IMAP 服务器响应失败: %w", err)
+	})
+	greetErr := client.WaitGreeting()
+	stopCancelWatch()
+	if greetErr != nil {
+		_ = tlsConn.Close()
+		if dialCtx.Err() != nil {
+			return nil, nil, fmt.Errorf("等待 IMAP 服务器响应已取消: %w", dialCtx.Err())
+		}
+		return nil, nil, fmt.Errorf("等待 IMAP 服务器响应失败: %w", greetErr)
 	}
 
 	// 清除握手期超时，后续交由各命令单独控制与 IDLE 心跳管理
@@ -203,7 +221,11 @@ func dialIMAPStartTLS(
 			WordDecoder:           NewWordDecoder(),
 			UnilateralDataHandler: unilateral,
 		}
+		stopCancelWatch := context.AfterFunc(dialCtx, func() {
+			_ = rawConn.Close()
+		})
 		client, sErr := imapclient.NewStartTLS(rawConn, opts)
+		stopCancelWatch()
 		if sErr != nil {
 			_ = rawConn.Close()
 			return nil, nil, sErr
@@ -549,7 +571,8 @@ func DetectLocalProxies(ctx context.Context) []ProxyCandidate {
 
 	for i, cand := range candidates {
 		wg.Add(1)
-		go func(idx int, c ProxyCandidate) {
+		idx, c := i, cand
+		obs.Go(nil, "proxy_probe_gmail", func() {
 			defer wg.Done()
 			probeCtx, cancel := context.WithTimeout(ctx, 4500*time.Millisecond)
 			defer cancel()
@@ -567,7 +590,7 @@ func DetectLocalProxies(ctx context.Context) []ProxyCandidate {
 			_ = rawConn.SetDeadline(time.Now().Add(1 * time.Second))
 			_ = imapCli.Close()
 			results[idx] = c
-		}(i, cand)
+		})
 	}
 	wg.Wait()
 

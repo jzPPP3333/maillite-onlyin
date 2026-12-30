@@ -55,6 +55,7 @@ export interface OutlookOAuthPanelProps {
   email: string;
   proxyMode: string;
   customProxy: string;
+  preferredTransport: 'auto' | 'imap' | 'graph';
   globalClientId: string;
   globalTenant: string;
   inputSource: 'browser' | 'token';
@@ -118,6 +119,7 @@ export const OutlookOAuthPanel: React.FC<OutlookOAuthPanelProps> = ({
   email,
   proxyMode,
   customProxy,
+  preferredTransport,
   globalClientId,
   globalTenant,
   inputSource,
@@ -552,6 +554,7 @@ export const OutlookOAuthPanel: React.FC<OutlookOAuthPanelProps> = ({
         proxy_mode: proxyMode,
         custom_proxy: customProxy.trim() || undefined,
         include_smtp: !IS_LITE_EDITION,
+        preferred_transport: preferredTransport,
       });
       if (
         !shouldCommitStartedOAuthFlow({
@@ -1074,6 +1077,9 @@ export const OutlookOAuthPanel: React.FC<OutlookOAuthPanelProps> = ({
                     <div className="flex items-center gap-2">
                       <input
                         type="text"
+                        autoCorrect="off"
+                        autoCapitalize="off"
+                        spellCheck={false}
                         value={manualCallbackInput}
                         onChange={(e) => setManualCallbackInput(e.target.value)}
                         onKeyDown={(e) => {
@@ -1137,6 +1143,9 @@ export const OutlookOAuthPanel: React.FC<OutlookOAuthPanelProps> = ({
             {showToken ? (
               <textarea
                 rows={3}
+                autoCorrect="off"
+                autoCapitalize="off"
+                spellCheck={false}
                 value={refreshToken}
                 onChange={(e) => onRefreshTokenChange(e.target.value)}
                 placeholder="M.C5xx_xxx..."
@@ -1146,6 +1155,9 @@ export const OutlookOAuthPanel: React.FC<OutlookOAuthPanelProps> = ({
               <input
                 type="password"
                 autoComplete="off"
+                autoCorrect="off"
+                autoCapitalize="off"
+                spellCheck={false}
                 value={refreshToken}
                 onChange={(e) => onRefreshTokenChange(e.target.value)}
                 placeholder={
@@ -1357,6 +1369,9 @@ export const OutlookOAuthPanel: React.FC<OutlookOAuthPanelProps> = ({
                 </label>
                 <input
                   type="text"
+                  autoCorrect="off"
+                  autoCapitalize="off"
+                  spellCheck={false}
                   value={clientId}
                   onChange={(e) => onClientIdChange(e.target.value)}
                   placeholder={
@@ -1421,6 +1436,9 @@ export const OutlookOAuthPanel: React.FC<OutlookOAuthPanelProps> = ({
                 </label>
                 <input
                   type="text"
+                  autoCorrect="off"
+                  autoCapitalize="off"
+                  spellCheck={false}
                   value={tenant}
                   onChange={(e) => onTenantChange(e.target.value)}
                   placeholder="contoso.onmicrosoft.com"
@@ -1453,6 +1471,9 @@ export const OutlookOAuthPanel: React.FC<OutlookOAuthPanelProps> = ({
               <input
                 type={showSecret ? 'text' : 'password'}
                 autoComplete="off"
+                autoCorrect="off"
+                autoCapitalize="off"
+                spellCheck={false}
                 value={clientSecret}
                 onChange={(e) => onClientSecretChange(e.target.value)}
                 placeholder={tr('仅 Web / 机密应用需要，常规桌面注册留空', 'Only needed for confidential Web apps')}
@@ -1483,6 +1504,9 @@ export const OutlookOAuthPanel: React.FC<OutlookOAuthPanelProps> = ({
                 </div>
                 <input
                   type="text"
+                  autoCorrect="off"
+                  autoCapitalize="off"
+                  spellCheck={false}
                   value={customRedirectUri}
                   onChange={(e) => setCustomRedirectUri(e.target.value)}
                   placeholder="http://localhost 或 https://login.microsoftonline.com/common/oauth2/nativeclient"

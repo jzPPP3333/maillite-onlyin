@@ -1,7 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ChannelThread, ChatBubbleMessage, MessageSummary, SenderThread, TGPrefAction } from '../api/client';
 import { IS_LITE_EDITION } from '../edition';
+import {
+  isEditableEventTarget,
+  matchGlobalMailShortcut,
+} from '../utils/mailShortcuts';
 import type { ActiveChatTarget, TGViewMode } from './TelegramChatList';
+import { resolveTelegramEscapeRoute } from '../utils/tgEscapeRouting';
 
 export function doesMessageMatchActiveRoom(
   target: ActiveChatTarget | null,
@@ -168,11 +173,15 @@ interface UseTelegramShortcutsParams {
   accountModalOpen: boolean;
   settingsOpen: boolean;
   folderModalOpen: boolean;
+  shortcutsOpen?: boolean;
+  shareLinksOpen?: boolean;
   chatSearchInput: string;
   inspectorOpen: boolean;
   sidebarCollapsed?: boolean;
   setPaletteOpen: React.Dispatch<React.SetStateAction<boolean>>;
   setTriageOpen: React.Dispatch<React.SetStateAction<boolean>>;
+  setShortcutsOpen?: React.Dispatch<React.SetStateAction<boolean>>;
+  setShareLinksOpen?: React.Dispatch<React.SetStateAction<boolean>>;
   setHtmlModalMessage: React.Dispatch<React.SetStateAction<ChatBubbleMessage | null>>;
   setComposeOpen: React.Dispatch<React.SetStateAction<boolean>>;
   setChatSearchInput: React.Dispatch<React.SetStateAction<string>>;
@@ -182,16 +191,18 @@ interface UseTelegramShortcutsParams {
   setMobileInRoom: React.Dispatch<React.SetStateAction<boolean>>;
   onSelectChat: (target: ActiveChatTarget) => void;
   onOpenCompose?: () => void;
+  onCopyOTPShortcut?: () => void | Promise<void>;
 }
 
 export function useTelegramShortcuts(params: UseTelegramShortcutsParams) {
   const {
     viewMode, senders, senderNavTargets, channels, activeChat, paletteOpen, triageOpen,
     htmlModalMessage, composeOpen, accountModalOpen, settingsOpen,
-    folderModalOpen, chatSearchInput, inspectorOpen, sidebarCollapsed = false,
-    setPaletteOpen, setTriageOpen, setHtmlModalMessage, setComposeOpen,
+    folderModalOpen, shortcutsOpen = false, shareLinksOpen = false,
+    chatSearchInput, inspectorOpen, sidebarCollapsed = false,
+    setPaletteOpen, setTriageOpen, setShortcutsOpen, setShareLinksOpen, setHtmlModalMessage, setComposeOpen,
     setChatSearchInput, setInspectorOpen, setSidebarCollapsed, setActiveChat,
-    setMobileInRoom, onSelectChat, onOpenCompose,
+    setMobileInRoom, onSelectChat, onOpenCompose, onCopyOTPShortcut,
   } = params;
 
   const handleOpenHTMLModal = useCallback(
@@ -232,7 +243,26 @@ export function useTelegramShortcuts(params: UseTelegramShortcutsParams) {
 
   useEffect(() => {
     const anyModalOpen =
-      settingsOpen || accountModalOpen || folderModalOpen || triageOpen || composeOpen || Boolean(htmlModalMessage);
+      settingsOpen ||
+      accountModalOpen ||
+      folderModalOpen ||
+      triageOpen ||
+      composeOpen ||
+      shortcutsOpen ||
+      shareLinksOpen ||
+      Boolean(htmlModalMessage);
+
+    const toggleLiveSidebar = () => {
+      if (!setSidebarCollapsed) return;
+      const shellEl =
+        typeof document !== 'undefined'
+          ? document.querySelector<HTMLElement>('.tg-left-pane-shell')
+          : null;
+      const liveCollapsed = shellEl
+        ? shellEl.dataset.collapsed === '1'
+        : sidebarCollapsed;
+      setSidebarCollapsed(!liveCollapsed);
+    };
 
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.isComposing || ev.keyCode === 229) return;
@@ -248,17 +278,55 @@ export function useTelegramShortcuts(params: UseTelegramShortcutsParams) {
         return;
       }
 
-      if (hasExternalOverlay) return;
-
       const target = ev.target as HTMLElement | null;
-      const isEditable = Boolean(
-        target &&
-          (target.tagName === 'INPUT' ||
-            target.tagName === 'TEXTAREA' ||
-            target.tagName === 'SELECT' ||
-            target.isContentEditable ||
-            target.closest('[contenteditable="true"]'))
-      );
+      const isEditable =
+        isEditableEventTarget(ev.target, ev.isComposing) ||
+        Boolean(
+          target &&
+            typeof target.closest === 'function' &&
+            target.closest('[contenteditable="true"]')
+        );
+
+      if (!isEditable) {
+        const shortcutAction = matchGlobalMailShortcut({
+          key: ev.key,
+          code: ev.code,
+          altKey: ev.altKey,
+          metaKey: ev.metaKey,
+          ctrlKey: ev.ctrlKey,
+          shiftKey: ev.shiftKey,
+        });
+        if (shortcutAction === 'open_shortcuts' && setShortcutsOpen) {
+          if (
+            !shortcutsOpen &&
+            (anyModalOpen || paletteOpen || hasExternalOverlay)
+          ) {
+            return;
+          }
+          ev.preventDefault();
+          setShortcutsOpen((v) => !v);
+          return;
+        }
+        if (
+          shortcutAction &&
+          !anyModalOpen &&
+          !paletteOpen &&
+          !hasExternalOverlay
+        ) {
+          if (shortcutAction === 'toggle_immersive' && setSidebarCollapsed) {
+            ev.preventDefault();
+            toggleLiveSidebar();
+            return;
+          }
+          if (shortcutAction === 'copy_otp' && onCopyOTPShortcut) {
+            ev.preventDefault();
+            void onCopyOTPShortcut();
+            return;
+          }
+        }
+      }
+
+      if (hasExternalOverlay) return;
 
       const stepSelectChat = (delta: 1 | -1) => {
         if (viewMode === 'sender') {
@@ -317,14 +385,7 @@ export function useTelegramShortcuts(params: UseTelegramShortcutsParams) {
           ((ev.metaKey || ev.ctrlKey) && !ev.shiftKey && ev.key === '\\'))
       ) {
         ev.preventDefault();
-        const shellEl =
-          typeof document !== 'undefined'
-            ? document.querySelector<HTMLElement>('.tg-left-pane-shell')
-            : null;
-        const liveCollapsed = shellEl
-          ? shellEl.dataset.collapsed === '1'
-          : sidebarCollapsed;
-        setSidebarCollapsed(!liveCollapsed);
+        toggleLiveSidebar();
         return;
       }
 
@@ -372,6 +433,11 @@ export function useTelegramShortcuts(params: UseTelegramShortcutsParams) {
       }
 
       if (ev.key === 'Escape') {
+        if (resolveTelegramEscapeRoute({ shareLinksOpen }) === 'close_share_links') {
+          // 分享弹窗打开时 Esc 只负责关闭弹窗，绝不能继续落到下方清空当前会话/搜索/检查器
+          setShareLinksOpen?.(false);
+          return;
+        }
         if (paletteOpen) {
           setPaletteOpen(false);
           return;
@@ -415,8 +481,8 @@ export function useTelegramShortcuts(params: UseTelegramShortcutsParams) {
   }, [
     viewMode, senders, senderNavTargets, channels, activeChat, paletteOpen, triageOpen,
     htmlModalMessage, composeOpen, accountModalOpen, settingsOpen,
-    folderModalOpen, chatSearchInput, inspectorOpen, sidebarCollapsed,
-    setPaletteOpen, setTriageOpen, setComposeOpen, setChatSearchInput,
+    folderModalOpen, shortcutsOpen, shareLinksOpen, chatSearchInput, inspectorOpen, sidebarCollapsed,
+    setPaletteOpen, setTriageOpen, setShortcutsOpen, setShareLinksOpen, setComposeOpen, setChatSearchInput,
     setInspectorOpen, setSidebarCollapsed, setActiveChat, setMobileInRoom,
     onSelectChat, onOpenCompose, handleCloseHTMLModal,
   ]);

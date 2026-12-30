@@ -1,10 +1,10 @@
 package main
 
 import (
-	"context"
 	"flag"
 	"log"
 	"os"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"time"
@@ -19,9 +19,24 @@ import (
 	"mailbox-hub/internal/updater"
 )
 
-var version = "v1.3.18"
+var version = "v1.3.23"
+
+func configureDesktopRuntimeMemory() {
+	if strings.TrimSpace(os.Getenv("GOMEMLIMIT")) == "" {
+		debug.SetMemoryLimit(192 << 20)
+	}
+	if strings.TrimSpace(os.Getenv("GOGC")) == "" {
+		debug.SetGCPercent(75)
+	}
+}
 
 func main() {
+	// Windows 原生自更新接力子模式必须在 application.New() 抢占 SingleInstance 锁之前执行，
+	// 零 Wails/WebView2/SQLite 开销且不占用安装目录可执行文件句柄。
+	if updater.MaybeRunWindowsUpdateHelper(os.Args[1:]) {
+		return
+	}
+	configureDesktopRuntimeMemory()
 	config.Version = version
 	_ = os.Setenv("MAILLITE_DESKTOP_MANAGED", "1")
 
@@ -84,19 +99,22 @@ func main() {
 			ProgramName:                   desktopBundleID,
 		},
 		OnShutdown: func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			ctrl.stopBackend(ctx)
+			ctrl.markQuitting()
+			// 若由 requestGracefulQuit 发起退出，后端已于非 UI 线程提前停机，此处命中 0ms 快路径；
+			// 若由系统关机/Cmd+Q 外部触发，则在 2.5s 内有界收敛，严守 Windows 5s 窗口未响应红线。
+			ctrl.stopBackendBounded(2500 * time.Millisecond)
 		},
 	})
 
 	ctrl.attachWailsServices(wailsApp, dockSvc, notifySvc)
 	if !config.IsLite && ctrl.cfg.Mode != connModeRemote {
 		targetDir := effectiveDataDir(cliDataDir, paths, ctrl.cfg)
+		updater.CleanupWindowsUpdateHelpers(targetDir)
 		if relaunching, stageErr := updater.ApplyStagedOnStartup(targetDir); stageErr != nil {
 			log.Printf("[desktop] 启动时应用暂存更新失败（将继续运行当前版本）: %v", stageErr)
 		} else if relaunching {
 			log.Printf("[desktop] 检测到已验签新版本暂存包，正在平滑替换并重新启动...")
+			finishDesktopProcessExit(0)
 			return
 		}
 	}
@@ -106,9 +124,13 @@ func main() {
 	ctrl.installAppMenu()
 	ctrl.initSystemTray()
 
-	// 等 Cocoa / Win32 / GTK 主消息循环就绪后再初始化原生通知权限与 Dock 角标，避免主线程 dispatch_sync 死锁
+	// 等 Cocoa / Win32 / GTK 主消息循环就绪后再初始化原生通知权限、Dock 角标与首窗展示，
+	// 避免主线程 dispatch_sync 死锁，并确保以 Hidden:true 创建的主窗能由显式 showWindow 稳定展示。
 	wailsApp.Event.OnApplicationEvent(events.Common.ApplicationStarted, func(_ *application.ApplicationEvent) {
 		ctrl.markAppStarted()
+		if !startHidden {
+			ctrl.ensureMainWindow("")
+		}
 	})
 
 	// 系统休眠/唤醒联动 IMAP Pause/Resume，彻底根治合盖开盖后的 TCP 半开死连接
@@ -132,11 +154,10 @@ func main() {
 		ctrl.ensureMainWindow("")
 	})
 
-	if !startHidden {
-		ctrl.ensureMainWindow("")
-	}
-
 	if err := wailsApp.Run(); err != nil {
 		log.Fatalf("MailLite 桌面端运行异常: %v", err)
 	}
+	ctrl.markQuitting()
+	ctrl.stopBackendBounded(2500 * time.Millisecond)
+	finishDesktopProcessExit(0)
 }

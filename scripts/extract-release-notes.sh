@@ -15,6 +15,29 @@ case "$RAW_TAG" in
   *)  TARGET="v${RAW_TAG}" ;;
 esac
 
+find_prev_tag() {
+  target_tag="$1"
+  if ! git -C "$ROOT_DIR" rev-parse --git-dir >/dev/null 2>&1; then
+    return 0
+  fi
+  tags="$(git -C "$ROOT_DIR" tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-version:refname 2>/dev/null || true)"
+  if [ -z "$tags" ]; then
+    return 0
+  fi
+  if [ "$target_tag" = "Unreleased" ]; then
+    printf '%s\n' "$tags" | head -n 1
+    return 0
+  fi
+  if printf '%s\n' "$tags" | grep -Fxq "$target_tag"; then
+    printf '%s\n' "$tags" | awk -v t="$target_tag" '
+      $0 == t { seen = 1; next }
+      seen { print; exit }
+    '
+  else
+    printf '%s\n' "$tags" | head -n 1
+  fi
+}
+
 extract_section() {
   sec="$1"
   awk -v target="$sec" '
@@ -27,6 +50,7 @@ extract_section() {
   ' "$CHANGELOG" | sed '/^---[[:space:]]*$/d'
 }
 
+PREV_TAG="$(find_prev_tag "$TARGET")"
 NOTES=""
 if [ -f "$CHANGELOG" ]; then
   NOTES="$(extract_section "$TARGET")"
@@ -36,7 +60,15 @@ if [ -f "$CHANGELOG" ]; then
 fi
 
 if [ -z "$(printf '%s' "$NOTES" | tr -d '[:space:]')" ] && command -v git-cliff >/dev/null 2>&1 && [ -f "$CLIFF_CONFIG" ]; then
-  NOTES="$(git-cliff --repository "$ROOT_DIR" --config "$CLIFF_CONFIG" --latest --strip all 2>/dev/null || true)"
+  END_REF="HEAD"
+  if [ "$TARGET" != "Unreleased" ] && git -C "$ROOT_DIR" rev-parse -q --verify "refs/tags/${TARGET}" >/dev/null 2>&1; then
+    END_REF="$TARGET"
+  fi
+  if [ -n "$PREV_TAG" ]; then
+    NOTES="$(git-cliff --repository "$ROOT_DIR" --config "$CLIFF_CONFIG" "${PREV_TAG}..${END_REF}" --strip all 2>/dev/null || true)"
+  else
+    NOTES="$(git-cliff --repository "$ROOT_DIR" --config "$CLIFF_CONFIG" --latest --strip all 2>/dev/null || true)"
+  fi
 fi
 
 NOTES="$(printf '%s\n' "$NOTES" | awk 'NF {p=1} p' | awk '{ lines[NR] = $0 } NF { last = NR } END { for (i = 1; i <= last; i++) print lines[i] }')"
@@ -53,3 +85,7 @@ cat <<'EOF'
 
 </details>
 EOF
+
+if [ -n "$PREV_TAG" ] && [ "$TARGET" != "Unreleased" ] && [ "$PREV_TAG" != "$TARGET" ]; then
+  printf '\n**Full Changelog**: https://github.com/%s/compare/%s...%s\n' "$REPO" "$PREV_TAG" "$TARGET"
+fi

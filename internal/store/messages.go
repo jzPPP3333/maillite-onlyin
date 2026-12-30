@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -9,7 +10,6 @@ import (
 	"sort"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"mailbox-hub/internal/otp"
 )
@@ -79,6 +79,33 @@ func RewriteCIDReferences(messageID int64, htmlBody string, attachments []Attach
 	return out
 }
 
+// normalizeMailbox 规范化邮件所属文件夹：空白统一落为 INBOX，INBOX 大小写变体统一为大写 INBOX，
+// 其他非 INBOX 文件夹保留去空白后的原始大小写（IMAP 非 INBOX 文件夹名大小写敏感）。
+func normalizeMailbox(raw string) string {
+	mb := strings.TrimSpace(raw)
+	if mb == "" || strings.EqualFold(mb, "INBOX") {
+		return "INBOX"
+	}
+	return mb
+}
+
+// normalizeMailboxWithDefault 用于发件箱默认文件夹场景（空返回 defaultMailbox，INBOX 变体统一为 INBOX，其他去前后空白）。
+func normalizeMailboxWithDefault(raw, defaultMailbox string) string {
+	mb := strings.TrimSpace(raw)
+	if mb == "" {
+		return defaultMailbox
+	}
+	if strings.EqualFold(mb, "INBOX") {
+		return "INBOX"
+	}
+	return mb
+}
+
+// normalizeSenderKey 统一 sender_key 为小写去前后空白，保证索引等值匹配命中。
+func normalizeSenderKey(raw string) string {
+	return strings.ToLower(strings.TrimSpace(raw))
+}
+
 func isSpamMailbox(mailbox string) bool {
 	mb := strings.TrimSpace(mailbox)
 	return mb != "" && !strings.EqualFold(mb, "INBOX")
@@ -118,7 +145,7 @@ func sqlInboxCondition(alias string) string {
 	if alias != "" {
 		p = alias + "."
 	}
-	return fmt.Sprintf("COALESCE(%[1]sdirection, 'inbound') != 'outbound' AND UPPER(TRIM(COALESCE(%[1]smailbox, 'INBOX'))) IN ('', 'INBOX') AND NOT %[2]s", p, sqlBlockedSenderCondition(alias))
+	return fmt.Sprintf("%[1]sdirection != 'outbound' AND %[1]smailbox = 'INBOX' AND NOT %[2]s", p, sqlBlockedSenderCondition(alias))
 }
 
 func sqlSpamCondition(alias string) string {
@@ -126,7 +153,7 @@ func sqlSpamCondition(alias string) string {
 	if alias != "" {
 		p = alias + "."
 	}
-	return fmt.Sprintf("COALESCE(%[1]sdirection, 'inbound') != 'outbound' AND (UPPER(TRIM(COALESCE(%[1]smailbox, 'INBOX'))) NOT IN ('', 'INBOX') OR %[2]s)", p, sqlBlockedSenderCondition(alias))
+	return fmt.Sprintf("%[1]sdirection != 'outbound' AND (%[1]smailbox != 'INBOX' OR %[2]s)", p, sqlBlockedSenderCondition(alias))
 }
 
 // sqlTGDefaultVisibleCondition 定义 TeleMail (/tg) 默认主视图（未携带搜索词时）的可见邮件范围：
@@ -138,75 +165,86 @@ func sqlTGDefaultVisibleCondition(alias string) string {
 		p = alias + "."
 	}
 	return fmt.Sprintf(
-		"(COALESCE(%[1]sdirection, 'inbound') = 'outbound' OR UPPER(TRIM(COALESCE(%[1]smailbox, 'INBOX'))) IN ('', 'INBOX') OR %[1]sotp_code != '' OR %[1]sverify_url != '' OR %[1]sis_starred = 1)",
+		"(%[1]sdirection = 'outbound' OR %[1]smailbox = 'INBOX' OR %[1]sotp_code != '' OR %[1]sverify_url != '' OR %[1]sis_starred = 1)",
 		p,
 	)
 }
 
 // Attachment 邮件附件或内联图片元数据
 type Attachment struct {
-	ID          int64  `json:"id"`
-	MessageID   int64  `json:"message_id"`
-	AccountID   int64  `json:"account_id,omitempty"`
-	Mailbox     string `json:"mailbox,omitempty"`
-	MessageUID  uint32 `json:"message_uid,omitempty"`
-	PartID      string `json:"part_id"`
-	Encoding    string `json:"encoding,omitempty"`
-	Filename    string `json:"filename"`
-	ContentType string `json:"content_type"`
-	ContentID   string `json:"content_id,omitempty"`
-	IsInline    bool   `json:"is_inline"`
-	Size        int64  `json:"size"`
-	LocalPath   string `json:"-"`
-	Cached      bool   `json:"cached"`
+	ID              int64  `json:"id"`
+	MessageID       int64  `json:"message_id"`
+	AccountID       int64  `json:"account_id,omitempty"`
+	Mailbox         string `json:"mailbox,omitempty"`
+	MessageUID      uint32 `json:"message_uid,omitempty"`
+	PartID          string `json:"part_id"`
+	Encoding        string `json:"encoding,omitempty"`
+	Filename        string `json:"filename"`
+	ContentType     string `json:"content_type"`
+	ContentID       string `json:"content_id,omitempty"`
+	IsInline        bool   `json:"is_inline"`
+	Size            int64  `json:"size"`
+	LocalPath       string `json:"-"`
+	Cached          bool   `json:"cached"`
+	Transport       string `json:"transport,omitempty"`
+	MessageRemoteID string `json:"message_remote_id,omitempty"`
+	RemoteAttID     string `json:"remote_att_id,omitempty"`
 }
 
 // MessageSummary 用于列表高速渲染的轻量邮件摘要
 type MessageSummary struct {
-	ID              int64     `json:"id"`
-	AccountID       int64     `json:"account_id"`
-	AccountEmail    string    `json:"account_email"`
-	AccountName     string    `json:"account_name"`
-	AccountProvider string    `json:"account_provider"`
-	Mailbox         string    `json:"mailbox,omitempty"`
-	UID             uint32    `json:"uid"`
-	MessageID       string    `json:"message_id"`
-	Subject         string    `json:"subject"`
-	FromName        string    `json:"from_name"`
-	FromAddress     string    `json:"from_address"`
-	ToAddress       string    `json:"to_address"`
-	CcAddress       string    `json:"cc_address,omitempty"`
-	ReplyTo         string    `json:"reply_to,omitempty"`
-	ReceivedAt      time.Time `json:"received_at"`
-	Snippet         string    `json:"snippet"`
-	OTPCode         string    `json:"otp_code"`
-	VerifyURL       string    `json:"verify_url"`
-	OTPTTLSec       int       `json:"otp_ttl_sec,omitempty"`
-	OTPPlatform     string    `json:"otp_platform,omitempty"`
-	OTPConsumedAt   int64     `json:"otp_consumed_at,omitempty"`
-	OTPConsumedBy   string    `json:"otp_consumed_by,omitempty"`
-	Direction       string    `json:"direction"`
-	SenderKey       string    `json:"sender_key,omitempty"`
-	SenderBlocked   bool      `json:"sender_blocked,omitempty"`
-	IsRead          bool      `json:"is_read"`
-	IsStarred       bool      `json:"is_starred"`
-	HasAttachments  bool      `json:"has_attachments"`
-	RawSize         int64     `json:"raw_size"`
+	ID                        int64     `json:"id"`
+	AccountID                 int64     `json:"account_id"`
+	AccountEmail              string    `json:"account_email"`
+	AccountName               string    `json:"account_name"`
+	AccountProvider           string    `json:"account_provider"`
+	Mailbox                   string    `json:"mailbox,omitempty"`
+	UID                       uint32    `json:"uid"`
+	MessageID                 string    `json:"message_id"`
+	Subject                   string    `json:"subject"`
+	FromName                  string    `json:"from_name"`
+	FromAddress               string    `json:"from_address"`
+	ToAddress                 string    `json:"to_address"`
+	CcAddress                 string    `json:"cc_address,omitempty"`
+	ReplyTo                   string    `json:"reply_to,omitempty"`
+	ReceivedAt                time.Time `json:"received_at"`
+	Snippet                   string    `json:"snippet"`
+	OTPCode                   string    `json:"otp_code"`
+	VerifyURL                 string    `json:"verify_url"`
+	OTPTTLSec                 int       `json:"otp_ttl_sec,omitempty"`
+	OTPPlatform               string    `json:"otp_platform,omitempty"`
+	OTPConsumedAt             int64     `json:"otp_consumed_at,omitempty"`
+	OTPConsumedBy             string    `json:"otp_consumed_by,omitempty"`
+	Direction                 string    `json:"direction"`
+	SenderKey                 string    `json:"sender_key,omitempty"`
+	SenderBlocked             bool      `json:"sender_blocked,omitempty"`
+	IsRead                    bool      `json:"is_read"`
+	IsStarred                 bool      `json:"is_starred"`
+	HasAttachments            bool      `json:"has_attachments"`
+	RawSize                   int64     `json:"raw_size"`
+	Transport                 string    `json:"transport,omitempty"`
+	RemoteID                  string    `json:"remote_id,omitempty"`
+	DeliveredTo               string    `json:"delivered_to,omitempty"`
+	AccountExcludeFromUnified bool      `json:"exclude_from_unified,omitempty"`
+	AccountProxyMode          string    `json:"account_proxy_mode,omitempty"`
 }
 
 // MessageDetail 完整邮件详情（含正文与附件清单）
 type MessageDetail struct {
 	MessageSummary
-	InReplyTo         string       `json:"in_reply_to,omitempty"`
-	References        string       `json:"references,omitempty"`
-	TextBody          string       `json:"text_body"`
-	HTMLBody          string       `json:"html_body"`
-	HasRemoteImages   bool         `json:"has_remote_images"`
-	TranslatedSubject string       `json:"translated_subject"`
-	TranslatedBody    string       `json:"translated_body"`
-	TranslatedHTML    string       `json:"translated_html,omitempty"`
-	HasTranslatedHTML bool         `json:"has_translated_html"`
-	Attachments       []Attachment `json:"attachments"`
+	InReplyTo           string       `json:"in_reply_to,omitempty"`
+	References          string       `json:"references,omitempty"`
+	TextBody            string       `json:"text_body"`
+	HTMLBody            string       `json:"html_body"`
+	HasRemoteImages     bool         `json:"has_remote_images"`
+	TranslatedSubject   string       `json:"translated_subject"`
+	TranslatedBody      string       `json:"translated_body"`
+	TranslatedHTML      string       `json:"translated_html,omitempty"`
+	HasTranslatedHTML   bool         `json:"has_translated_html"`
+	ListUnsubscribe     string       `json:"list_unsubscribe,omitempty"`
+	ListUnsubscribePost string       `json:"list_unsubscribe_post,omitempty"`
+	DKIMStatus          string       `json:"dkim_status,omitempty"`
+	Attachments         []Attachment `json:"attachments"`
 }
 
 // MessageInsert 新邮件入库参数
@@ -235,8 +273,16 @@ type MessageInsert struct {
 	IsRead         bool
 	IsStarred      bool
 	HasAttachments bool
-	RawSize        int64
-	Attachments    []Attachment
+	// HasAttachmentsKnown 表示远端本次明确给出了 hasAttachments 字段；局部 delta 未携带该字段时不得覆盖既有 has_attachments
+	HasAttachmentsKnown bool
+	RawSize             int64
+	Attachments         []Attachment
+	Transport           string
+	RemoteID            string
+	DeliveredTo         string
+	ListUnsubscribe     string
+	ListUnsubscribePost string
+	DKIMStatus          string
 }
 
 // MessageQuery 邮件筛选与全文搜索条件
@@ -269,7 +315,7 @@ func sqlOfficialFeedbackCondition(msgAlias, accAlias string) string {
 		mp = msgAlias + "."
 	}
 	cond := fmt.Sprintf(
-		"LOWER(TRIM(COALESCE(%[1]ssender_key, ''))) IN ('feedback@maillite.dev', 'support@maillite.dev', 'hi@maillite.dev')",
+		"%[1]ssender_key IN ('feedback@maillite.dev', 'support@maillite.dev', 'hi@maillite.dev')",
 		mp,
 	)
 	if accAlias != "" {
@@ -334,12 +380,13 @@ func findMatchingOutboundRecordTx(
 	accountID int64,
 	cleanMsgID string,
 	remoteUID uint32,
+	remoteID string,
 	senderKey string,
 	subject string,
 	textBody string,
 	hasAttachments bool,
 	receivedAt time.Time,
-) (matchID, matchUID, matchRemoteUID int64, matchHasAtt int, found bool) {
+) (matchID, matchUID, matchRemoteUID int64, matchRemoteID string, matchHasAtt int, found bool) {
 	// 1. 强匹配：同账号出站邮件按 Message-ID 精确等值（忽略大小写/尖括号）或服务端 "<prefix>+<orig>" 前缀改写匹配
 	if cleanMsgID != "" {
 		lowerID := strings.ToLower(cleanMsgID)
@@ -350,7 +397,7 @@ func findMatchingOutboundRecordTx(
 		var err error
 		if stripped != "" {
 			rows, err = tx.Query(`
-				SELECT id, uid, remote_uid, has_attachments, message_id
+				SELECT id, uid, remote_uid, COALESCE(remote_id, ''), has_attachments, message_id
 				FROM messages
 				WHERE account_id = ? AND direction = 'outbound'
 				  AND (
@@ -358,19 +405,19 @@ func findMatchingOutboundRecordTx(
 				    OR LOWER(TRIM(message_id, '<> ')) = ?
 				    OR LOWER(TRIM(message_id, '<> ')) LIKE ? ESCAPE '\'
 				  )
-				ORDER BY CASE WHEN uid < 0 OR remote_uid <= 0 THEN 0 ELSE 1 END ASC, id ASC
+				ORDER BY CASE WHEN (uid < 0 OR remote_uid <= 0) AND COALESCE(remote_id, '') = '' THEN 0 ELSE 1 END ASC, id ASC
 				LIMIT 16
 			`, accountID, lowerID, stripped, suffixPattern)
 		} else {
 			rows, err = tx.Query(`
-				SELECT id, uid, remote_uid, has_attachments, message_id
+				SELECT id, uid, remote_uid, COALESCE(remote_id, ''), has_attachments, message_id
 				FROM messages
 				WHERE account_id = ? AND direction = 'outbound'
 				  AND (
 				    LOWER(TRIM(message_id, '<> ')) = ?
 				    OR LOWER(TRIM(message_id, '<> ')) LIKE ? ESCAPE '\'
 				  )
-				ORDER BY CASE WHEN uid < 0 OR remote_uid <= 0 THEN 0 ELSE 1 END ASC, id ASC
+				ORDER BY CASE WHEN (uid < 0 OR remote_uid <= 0) AND COALESCE(remote_id, '') = '' THEN 0 ELSE 1 END ASC, id ASC
 				LIMIT 16
 			`, accountID, lowerID, suffixPattern)
 		}
@@ -378,33 +425,35 @@ func findMatchingOutboundRecordTx(
 			defer rows.Close()
 			for rows.Next() {
 				var id, uid, rUID int64
+				var rRemoteID string
 				var hasAtt int
 				var existingMsgID string
-				if sErr := rows.Scan(&id, &uid, &rUID, &hasAtt, &existingMsgID); sErr == nil {
+				if sErr := rows.Scan(&id, &uid, &rUID, &rRemoteID, &hasAtt, &existingMsgID); sErr == nil {
 					if MessageIDsMatchOutbound(cleanMsgID, existingMsgID) {
-						return id, uid, rUID, hasAtt, true
+						return id, uid, rUID, rRemoteID, hasAtt, true
 					}
 				}
 			}
 		}
 	}
 
-	// 2. 兜底匹配：针对会彻底重写 Message-ID 的 SMTP 邮局，仅在“尚未绑定远端 UID 的本地临时出站记录”
+	// 2. 兜底匹配：针对会彻底重写 Message-ID 的 SMTP 邮局，仅在“尚未绑定远端 UID/RemoteID 的本地临时出站记录”
 	//    中按收件人 + 主题 + 正文 + 附件标记 + 3 分钟时间窗执行 1-to-1 原地消费升级（绝不误吞已绑定记录或连发多封相同邮件）
-	if remoteUID == 0 || strings.TrimSpace(senderKey) == "" {
-		return 0, 0, 0, 0, false
+	if (remoteUID == 0 && strings.TrimSpace(remoteID) == "") || strings.TrimSpace(senderKey) == "" {
+		return 0, 0, 0, "", 0, false
 	}
 	rows, err := tx.Query(`
-		SELECT id, uid, remote_uid, has_attachments, subject, text_body, received_at
+		SELECT id, uid, remote_uid, COALESCE(remote_id, ''), has_attachments, subject, text_body, received_at
 		FROM messages
 		WHERE account_id = ? AND direction = 'outbound'
 		  AND (uid < 0 OR remote_uid <= 0)
+		  AND COALESCE(remote_id, '') = ''
 		  AND sender_key = ?
 		ORDER BY id DESC
 		LIMIT 32
 	`, accountID, senderKey)
 	if err != nil {
-		return 0, 0, 0, 0, false
+		return 0, 0, 0, "", 0, false
 	}
 	defer rows.Close()
 
@@ -416,10 +465,11 @@ func findMatchingOutboundRecordTx(
 	bestDelta := maxDrift + time.Second
 	for rows.Next() {
 		var id, uid, rUID int64
+		var rRemoteID string
 		var hasAtt int
 		var candSubj, candBody string
 		var candTime time.Time
-		if sErr := rows.Scan(&id, &uid, &rUID, &hasAtt, &candSubj, &candBody, &candTime); sErr != nil {
+		if sErr := rows.Scan(&id, &uid, &rUID, &rRemoteID, &hasAtt, &candSubj, &candBody, &candTime); sErr != nil {
 			continue
 		}
 		if hasAtt != wantHasAtt {
@@ -442,12 +492,13 @@ func findMatchingOutboundRecordTx(
 			matchID = id
 			matchUID = uid
 			matchRemoteUID = rUID
+			matchRemoteID = rRemoteID
 			matchHasAtt = hasAtt
 			bestDelta = delta
 			found = true
 		}
 	}
-	return matchID, matchUID, matchRemoteUID, matchHasAtt, found
+	return matchID, matchUID, matchRemoteUID, matchRemoteID, matchHasAtt, found
 }
 
 // SaveMessage 幂等保存单封邮件及其附件，返回 (messageID, insertedNew, error)
@@ -461,15 +512,159 @@ func (s *Store) SaveMessage(in MessageInsert) (int64, bool, error) {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	mbox := strings.TrimSpace(in.Mailbox)
-	if mbox == "" {
-		mbox = "INBOX"
+	msgID, inserted, err := s.saveMessageTx(tx, in)
+	if err != nil {
+		return 0, false, err
 	}
-	storageUID := computeStorageUID(mbox, in.UID)
+	if err := tx.Commit(); err != nil {
+		return 0, false, err
+	}
+	return msgID, inserted, nil
+}
+
+// SaveMessagesBatch 在单个写锁与单个 SQL 事务内批量保存多封邮件（去重/原地绑定/附件写入全量原子），返回真正新插入的消息 ID 与摘要
+func (s *Store) SaveMessagesBatch(items []MessageInsert) ([]int64, []MessageSummary, error) {
+	if len(items) == 0 {
+		return []int64{}, []MessageSummary{}, nil
+	}
+	var insertedIDs []int64
+	err := func() error {
+		s.writeMu.Lock()
+		defer s.writeMu.Unlock()
+
+		tx, err := s.writeDB.Begin()
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback() }()
+		insertedIDs = make([]int64, 0, len(items))
+		for _, in := range items {
+			id, inserted, sErr := s.saveMessageTx(tx, in)
+			if sErr != nil {
+				return sErr
+			}
+			if inserted {
+				insertedIDs = append(insertedIDs, id)
+			}
+		}
+		return tx.Commit()
+	}()
+	if err != nil {
+		return nil, nil, err
+	}
+	summaries := make([]MessageSummary, 0, len(insertedIDs))
+	for _, id := range insertedIDs {
+		row := s.readDB.QueryRow(fmt.Sprintf(`
+			SELECT %s
+			FROM messages m
+			JOIN accounts a ON a.id = m.account_id
+			WHERE m.id = ?
+		`, messageSummaryColumns("m", "a")), id)
+		summary, err := scanMessageSummary(row)
+		if err != nil {
+			return nil, nil, err
+		}
+		summaries = append(summaries, summary)
+	}
+	return insertedIDs, summaries, nil
+}
+
+func (s *Store) saveMessageTx(tx *sql.Tx, in MessageInsert) (int64, bool, error) {
+	mbox := normalizeMailbox(in.Mailbox)
+	transport := strings.ToLower(strings.TrimSpace(in.Transport))
+	if transport == "" {
+		transport = "imap"
+	}
+	remoteID := strings.TrimSpace(in.RemoteID)
+	deliveredTo := strings.TrimSpace(in.DeliveredTo)
+	cleanMsgID := NormalizeMessageID(in.MessageID)
+	direction := strings.ToLower(strings.TrimSpace(in.Direction))
+	if direction == "" {
+		direction = "inbound"
+	}
+
+	var storageUID int64
+	if transport == "graph" && remoteID != "" {
+		// a) Graph 外部唯一 ID 幂等命中：不重复插邮件，但补齐或刷新附件元数据（支持修复历史缺失与后续新增附件）
+		var existingID int64
+		err := tx.QueryRow(`SELECT id FROM messages WHERE account_id = ? AND remote_id = ?`, in.AccountID, remoteID).Scan(&existingID)
+		if err == nil {
+			// 本轮拉到了完整远端附件列表时，以远端为准对账并清理孤儿附件；
+			// 列表为空时不做破坏性清理（批量去重项或元数据拉取失败都可能是空列表），等待下次同步补齐。
+			authoritative := len(in.Attachments) > 0
+			if aErr := reconcileGraphAttachmentsTx(tx, existingID, in.Attachments, authoritative); aErr != nil {
+				return 0, false, aErr
+			}
+			// Graph ImmutableId 跨文件夹移动（INBOX <-> Junk）后 remote_id 不变：恢复软删状态并同步归属文件夹/已读/星标
+			if _, uErr := tx.Exec(`
+				UPDATE messages
+				SET is_deleted = 0,
+					mailbox = ?,
+					is_read = ?,
+					is_starred = ?
+				WHERE id = ?
+			`, mbox, boolToInt(in.IsRead || direction == "outbound"), boolToInt(in.IsStarred), existingID); uErr != nil {
+				return 0, false, fmt.Errorf("恢复 Graph 邮件归属与状态失败: %w", uErr)
+			}
+			// 仅在远端明确返回 hasAttachments 字段时更新标记，避免局部 delta 缺字段时把 has_attachments 误清为 0
+			if in.HasAttachmentsKnown || in.HasAttachments {
+				if _, hErr := tx.Exec(`UPDATE messages SET has_attachments = ? WHERE id = ?`, boolToInt(in.HasAttachments), existingID); hErr != nil {
+					return 0, false, fmt.Errorf("更新 Graph 邮件附件标记失败: %w", hErr)
+				}
+			}
+			return existingID, false, nil
+		}
+		if err != sql.ErrNoRows {
+			return 0, false, err
+		}
+		// b) 同账号同方向历史 IMAP 记录按 Internet-Message-ID 原地绑定升级为 Graph，阻断重复入库且不误吞自发自收对端副本
+		if cleanMsgID != "" {
+			var legacyID int64
+			qErr := tx.QueryRow(`
+				SELECT id FROM messages
+				WHERE account_id = ? AND remote_id = ''
+				  AND COALESCE(LOWER(TRIM(direction)), 'inbound') = ?
+				  AND LOWER(TRIM(message_id, '<> ')) = LOWER(?)
+				ORDER BY id ASC LIMIT 1
+			`, in.AccountID, direction, cleanMsgID).Scan(&legacyID)
+			if qErr == nil {
+				if _, uErr := tx.Exec(`
+					UPDATE messages
+					SET transport = 'graph',
+						remote_id = ?,
+						delivered_to = CASE WHEN TRIM(delivered_to) = '' AND ? != '' THEN ? ELSE delivered_to END,
+						has_attachments = ?
+					WHERE id = ?
+				`, remoteID, deliveredTo, deliveredTo, boolToInt(in.HasAttachments), legacyID); uErr != nil {
+					return 0, false, fmt.Errorf("原地升级存量 IMAP 邮件为 Graph 记录失败: %w", uErr)
+				}
+				// 以 Graph 远端附件列表为准做一次完整对账：绑定远端 ID、补齐新增附件、清理已不存在的孤儿附件，
+				// 避免旧版按 filename+size 弱匹配造成的重复、漏绑与孤儿记录。附件元数据拉取失败（HasAttachments=true 但列表为空）时保留存量。
+				authoritative := len(in.Attachments) > 0 || !in.HasAttachments
+				if aErr := reconcileGraphAttachmentsTx(tx, legacyID, in.Attachments, authoritative); aErr != nil {
+					return 0, false, fmt.Errorf("原地升级存量 IMAP 邮件附件失败: %w", aErr)
+				}
+				return legacyID, false, nil
+			}
+			if qErr != sql.ErrNoRows {
+				return 0, false, qErr
+			}
+		}
+		// c) 全新 Graph 邮件且无 UID 时分配账号专属递减负数 UID，避免与 IMAP 正数 UID 冲突
+		if in.UID == 0 {
+			if err := tx.QueryRow(`SELECT COALESCE(MIN(uid), 0) - 1 FROM messages WHERE account_id = ? AND uid < 0`, in.AccountID).Scan(&storageUID); err != nil {
+				return 0, false, fmt.Errorf("分配 Graph 负数 UID 失败: %w", err)
+			}
+		} else {
+			storageUID = computeStorageUID(mbox, in.UID)
+		}
+	} else {
+		storageUID = computeStorageUID(mbox, in.UID)
+	}
 
 	var existingID int64
 	var existingOTP, existingVerify string
-	err = tx.QueryRow(`SELECT id, otp_code, verify_url FROM messages WHERE account_id = ? AND uid = ?`, in.AccountID, storageUID).Scan(&existingID, &existingOTP, &existingVerify)
+	err := tx.QueryRow(`SELECT id, otp_code, verify_url FROM messages WHERE account_id = ? AND uid = ?`, in.AccountID, storageUID).Scan(&existingID, &existingOTP, &existingVerify)
 	if err == nil {
 		// 二次同步自愈：若历史入库时未提取出验证码/确认链接而本次同步已识别，原地补写
 		if (existingOTP == "" && in.OTPCode != "") || (existingVerify == "" && in.VerifyURL != "") {
@@ -489,12 +684,7 @@ func (s *Store) SaveMessage(in MessageInsert) (int64, bool, error) {
 					otp_platform = CASE WHEN TRIM(otp_platform) = '' AND ? != '' THEN ? ELSE otp_platform END
 				WHERE id = ?
 			`, in.OTPCode, in.OTPCode, in.VerifyURL, in.VerifyURL, healTTL, healTTL, healPlat, healPlat, existingID); uErr != nil {
-				_ = tx.Rollback()
 				return 0, false, fmt.Errorf("补写邮件验证码元数据失败: %w", uErr)
-			}
-			if cErr := tx.Commit(); cErr != nil {
-				_ = tx.Rollback()
-				return 0, false, cErr
 			}
 		}
 		return existingID, false, nil
@@ -507,23 +697,19 @@ func (s *Store) SaveMessage(in MessageInsert) (int64, bool, error) {
 	if receivedAt.IsZero() {
 		receivedAt = time.Now().UTC()
 	}
-	direction := strings.TrimSpace(in.Direction)
-	if direction == "" {
-		direction = "inbound"
-	}
-	cleanMsgID := NormalizeMessageID(in.MessageID)
-	senderKey := ComputeConversationKey(direction, in.FromAddress, in.FromName, in.ToAddress)
+	senderKey := normalizeSenderKey(ComputeConversationKey(direction, in.FromAddress, in.FromName, in.ToAddress))
 
 	// 出站邮件（Sent 同步回拉）按同账号 + direction='outbound' 去重合并：
 	// 1. 支持精确 Message-ID、服务端加前缀改写（如腾讯企业邮 "<HEX>+<orig>"）及彻底重写 Message-ID 时的未绑定临时记录 1-to-1 指纹兜底；
 	// 2. 若命中本地刚通过 SMTP 发送的负数临时 UID 记录，原地升级绑定远端文件夹、真实 UID 与远端最终 Message-ID，保留原主键 ID、软删状态与本地附件；
 	// 3. 严格限定 direction='outbound'，确保“自己给自己发邮件”时 INBOX 收件副本不会被误吞。
 	if strings.EqualFold(direction, "outbound") {
-		matchID, matchUID, matchRemoteUID, matchHasAtt, matched := findMatchingOutboundRecordTx(
+		matchID, matchUID, matchRemoteUID, matchRemoteID, matchHasAtt, matched := findMatchingOutboundRecordTx(
 			tx,
 			in.AccountID,
 			cleanMsgID,
 			in.UID,
+			remoteID,
 			senderKey,
 			in.Subject,
 			in.TextBody,
@@ -531,7 +717,7 @@ func (s *Store) SaveMessage(in MessageInsert) (int64, bool, error) {
 			receivedAt,
 		)
 		if matched && matchID > 0 {
-			if matchUID < 0 || matchRemoteUID <= 0 {
+			if (matchUID < 0 || matchRemoteUID <= 0) && matchRemoteID == "" {
 				if _, uErr := tx.Exec(`
 					UPDATE messages
 					SET mailbox = ?,
@@ -544,7 +730,10 @@ func (s *Store) SaveMessage(in MessageInsert) (int64, bool, error) {
 						cc_address = CASE WHEN TRIM(cc_address) = '' AND ? != '' THEN ? ELSE cc_address END,
 						reply_to = CASE WHEN TRIM(reply_to) = '' AND ? != '' THEN ? ELSE reply_to END,
 						in_reply_to = CASE WHEN TRIM(in_reply_to) = '' AND ? != '' THEN ? ELSE in_reply_to END,
-						references_header = CASE WHEN TRIM(references_header) = '' AND ? != '' THEN ? ELSE references_header END
+						references_header = CASE WHEN TRIM(references_header) = '' AND ? != '' THEN ? ELSE references_header END,
+						transport = CASE WHEN ? = 'graph' THEN 'graph' ELSE transport END,
+						remote_id = CASE WHEN ? != '' THEN ? ELSE remote_id END,
+						delivered_to = CASE WHEN TRIM(delivered_to) = '' AND ? != '' THEN ? ELSE delivered_to END
 					WHERE id = ?
 				`,
 					mbox,
@@ -564,17 +753,32 @@ func (s *Store) SaveMessage(in MessageInsert) (int64, bool, error) {
 					strings.TrimSpace(in.InReplyTo),
 					strings.TrimSpace(in.References),
 					strings.TrimSpace(in.References),
+					transport,
+					remoteID,
+					remoteID,
+					deliveredTo,
+					deliveredTo,
 					matchID,
 				); uErr != nil {
 					return 0, false, fmt.Errorf("升级绑定已发送邮件远端 UID 失败: %w", uErr)
 				}
-				if matchHasAtt == 0 && len(in.Attachments) > 0 {
+				if transport == "graph" && remoteID != "" {
+					// 本地 SMTP 发件记录或存量 IMAP 已发送记录升级为 Graph 时，统一按远端附件列表对账，
+					// 既补绑本地已有附件的 remote_att_id，也补齐远端新增附件并清理孤儿记录。
+					authoritative := len(in.Attachments) > 0 || !in.HasAttachments
+					if aErr := reconcileGraphAttachmentsTx(tx, matchID, in.Attachments, authoritative); aErr != nil {
+						return 0, false, fmt.Errorf("补齐已发送邮件附件元数据失败: %w", aErr)
+					}
+					if _, hErr := tx.Exec(`UPDATE messages SET has_attachments = ? WHERE id = ?`, boolToInt(in.HasAttachments), matchID); hErr != nil {
+						return 0, false, fmt.Errorf("更新已发送邮件附件标记失败: %w", hErr)
+					}
+				} else if matchHasAtt == 0 && len(in.Attachments) > 0 {
 					for _, att := range in.Attachments {
 						if _, aErr := tx.Exec(`
 							INSERT INTO attachments (
 								message_id, part_id, encoding, filename, content_type,
-								content_id, is_inline, size, local_path
-							) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+								content_id, is_inline, size, local_path, remote_att_id
+							) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 						`,
 							matchID,
 							att.PartID,
@@ -585,6 +789,7 @@ func (s *Store) SaveMessage(in MessageInsert) (int64, bool, error) {
 							boolToInt(att.IsInline),
 							att.Size,
 							att.LocalPath,
+							strings.TrimSpace(att.RemoteAttID),
 						); aErr != nil {
 							return 0, false, fmt.Errorf("补齐已发送邮件附件元数据失败: %w", aErr)
 						}
@@ -594,9 +799,6 @@ func (s *Store) SaveMessage(in MessageInsert) (int64, bool, error) {
 							return 0, false, fmt.Errorf("更新已发送邮件附件标记失败: %w", hErr)
 						}
 					}
-				}
-				if cErr := tx.Commit(); cErr != nil {
-					return 0, false, cErr
 				}
 			}
 			return matchID, false, nil
@@ -626,8 +828,9 @@ func (s *Store) SaveMessage(in MessageInsert) (int64, bool, error) {
 			account_id, mailbox, uid, remote_uid, message_id, subject, from_name, from_address,
 			to_address, cc_address, reply_to, in_reply_to, references_header, sender_key, received_at,
 			snippet, text_body, html_body, otp_code, verify_url, otp_ttl_sec, otp_platform, direction, is_read, is_starred,
-			is_deleted, has_attachments, raw_size, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+			is_deleted, has_attachments, raw_size, created_at, transport, remote_id, delivered_to,
+			list_unsubscribe, list_unsubscribe_post, dkim_status
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		in.AccountID,
 		mbox,
@@ -657,6 +860,12 @@ func (s *Store) SaveMessage(in MessageInsert) (int64, bool, error) {
 		boolToInt(in.HasAttachments),
 		in.RawSize,
 		time.Now().UTC(),
+		transport,
+		remoteID,
+		deliveredTo,
+		strings.TrimSpace(in.ListUnsubscribe),
+		strings.TrimSpace(in.ListUnsubscribePost),
+		strings.TrimSpace(in.DKIMStatus),
 	)
 	if err != nil {
 		return 0, false, fmt.Errorf("插入邮件失败: %w", err)
@@ -667,8 +876,8 @@ func (s *Store) SaveMessage(in MessageInsert) (int64, bool, error) {
 		_, err := tx.Exec(`
 			INSERT INTO attachments (
 				message_id, part_id, encoding, filename, content_type,
-				content_id, is_inline, size, local_path
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+				content_id, is_inline, size, local_path, remote_att_id
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`,
 			msgID,
 			att.PartID,
@@ -679,16 +888,197 @@ func (s *Store) SaveMessage(in MessageInsert) (int64, bool, error) {
 			boolToInt(att.IsInline),
 			att.Size,
 			att.LocalPath,
+			strings.TrimSpace(att.RemoteAttID),
 		)
 		if err != nil {
 			return 0, false, fmt.Errorf("插入附件元数据失败: %w", err)
 		}
 	}
 
-	if err := tx.Commit(); err != nil {
-		return 0, false, err
-	}
 	return msgID, true, nil
+}
+
+// upsertGraphAttachmentsTx 按 remote_att_id 幂等补齐/刷新 Graph 邮件附件元数据。
+// 用于已有 Graph 邮件再次出现在 delta 同步中时补回附件（包括修复旧版本因集合 $select 失败导致的附件缺失），
+// 同时保留用户已下载缓存到本地的 local_path，并尽量复用尚未绑定远端 ID 的存量 IMAP 附件行避免重复插入。
+func upsertGraphAttachmentsTx(tx *sql.Tx, messageID int64, attachments []Attachment) error {
+	return reconcileGraphAttachmentsTx(tx, messageID, attachments, false)
+}
+
+type existingAttachmentRow struct {
+	id          int64
+	partID      string
+	encoding    string
+	filename    string
+	contentType string
+	contentID   string
+	isInline    bool
+	size        int64
+	localPath   string
+	remoteAttID string
+}
+
+func normalizeAttachmentFilenameKey(s string) string {
+	return strings.ToLower(strings.TrimSpace(s))
+}
+
+func normalizeAttachmentContentID(s string) string {
+	return strings.ToLower(strings.Trim(strings.TrimSpace(s), "<> "))
+}
+
+// scoreLegacyAttachmentMatch 为尚未绑定 remote_att_id 的存量 IMAP 附件与 Graph 远端附件估算匹配分：
+// Content-ID 一致优先，其次文件名+大小，再到文件名相近与类型+大小兜底。
+func scoreLegacyAttachmentMatch(ex existingAttachmentRow, in Attachment) int {
+	score := 0
+	inCID := normalizeAttachmentContentID(in.ContentID)
+	exCID := normalizeAttachmentContentID(ex.contentID)
+	if inCID != "" && inCID == exCID {
+		score += 100
+	}
+	inName := normalizeAttachmentFilenameKey(in.Filename)
+	exName := normalizeAttachmentFilenameKey(ex.filename)
+	nameEqual := inName != "" && inName == exName
+	sizeEqual := in.Size > 0 && ex.size > 0 && in.Size == ex.size
+	switch {
+	case nameEqual && sizeEqual:
+		score += 80
+	case nameEqual && (in.Size <= 0 || ex.size <= 0):
+		score += 50
+	case nameEqual:
+		score += 30
+	}
+	if sizeEqual && strings.EqualFold(strings.TrimSpace(in.ContentType), strings.TrimSpace(ex.contentType)) && strings.TrimSpace(in.ContentType) != "" {
+		score += 15
+	}
+	return score
+}
+
+// reconcileGraphAttachmentsTx 以 Graph 远端附件列表为准对账本地附件：
+//  1. 先按 remote_att_id 精确匹配已绑定附件；
+//  2. 再对存量未绑定行（remote_att_id=”）按内容特征启发式匹配并补绑远端 ID，避免同附件重复插入；
+//  3. 未能匹配的远端附件插入新行；
+//  4. deleteUnmatched=true 时删除远端已不存在的本地孤儿附件。
+func reconcileGraphAttachmentsTx(tx *sql.Tx, messageID int64, attachments []Attachment, deleteUnmatched bool) error {
+	if messageID <= 0 {
+		return nil
+	}
+	if len(attachments) == 0 && !deleteUnmatched {
+		return nil
+	}
+	rows, err := tx.Query(`
+		SELECT id, COALESCE(part_id, ''), COALESCE(encoding, ''), COALESCE(filename, ''), COALESCE(content_type, ''),
+		       COALESCE(content_id, ''), COALESCE(is_inline, 0), COALESCE(size, 0), COALESCE(local_path, ''), COALESCE(remote_att_id, '')
+		FROM attachments
+		WHERE message_id = ?
+		ORDER BY id ASC
+	`, messageID)
+	if err != nil {
+		return fmt.Errorf("读取已有 Graph 附件失败: %w", err)
+	}
+	existing := make([]existingAttachmentRow, 0, 4)
+	for rows.Next() {
+		var row existingAttachmentRow
+		var inline int
+		if sErr := rows.Scan(&row.id, &row.partID, &row.encoding, &row.filename, &row.contentType,
+			&row.contentID, &inline, &row.size, &row.localPath, &row.remoteAttID); sErr != nil {
+			_ = rows.Close()
+			return fmt.Errorf("扫描已有 Graph 附件失败: %w", sErr)
+		}
+		row.isInline = inline != 0
+		row.remoteAttID = strings.TrimSpace(row.remoteAttID)
+		existing = append(existing, row)
+	}
+	if rErr := rows.Err(); rErr != nil {
+		_ = rows.Close()
+		return fmt.Errorf("遍历已有 Graph 附件失败: %w", rErr)
+	}
+	_ = rows.Close()
+
+	used := make([]bool, len(existing))
+	byRemote := make(map[string]int, len(existing))
+	for idx := range existing {
+		if rid := existing[idx].remoteAttID; rid != "" {
+			if _, exists := byRemote[rid]; !exists {
+				byRemote[rid] = idx
+			}
+		}
+	}
+	seenIncoming := make(map[string]bool, len(attachments))
+	for _, att := range attachments {
+		rid := strings.TrimSpace(att.RemoteAttID)
+		if rid == "" || seenIncoming[rid] {
+			continue
+		}
+		seenIncoming[rid] = true
+		cleanContentID := strings.Trim(att.ContentID, "<> ")
+		incomingLocalPath := strings.TrimSpace(att.LocalPath)
+
+		matchIdx := -1
+		if idx, ok := byRemote[rid]; ok && !used[idx] {
+			matchIdx = idx
+		}
+		if matchIdx < 0 {
+			bestScore := 0
+			for idx := range existing {
+				if used[idx] || existing[idx].remoteAttID != "" {
+					continue
+				}
+				score := scoreLegacyAttachmentMatch(existing[idx], att)
+				if score > bestScore {
+					bestScore = score
+					matchIdx = idx
+				}
+			}
+		}
+
+		if matchIdx >= 0 {
+			row := existing[matchIdx]
+			used[matchIdx] = true
+			nextLocal := row.localPath
+			if nextLocal == "" && incomingLocalPath != "" {
+				nextLocal = incomingLocalPath
+			}
+			nextPartID := att.PartID
+			if strings.TrimSpace(nextPartID) == "" {
+				nextPartID = row.partID
+			}
+			nextEncoding := att.Encoding
+			if strings.TrimSpace(nextEncoding) == "" && strings.TrimSpace(row.encoding) != "" {
+				nextEncoding = row.encoding
+			}
+			if _, uErr := tx.Exec(`
+				UPDATE attachments
+				SET part_id = ?, encoding = ?, filename = ?, content_type = ?,
+					content_id = ?, is_inline = ?, size = ?, local_path = ?, remote_att_id = ?
+				WHERE id = ?
+			`, nextPartID, nextEncoding, att.Filename, att.ContentType,
+				cleanContentID, boolToInt(att.IsInline), att.Size, nextLocal, rid, row.id); uErr != nil {
+				return fmt.Errorf("刷新 Graph 附件元数据失败: %w", uErr)
+			}
+			continue
+		}
+		if _, iErr := tx.Exec(`
+			INSERT INTO attachments (
+				message_id, part_id, encoding, filename, content_type,
+				content_id, is_inline, size, local_path, remote_att_id
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`, messageID, att.PartID, att.Encoding, att.Filename, att.ContentType,
+			cleanContentID, boolToInt(att.IsInline), att.Size, incomingLocalPath, rid); iErr != nil {
+			return fmt.Errorf("补齐 Graph 附件元数据失败: %w", iErr)
+		}
+	}
+
+	if deleteUnmatched {
+		for idx := range existing {
+			if used[idx] {
+				continue
+			}
+			if _, dErr := tx.Exec(`DELETE FROM attachments WHERE id = ?`, existing[idx].id); dErr != nil {
+				return fmt.Errorf("清理孤儿附件失败: %w", dErr)
+			}
+		}
+	}
+	return nil
 }
 
 // SaveOutboundMessage 将本地通过 SMTP 发出的邮件写入数据库（分配负数递增本地 UID 避免与远端 IMAP UID 冲突）
@@ -713,16 +1103,13 @@ func (s *Store) SaveOutboundMessage(in MessageInsert) (*MessageSummary, error) {
 			localUID = minUID.Int64 - 1
 		}
 
-		mbox := strings.TrimSpace(in.Mailbox)
-		if mbox == "" {
-			mbox = "Sent"
-		}
+		mbox := normalizeMailboxWithDefault(in.Mailbox, "Sent")
 		cleanMsgID := NormalizeMessageID(in.MessageID)
 		receivedAt := in.ReceivedAt.UTC()
 		if receivedAt.IsZero() {
 			receivedAt = time.Now().UTC()
 		}
-		outSenderKey := ComputeConversationKey("outbound", in.FromAddress, in.FromName, in.ToAddress)
+		outSenderKey := normalizeSenderKey(ComputeConversationKey("outbound", in.FromAddress, in.FromName, in.ToAddress))
 
 		res, err := tx.Exec(`
 			INSERT INTO messages (
@@ -870,10 +1257,7 @@ func (s *Store) BindOutboundRemoteUID(msgID int64, mailbox string, remoteUID uin
 	if msgID <= 0 || remoteUID == 0 {
 		return nil
 	}
-	mbox := strings.TrimSpace(mailbox)
-	if mbox == "" {
-		mbox = "Sent"
-	}
+	mbox := normalizeMailboxWithDefault(mailbox, "Sent")
 	storageUID := computeStorageUID(mbox, remoteUID)
 
 	s.writeMu.Lock()
@@ -904,7 +1288,7 @@ func (s *Store) BindOutboundRemoteUID(msgID int64, mailbox string, remoteUID uin
 
 	if _, err := tx.Exec(`
 		UPDATE messages
-		SET mailbox = ?, uid = ?, remote_uid = ?
+		SET mailbox = ?, sender_key = LOWER(TRIM(sender_key)), uid = ?, remote_uid = ?
 		WHERE id = ?
 	`, mbox, storageUID, int64(remoteUID), msgID); err != nil {
 		return err
@@ -914,12 +1298,13 @@ func (s *Store) BindOutboundRemoteUID(msgID int64, mailbox string, remoteUID uin
 
 func messageSummaryColumns(msgAlias, accAlias string) string {
 	return fmt.Sprintf(
-		"%[1]s.id, %[1]s.account_id, %[2]s.email, %[2]s.display_name, %[2]s.provider, "+
+		"%[1]s.id, %[1]s.account_id, %[2]s.email, %[2]s.display_name, %[2]s.provider, COALESCE(%[2]s.proxy_mode, 'auto_proxy'), "+
 			"%[1]s.mailbox, %[1]s.uid, %[1]s.remote_uid, %[1]s.message_id, %[1]s.subject, %[1]s.from_name, %[1]s.from_address, "+
 			"%[1]s.to_address, %[1]s.cc_address, %[1]s.reply_to, %[1]s.received_at, %[1]s.snippet, %[1]s.otp_code, %[1]s.verify_url, "+
 			"%[1]s.otp_ttl_sec, %[1]s.otp_platform, %[1]s.otp_consumed_at, %[1]s.otp_consumed_by, %[1]s.direction, "+
 			"%[1]s.sender_key, CASE WHEN EXISTS (SELECT 1 FROM sender_prefs sp_blk WHERE sp_blk.sender_key = %[1]s.sender_key AND sp_blk.is_blocked = 1) THEN 1 ELSE 0 END, "+
-			"%[1]s.is_read, %[1]s.is_starred, %[1]s.has_attachments, %[1]s.raw_size",
+			"%[1]s.is_read, %[1]s.is_starred, %[1]s.has_attachments, %[1]s.raw_size, "+
+			"COALESCE(%[1]s.transport, 'imap'), COALESCE(%[1]s.remote_id, ''), COALESCE(%[1]s.delivered_to, ''), COALESCE(%[2]s.exclude_from_unified, 0)",
 		msgAlias, accAlias,
 	)
 }
@@ -927,15 +1312,16 @@ func messageSummaryColumns(msgAlias, accAlias string) string {
 func scanMessageSummary(sc rowScanner, extraDest ...any) (MessageSummary, error) {
 	var item MessageSummary
 	var uid, remoteUID int64
-	var isBlocked, isRead, isStarred, hasAtt int
-	dest := make([]any, 0, 30+len(extraDest))
+	var isBlocked, isRead, isStarred, hasAtt, excludeFromUnified int
+	dest := make([]any, 0, 35+len(extraDest))
 	dest = append(dest,
-		&item.ID, &item.AccountID, &item.AccountEmail, &item.AccountName, &item.AccountProvider,
+		&item.ID, &item.AccountID, &item.AccountEmail, &item.AccountName, &item.AccountProvider, &item.AccountProxyMode,
 		&item.Mailbox, &uid, &remoteUID, &item.MessageID, &item.Subject, &item.FromName, &item.FromAddress,
 		&item.ToAddress, &item.CcAddress, &item.ReplyTo, &item.ReceivedAt, &item.Snippet, &item.OTPCode, &item.VerifyURL,
 		&item.OTPTTLSec, &item.OTPPlatform, &item.OTPConsumedAt, &item.OTPConsumedBy, &item.Direction,
 		&item.SenderKey, &isBlocked,
 		&isRead, &isStarred, &hasAtt, &item.RawSize,
+		&item.Transport, &item.RemoteID, &item.DeliveredTo, &excludeFromUnified,
 	)
 	dest = append(dest, extraDest...)
 	if err := sc.Scan(dest...); err != nil {
@@ -955,33 +1341,39 @@ func scanMessageSummary(sc rowScanner, extraDest ...any) (MessageSummary, error)
 	item.IsRead = isRead != 0
 	item.IsStarred = isStarred != 0
 	item.HasAttachments = hasAtt != 0
+	if strings.TrimSpace(item.Transport) == "" {
+		item.Transport = "imap"
+	}
+	item.AccountExcludeFromUnified = excludeFromUnified != 0
 	return item, nil
 }
 
 // buildMessageQueryWhere 根据视图筛选条件构建共享 WHERE 子句与参数，供列表查询与精准一键已读共用
-func (s *Store) buildMessageQueryWhere(q MessageQuery) (whereSQL string, args []any, empty bool, err error) {
+func (s *Store) buildMessageQueryWhere(q MessageQuery) (whereSQL string, args []any, parsed ParsedSearchQuery, empty bool, err error) {
 	var folderKeys []string
 	if q.FolderID > 0 {
 		matchedKeys, foundFolder, fErr := s.resolveFolderMatchedSenderKeys(q.FolderID, q.AccountID)
 		if fErr != nil {
-			return "", nil, false, fErr
+			return "", nil, parsed, false, fErr
 		}
 		if !foundFolder || len(matchedKeys) == 0 {
-			return "", nil, true, nil
+			return "", nil, parsed, true, nil
 		}
 		folderKeys = matchedKeys
 	}
-	whereSQL, args = buildMessageQueryWhereWithFolderKeys(q, folderKeys)
-	return whereSQL, args, false, nil
+	whereSQL, args, parsed, err = buildMessageQueryWhereWithFolderKeys(q, folderKeys)
+	return whereSQL, args, parsed, false, err
 }
 
-func buildMessageQueryWhereWithFolderKeys(q MessageQuery, folderKeys []string) (whereSQL string, args []any) {
+func buildMessageQueryWhereWithFolderKeys(q MessageQuery, folderKeys []string) (whereSQL string, args []any, parsed ParsedSearchQuery, err error) {
 	var where []string
 
 	where = append(where, "m.is_deleted = 0")
 	if q.AccountID > 0 {
 		where = append(where, "m.account_id = ?")
 		args = append(args, q.AccountID)
+	} else if q.FolderID <= 0 {
+		where = append(where, "a.exclude_from_unified = 0")
 	}
 
 	senderKeyNorm := strings.ToLower(strings.TrimSpace(q.SenderKey))
@@ -1000,6 +1392,19 @@ func buildMessageQueryWhereWithFolderKeys(q MessageQuery, folderKeys []string) (
 	}
 
 	kw := strings.TrimSpace(q.Search)
+	// 先解析搜索语句：分词后没有任何有效过滤项（如仅输入空算子）时不得视为"已搜索"而跳过收件箱与屏蔽发件人隔离
+	var searchConds []string
+	var searchArgs []any
+	hasSearch := false
+	if kw != "" {
+		conds, sArgs, parsedQuery, searchErr := buildSearchConditions(kw)
+		if searchErr != nil {
+			return "", nil, parsedQuery, searchErr
+		}
+		parsed = parsedQuery
+		searchConds, searchArgs = conds, sArgs
+		hasSearch = len(conds) > 0
+	}
 	filterNorm := strings.ToLower(strings.TrimSpace(q.Filter))
 	if senderKeyNorm != "" {
 		// 指定联系人钻取视图默认包含与该联系人的全部收发往来，仅按轻量子筛过滤
@@ -1043,40 +1448,33 @@ func buildMessageQueryWhereWithFolderKeys(q MessageQuery, folderKeys []string) (
 		case "feedback":
 			where = append(where, sqlOfficialFeedbackCondition("m", "a"))
 		default:
-			if kw == "" {
+			if !hasSearch {
 				where = append(where, sqlInboxCondition("m"))
 			}
 		}
 	}
 
-	if kw != "" {
-		// SQLite trigram FTS5 在字符数 >= 3 时走倒排索引，短于 3 字符走 LIKE 精确子串匹配
-		if utf8.RuneCountInString(kw) >= 3 {
-			escaped := `"` + strings.ReplaceAll(kw, `"`, `""`) + `"`
-			like := "%" + kw + "%"
-			where = append(where, "(m.id IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?) OR a.email LIKE ? OR m.cc_address LIKE ?)")
-			args = append(args, escaped, like, like)
-		} else {
-			like := "%" + kw + "%"
-			where = append(where, "(m.subject LIKE ? OR m.from_name LIKE ? OR m.from_address LIKE ? OR m.to_address LIKE ? OR m.cc_address LIKE ? OR m.text_body LIKE ? OR m.otp_code LIKE ? OR a.email LIKE ?)")
-			args = append(args, like, like, like, like, like, like, like, like)
-		}
+	if hasSearch {
+		where = append(where, searchConds...)
+		args = append(args, searchArgs...)
 	}
 
 	whereSQL = strings.Join(where, " AND ")
-	return whereSQL, args
+	return whereSQL, args, parsed, nil
 }
 
 // MarkQueryRead 将符合指定视图筛选条件（账号、文件夹、发件人、过滤条件、搜索关键词）的未读邮件一键标为已读
 func (s *Store) MarkQueryRead(q MessageQuery) ([]MessageFlagTarget, error) {
 	collectUnreadIDs := func(whereSQL string, args []any, idSeen map[int64]struct{}, ids *[]int64) error {
+		qCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
 		query := fmt.Sprintf(`
 			SELECT m.id
 			FROM messages m
 			JOIN accounts a ON a.id = m.account_id
 			WHERE %s AND m.is_read = 0 AND m.direction != 'outbound'
 		`, whereSQL)
-		rows, err := s.readDB.Query(query, args...)
+		rows, err := s.readDB.QueryContext(qCtx, query, args...)
 		if err != nil {
 			return err
 		}
@@ -1115,13 +1513,16 @@ func (s *Store) MarkQueryRead(q MessageQuery) ([]MessageFlagTarget, error) {
 			if end > len(matchedKeys) {
 				end = len(matchedKeys)
 			}
-			whereSQL, args := buildMessageQueryWhereWithFolderKeys(q, matchedKeys[start:end])
+			whereSQL, args, _, buildErr := buildMessageQueryWhereWithFolderKeys(q, matchedKeys[start:end])
+			if buildErr != nil {
+				return nil, buildErr
+			}
 			if err := collectUnreadIDs(whereSQL, args, idSeen, &ids); err != nil {
 				return nil, err
 			}
 		}
 	} else {
-		whereSQL, args, empty, err := s.buildMessageQueryWhere(q)
+		whereSQL, args, _, empty, err := s.buildMessageQueryWhere(q)
 		if err != nil {
 			return nil, err
 		}
@@ -1148,12 +1549,19 @@ func (s *Store) ListMessages(q MessageQuery) ([]MessageSummary, int, error) {
 		q.Offset = 0
 	}
 
-	whereSQL, args, empty, wErr := s.buildMessageQueryWhere(q)
+	whereSQL, args, parsedSearch, empty, wErr := s.buildMessageQueryWhere(q)
 	if wErr != nil {
 		return nil, 0, wErr
 	}
 	if empty {
 		return []MessageSummary{}, 0, nil
+	}
+
+	queryCtx := context.Background()
+	var cancel context.CancelFunc
+	if strings.TrimSpace(q.Search) != "" || parsedSearch.HasRegex {
+		queryCtx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
 	}
 
 	var total int
@@ -1163,7 +1571,7 @@ func (s *Store) ListMessages(q MessageQuery) ([]MessageSummary, int, error) {
 		JOIN accounts a ON a.id = m.account_id
 		WHERE %s
 	`, whereSQL)
-	if err := s.readDB.QueryRow(countSQL, args...).Scan(&total); err != nil {
+	if err := s.readDB.QueryRowContext(queryCtx, countSQL, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
 
@@ -1177,7 +1585,7 @@ func (s *Store) ListMessages(q MessageQuery) ([]MessageSummary, int, error) {
 	`, messageSummaryColumns("m", "a"), whereSQL)
 
 	listArgs := append(append([]any{}, args...), q.Limit, q.Offset)
-	rows, err := s.readDB.Query(listSQL, listArgs...)
+	rows, err := s.readDB.QueryContext(queryCtx, listSQL, listArgs...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -1201,7 +1609,8 @@ func (s *Store) GetMessage(id int64) (*MessageDetail, error) {
 		SELECT
 			%s,
 			m.in_reply_to, m.references_header,
-			m.text_body, m.html_body, m.translated_subject, m.translated_body, m.translated_html
+			m.text_body, m.html_body, m.translated_subject, m.translated_body, m.translated_html,
+			COALESCE(m.list_unsubscribe, ''), COALESCE(m.list_unsubscribe_post, ''), COALESCE(m.dkim_status, '')
 		FROM messages m
 		JOIN accounts a ON a.id = m.account_id
 		WHERE m.id = ? AND m.is_deleted = 0
@@ -1211,6 +1620,7 @@ func (s *Store) GetMessage(id int64) (*MessageDetail, error) {
 		s.readDB.QueryRow(query, id),
 		&d.InReplyTo, &d.References,
 		&d.TextBody, &d.HTMLBody, &d.TranslatedSubject, &d.TranslatedBody, &d.TranslatedHTML,
+		&d.ListUnsubscribe, &d.ListUnsubscribePost, &d.DKIMStatus,
 	)
 	if err == sql.ErrNoRows {
 		return nil, errors.New("邮件不存在或已删除")
@@ -1223,10 +1633,12 @@ func (s *Store) GetMessage(id int64) (*MessageDetail, error) {
 	d.HasTranslatedHTML = strings.TrimSpace(d.TranslatedHTML) != ""
 
 	attRows, err := s.readDB.Query(`
-		SELECT id, message_id, part_id, encoding, filename, content_type, content_id, is_inline, size, local_path
-		FROM attachments
-		WHERE message_id = ?
-		ORDER BY id ASC
+		SELECT att.id, att.message_id, COALESCE(m.transport, 'imap'), COALESCE(m.remote_id, ''), COALESCE(att.remote_att_id, ''),
+			att.part_id, att.encoding, att.filename, att.content_type, att.content_id, att.is_inline, att.size, att.local_path
+		FROM attachments att
+		JOIN messages m ON m.id = att.message_id
+		WHERE att.message_id = ?
+		ORDER BY att.id ASC
 	`, id)
 	if err != nil {
 		return nil, err
@@ -1238,10 +1650,14 @@ func (s *Store) GetMessage(id int64) (*MessageDetail, error) {
 		var a Attachment
 		var inline int
 		if err := attRows.Scan(
-			&a.ID, &a.MessageID, &a.PartID, &a.Encoding, &a.Filename,
+			&a.ID, &a.MessageID, &a.Transport, &a.MessageRemoteID, &a.RemoteAttID,
+			&a.PartID, &a.Encoding, &a.Filename,
 			&a.ContentType, &a.ContentID, &inline, &a.Size, &a.LocalPath,
 		); err != nil {
 			return nil, err
+		}
+		if strings.TrimSpace(a.Transport) == "" {
+			a.Transport = d.Transport
 		}
 		a.AccountID = d.AccountID
 		a.Mailbox = d.Mailbox
@@ -1266,6 +1682,7 @@ func (s *Store) GetAttachment(messageID, attID int64) (*Attachment, error) {
 	err := s.readDB.QueryRow(`
 		SELECT
 			att.id, att.message_id, m.account_id, m.mailbox, m.uid, m.remote_uid,
+			COALESCE(m.transport, 'imap'), COALESCE(m.remote_id, ''), COALESCE(att.remote_att_id, ''),
 			att.part_id, att.encoding, att.filename, att.content_type,
 			att.content_id, att.is_inline, att.size, att.local_path
 		FROM attachments att
@@ -1273,6 +1690,7 @@ func (s *Store) GetAttachment(messageID, attID int64) (*Attachment, error) {
 		WHERE att.message_id = ? AND att.id = ? AND m.is_deleted = 0
 	`, messageID, attID).Scan(
 		&a.ID, &a.MessageID, &a.AccountID, &a.Mailbox, &uid, &remoteUID,
+		&a.Transport, &a.MessageRemoteID, &a.RemoteAttID,
 		&a.PartID, &a.Encoding, &a.Filename, &a.ContentType,
 		&a.ContentID, &inline, &a.Size, &a.LocalPath,
 	)
@@ -1326,6 +1744,7 @@ func (s *Store) ListAttachmentsByMessageIDs(messageIDs []int64) ([]Attachment, e
 		rows, err := s.readDB.Query(fmt.Sprintf(`
 			SELECT
 				att.id, att.message_id, m.account_id, m.mailbox, m.uid, m.remote_uid,
+				COALESCE(m.transport, 'imap'), COALESCE(m.remote_id, ''), COALESCE(att.remote_att_id, ''),
 				att.part_id, att.encoding, att.filename, att.content_type,
 				att.content_id, att.is_inline, att.size, att.local_path
 			FROM attachments att
@@ -1342,6 +1761,7 @@ func (s *Store) ListAttachmentsByMessageIDs(messageIDs []int64) ([]Attachment, e
 			var inline int
 			if err := rows.Scan(
 				&a.ID, &a.MessageID, &a.AccountID, &a.Mailbox, &uid, &remoteUID,
+				&a.Transport, &a.MessageRemoteID, &a.RemoteAttID,
 				&a.PartID, &a.Encoding, &a.Filename, &a.ContentType,
 				&a.ContentID, &inline, &a.Size, &a.LocalPath,
 			); err != nil {
@@ -1387,11 +1807,13 @@ func (s *Store) SaveMessageTranslation(messageID int64, translatedSubject, trans
 	return err
 }
 
-// MessageFlagTarget 返回需要同步回远端 IMAP 服务器的账号、文件夹与真实 UID
+// MessageFlagTarget 返回需要同步回远端服务器（IMAP 或 Graph）的多态定位目标
 type MessageFlagTarget struct {
 	AccountID int64
+	Transport string
 	Mailbox   string
 	UID       uint32
+	RemoteID  string
 }
 
 // SetMessagesRead 批量修改邮件已读/未读状态并返回对应的远端同步目标
@@ -1407,6 +1829,37 @@ func (s *Store) SetMessagesStarred(ids []int64, starred bool) ([]MessageFlagTarg
 // SoftDeleteMessages 将邮件标为已删除（保留 UID 防止下次增量同步重复拉回，也可同步远端删除标记）
 func (s *Store) SoftDeleteMessages(ids []int64) ([]MessageFlagTarget, error) {
 	return s.updateMessageBoolColumn(ids, "is_deleted", true)
+}
+
+// SoftDeleteMessageByRemoteID 利用部分唯一索引 idx_messages_remote_id 按 (account_id, remote_id) 单点定位并软删除邮件；
+// mailbox 非空时限定归属文件夹，避免 Graph 跨箱移动后旧文件夹的 @removed 误删已落入新文件夹的同 remote_id 邮件。
+func (s *Store) SoftDeleteMessageByRemoteID(accountID int64, mailbox, remoteID string) (bool, error) {
+	rid := strings.TrimSpace(remoteID)
+	mb := strings.TrimSpace(mailbox)
+	if accountID <= 0 || rid == "" {
+		return false, nil
+	}
+	var msgID int64
+	var err error
+	if mb == "" {
+		err = s.readDB.QueryRow(
+			`SELECT id FROM messages WHERE account_id = ? AND remote_id = ? AND is_deleted = 0 LIMIT 1`,
+			accountID, rid,
+		).Scan(&msgID)
+	} else {
+		err = s.readDB.QueryRow(
+			`SELECT id FROM messages WHERE account_id = ? AND remote_id = ? AND is_deleted = 0 AND LOWER(TRIM(COALESCE(mailbox, 'INBOX'))) = LOWER(?) LIMIT 1`,
+			accountID, rid, mb,
+		).Scan(&msgID)
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	targets, err := s.SoftDeleteMessages([]int64{msgID})
+	return len(targets) > 0, err
 }
 
 // RestoreMessages 将已软删除的邮件无损恢复（供 5 秒 Undo 撤销删除使用）并返回对应的远端同步目标
@@ -1430,7 +1883,7 @@ func (s *Store) markConditionRead(accountID int64, condSQL string) ([]MessageFla
 	if accountID > 0 {
 		rows, err = s.readDB.Query(fmt.Sprintf(`SELECT m.id FROM messages m WHERE m.account_id = ? AND m.is_deleted = 0 AND m.is_read = 0 AND (%s)`, condSQL), accountID)
 	} else {
-		rows, err = s.readDB.Query(fmt.Sprintf(`SELECT m.id FROM messages m WHERE m.is_deleted = 0 AND m.is_read = 0 AND (%s)`, condSQL))
+		rows, err = s.readDB.Query(fmt.Sprintf(`SELECT m.id FROM messages m JOIN accounts a ON a.id = m.account_id WHERE m.is_deleted = 0 AND m.is_read = 0 AND a.exclude_from_unified = 0 AND (%s)`, condSQL))
 	}
 	if err != nil {
 		return nil, err
@@ -1492,19 +1945,33 @@ func (s *Store) updateMessageBoolColumn(ids []int64, col string, val bool) ([]Me
 		}
 		inClause := strings.Join(placeholders, ",")
 
-		rows, err := s.readDB.Query(fmt.Sprintf(`SELECT account_id, mailbox, uid, remote_uid FROM messages WHERE id IN (%s)`, inClause), idArgs...)
+		rows, err := s.readDB.Query(fmt.Sprintf(`SELECT account_id, COALESCE(transport, 'imap'), mailbox, uid, remote_uid, COALESCE(remote_id, '') FROM messages WHERE id IN (%s)`, inClause), idArgs...)
 		if err != nil {
 			return nil, err
 		}
 		for rows.Next() {
 			var t MessageFlagTarget
+			var transport string
 			var uid, remoteUID int64
-			if err := rows.Scan(&t.AccountID, &t.Mailbox, &uid, &remoteUID); err == nil {
+			if err := rows.Scan(&t.AccountID, &transport, &t.Mailbox, &uid, &remoteUID, &t.RemoteID); err == nil {
+				transport = strings.ToLower(strings.TrimSpace(transport))
+				if transport == "graph" {
+					t.RemoteID = strings.TrimSpace(t.RemoteID)
+					if t.RemoteID != "" {
+						if t.Mailbox == "" {
+							t.Mailbox = "INBOX"
+						}
+						t.Transport = "graph"
+						targets = append(targets, t)
+					}
+					continue
+				}
 				effUID := resolveEffectiveUID(uid, remoteUID)
 				if effUID > 0 {
 					if t.Mailbox == "" {
 						t.Mailbox = "INBOX"
 					}
+					t.Transport = "imap"
 					t.UID = effUID
 					targets = append(targets, t)
 				}
@@ -1551,9 +2018,8 @@ func (s *Store) GetOverviewCounts() (OverviewCounts, error) {
 	return s.GetOverviewCountsByAccount(0)
 }
 
-// GetOverviewCountsByAccount 返回全局（accountID <= 0）或指定单账号（accountID > 0）的侧边栏统计角标
-func (s *Store) GetOverviewCountsByAccount(accountID int64) (OverviewCounts, error) {
-	var c OverviewCounts
+// buildOverviewCountsByAccountSQL 构造全局（accountID <= 0）或指定单账号（accountID > 0）的侧边栏统计查询。
+func buildOverviewCountsByAccountSQL(accountID int64) (string, []any) {
 	inboxCond := sqlInboxCondition("m")
 	spamCond := sqlSpamCondition("m")
 	feedbackCond := sqlOfficialFeedbackCondition("m", "a")
@@ -1562,6 +2028,8 @@ func (s *Store) GetOverviewCountsByAccount(accountID int64) (OverviewCounts, err
 	if accountID > 0 {
 		whereClause += " AND m.account_id = ?"
 		args = append(args, accountID)
+	} else {
+		whereClause += " AND a.exclude_from_unified = 0"
 	}
 	query := fmt.Sprintf(`
 		SELECT
@@ -1578,6 +2046,13 @@ func (s *Store) GetOverviewCountsByAccount(accountID int64) (OverviewCounts, err
 		JOIN accounts a ON a.id = m.account_id
 		%[4]s
 	`, inboxCond, spamCond, feedbackCond, whereClause)
+	return query, args
+}
+
+// GetOverviewCountsByAccount 返回全局（accountID <= 0）或指定单账号（accountID > 0）的侧边栏统计角标
+func (s *Store) GetOverviewCountsByAccount(accountID int64) (OverviewCounts, error) {
+	var c OverviewCounts
+	query, args := buildOverviewCountsByAccountSQL(accountID)
 	err := s.readDB.QueryRow(query, args...).Scan(
 		&c.Total, &c.Unread, &c.OTP, &c.Starred, &c.Sent, &c.Spam, &c.SpamUnread,
 		&c.Feedback, &c.FeedbackUnread,

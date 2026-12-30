@@ -8,6 +8,7 @@ import {
   Loader2,
   Power,
   QrCode,
+  Send,
 } from 'lucide-react';
 import {
   ApiRequestError,
@@ -37,6 +38,8 @@ export interface MobileAndNotifySectionProps {
   lanUrls: string[];
   barkMasked: string;
   tgMasked: string;
+  ntfyMasked?: string;
+  webhookMasked?: string;
   serviceStatus: ServiceStatus | null;
   onPatchSettings: (patch: Partial<SystemSettings>) => void;
   onReplaceSettings: (next: SystemSettings) => void;
@@ -67,6 +70,8 @@ export const MobileAndNotifySection: React.FC<MobileAndNotifySectionProps> = ({
   lanUrls,
   barkMasked: _barkMasked,
   tgMasked: _tgMasked,
+  ntfyMasked = '',
+  webhookMasked = '',
   serviceStatus,
   onPatchSettings,
   onReplaceSettings,
@@ -104,6 +109,14 @@ export const MobileAndNotifySection: React.FC<MobileAndNotifySectionProps> = ({
   const [pairingLeftSec, setPairingLeftSec] = useState(0);
   const [copiedClaimUrl, triggerCopiedClaimUrl] = useTimedValue(false);
   const [copiedUrl, triggerCopiedUrl] = useTimedValue('');
+
+  const [testingNtfy, setTestingNtfy] = useState(false);
+  const [ntfyToast, triggerNtfyToast] = useTimedValue('');
+  const [ntfyErr, setNtfyErr] = useState('');
+
+  const [testingWebhook, setTestingWebhook] = useState(false);
+  const [webhookToast, triggerWebhookToast] = useTimedValue('');
+  const [webhookErr, setWebhookErr] = useState('');
 
   const nonLoopbackOrigin =
     !isLoopback &&
@@ -289,6 +302,60 @@ export const MobileAndNotifySection: React.FC<MobileAndNotifySectionProps> = ({
       );
     } finally {
       setPairingLoading(false);
+    }
+  };
+
+  const handleTestNtfy = async () => {
+    setTestingNtfy(true);
+    setNtfyErr('');
+    onError('');
+    triggerNtfyToast('');
+    try {
+      await api.testNtfy({
+        ntfy_url: settings.ntfy_url,
+        ntfy_token: settings.ntfy_token,
+        public_url: settings.public_url,
+      });
+      triggerNtfyToast(
+        tr('✓ 测试通知已推送至 NTFY', '✓ Test notification sent to NTFY'),
+        3000
+      );
+    } catch (e: unknown) {
+      const msg =
+        e instanceof Error
+          ? e.message
+          : tr('NTFY 推送测试失败', 'NTFY push test failed');
+      setNtfyErr(msg);
+      onError(msg);
+    } finally {
+      setTestingNtfy(false);
+    }
+  };
+
+  const handleTestWebhook = async () => {
+    setTestingWebhook(true);
+    setWebhookErr('');
+    onError('');
+    triggerWebhookToast('');
+    try {
+      await api.testWebhook({
+        webhook_url: settings.webhook_url,
+        webhook_secret: settings.webhook_secret,
+        public_url: settings.public_url,
+      });
+      triggerWebhookToast(
+        tr('✓ 测试负载已发送至 Webhook', '✓ Test payload sent to Webhook'),
+        3000
+      );
+    } catch (e: unknown) {
+      const msg =
+        e instanceof Error
+          ? e.message
+          : tr('Webhook 推送测试失败', 'Webhook push test failed');
+      setWebhookErr(msg);
+      onError(msg);
+    } finally {
+      setTestingWebhook(false);
     }
   };
 
@@ -692,6 +759,248 @@ export const MobileAndNotifySection: React.FC<MobileAndNotifySectionProps> = ({
             </div>
           </div>
 
+
+          {/* 单版本 Full：NTFY / HMAC Webhook 推送通道（不引入 IS_LITE_EDITION 门控） */}
+          <div className="pt-3.5 border-t border-slate-100 dark:border-slate-800 space-y-4">
+            <div className="space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Bell className="w-4 h-4 text-emerald-500" />
+                  <span className="font-semibold text-slate-900 dark:text-slate-100 text-sm">
+                    {tr('NTFY 推送', 'NTFY Push')}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  disabled={testingNtfy}
+                  onClick={handleTestNtfy}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 dark:bg-emerald-500/15 dark:hover:bg-emerald-500/25 dark:text-emerald-300 font-medium cursor-pointer shrink-0 disabled:opacity-50"
+                >
+                  {testingNtfy ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Send className="w-3.5 h-3.5" />
+                  )}
+                  <span>{tr('测试 NTFY', 'Test NTFY')}</span>
+                </button>
+              </div>
+              {ntfyToast && (
+                <div className="text-emerald-600 dark:text-emerald-400 font-medium">
+                  {ntfyToast}
+                </div>
+              )}
+              {ntfyErr && (
+                <div className="text-[11px] text-rose-600 dark:text-rose-400 break-words">
+                  {ntfyErr}
+                </div>
+              )}
+              <label className="flex items-center justify-between cursor-pointer">
+                <span className="text-slate-700 dark:text-slate-300">
+                  {tr('启用 NTFY 推送', 'Enable NTFY push')}
+                </span>
+                <input
+                  type="checkbox"
+                  checked={Boolean(settings.ntfy_enabled)}
+                  onChange={(e) =>
+                    onPatchSettings({ ntfy_enabled: e.target.checked })
+                  }
+                  className="rounded border-slate-300 dark:border-slate-600 text-blue-600"
+                />
+              </label>
+              <div className="space-y-1">
+                <label className="block text-[11px] text-slate-500 dark:text-slate-400">
+                  {tr('Topic URL（自托管或 ntfy.sh）', 'Topic URL (self-hosted or ntfy.sh)')}
+                </label>
+                <input
+                  type="text"
+                  value={settings.ntfy_url || ''}
+                  onChange={(e) => {
+                    if (ntfyErr) setNtfyErr('');
+                    onPatchSettings({ ntfy_url: e.target.value });
+                  }}
+                  placeholder="https://ntfy.example.com/mail-lite"
+                  className={`${inputClassName} py-1.5 font-mono`}
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="block text-[11px] text-slate-500 dark:text-slate-400">
+                  {tr('Access Token（选填）', 'Access Token (optional)')}
+                </label>
+                <input
+                  type="password"
+                  value={settings.ntfy_token || ''}
+                  onChange={(e) => {
+                    if (ntfyErr) setNtfyErr('');
+                    onPatchSettings({ ntfy_token: e.target.value });
+                  }}
+                  placeholder={
+                    ntfyMasked
+                      ? tr(`已配置：${ntfyMasked}（留空保留）`, `Configured: ${ntfyMasked} (leave blank to keep)`)
+                      : tr('留空保留当前 Token；输入 CLEAR 清空', 'Leave blank to keep; type CLEAR to remove')
+                  }
+                  className={`${inputClassName} py-1.5 font-mono`}
+                />
+              </div>
+              <label className="flex items-center justify-between cursor-pointer">
+                <span className="text-slate-700 dark:text-slate-300">
+                  {tr('仅推送含验证码 / 验证链接的邮件', 'Only push OTP / verification mails')}
+                </span>
+                <input
+                  type="checkbox"
+                  checked={Boolean(settings.ntfy_only_otp)}
+                  onChange={(e) =>
+                    onPatchSettings({ ntfy_only_otp: e.target.checked })
+                  }
+                  className="rounded border-slate-300 dark:border-slate-600 text-blue-600"
+                />
+              </label>
+            </div>
+
+            <div className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Send className="w-4 h-4 text-indigo-500" />
+                  <span className="font-semibold text-slate-900 dark:text-slate-100 text-sm">
+                    {tr('Webhook 推送（HMAC-SHA256）', 'Webhook Push (HMAC-SHA256)')}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  disabled={testingWebhook}
+                  onClick={handleTestWebhook}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 dark:bg-indigo-500/15 dark:hover:bg-indigo-500/25 dark:text-indigo-300 font-medium cursor-pointer shrink-0 disabled:opacity-50"
+                >
+                  {testingWebhook ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Send className="w-3.5 h-3.5" />
+                  )}
+                  <span>{tr('测试 Webhook', 'Test Webhook')}</span>
+                </button>
+              </div>
+              {webhookToast && (
+                <div className="text-emerald-600 dark:text-emerald-400 font-medium">
+                  {webhookToast}
+                </div>
+              )}
+              {webhookErr && (
+                <div className="text-[11px] text-rose-600 dark:text-rose-400 break-words">
+                  {webhookErr}
+                </div>
+              )}
+              <label className="flex items-center justify-between cursor-pointer">
+                <span className="text-slate-700 dark:text-slate-300">
+                  {tr('启用 Webhook 推送', 'Enable Webhook push')}
+                </span>
+                <input
+                  type="checkbox"
+                  checked={Boolean(settings.webhook_enabled)}
+                  onChange={(e) =>
+                    onPatchSettings({ webhook_enabled: e.target.checked })
+                  }
+                  className="rounded border-slate-300 dark:border-slate-600 text-blue-600"
+                />
+              </label>
+              <div className="space-y-1">
+                <label className="block text-[11px] text-slate-500 dark:text-slate-400">
+                  {tr('Endpoint URL', 'Endpoint URL')}
+                </label>
+                <input
+                  type="text"
+                  value={settings.webhook_url || ''}
+                  onChange={(e) => {
+                    if (webhookErr) setWebhookErr('');
+                    onPatchSettings({ webhook_url: e.target.value });
+                  }}
+                  placeholder="https://hooks.example.com/mail-lite"
+                  className={`${inputClassName} py-1.5 font-mono`}
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="block text-[11px] text-slate-500 dark:text-slate-400">
+                  {tr('签名密钥 Secret（选填）', 'Signing Secret (optional)')}
+                </label>
+                <input
+                  type="password"
+                  value={settings.webhook_secret || ''}
+                  onChange={(e) => {
+                    if (webhookErr) setWebhookErr('');
+                    onPatchSettings({ webhook_secret: e.target.value });
+                  }}
+                  placeholder={
+                    webhookMasked
+                      ? tr(`已配置：${webhookMasked}（留空保留）`, `Configured: ${webhookMasked} (leave blank to keep)`)
+                      : tr('留空保留当前 Secret；输入 CLEAR 清空', 'Leave blank to keep; type CLEAR to remove')
+                  }
+                  className={`${inputClassName} py-1.5 font-mono`}
+                />
+              </div>
+              <label className="flex items-center justify-between cursor-pointer">
+                <span className="text-slate-700 dark:text-slate-300">
+                  {tr('仅推送含验证码 / 验证链接的邮件', 'Only push OTP / verification mails')}
+                </span>
+                <input
+                  type="checkbox"
+                  checked={Boolean(settings.webhook_only_otp)}
+                  onChange={(e) =>
+                    onPatchSettings({ webhook_only_otp: e.target.checked })
+                  }
+                  className="rounded border-slate-300 dark:border-slate-600 text-blue-600"
+                />
+              </label>
+            </div>
+
+            <div className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-3">
+              <div className="font-medium text-slate-800 dark:text-slate-200">
+                {tr('免打扰时段', 'Do Not Disturb')}
+              </div>
+              <label className="flex items-center justify-between cursor-pointer">
+                <span className="text-slate-700 dark:text-slate-300">
+                  {tr('启用免打扰（时段内静默跳过全部推送）', 'Enable quiet hours (silence all pushes)')}
+                </span>
+                <input
+                  type="checkbox"
+                  checked={Boolean(settings.dnd_enabled)}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    onPatchSettings({
+                      dnd_enabled: checked,
+                      dnd_start: settings.dnd_start || '22:00',
+                      dnd_end: settings.dnd_end || '08:00',
+                    });
+                  }}
+                  className="rounded border-slate-300 dark:border-slate-600 text-blue-600"
+                />
+              </label>
+              <div className="grid grid-cols-2 gap-3">
+                <div className="space-y-1">
+                  <label className="block text-[11px] text-slate-500 dark:text-slate-400">
+                    {tr('开始时间', 'Start')}
+                  </label>
+                  <input
+                    type="time"
+                    value={settings.dnd_start || '22:00'}
+                    onChange={(e) => onPatchSettings({ dnd_start: e.target.value })}
+                    className={`${inputClassName} py-1.5 font-mono`}
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="block text-[11px] text-slate-500 dark:text-slate-400">
+                    {tr('结束时间', 'End')}
+                  </label>
+                  <input
+                    type="time"
+                    value={settings.dnd_end || '08:00'}
+                    onChange={(e) => onPatchSettings({ dnd_end: e.target.value })}
+                    className={`${inputClassName} py-1.5 font-mono`}
+                  />
+                </div>
+              </div>
+              <div className="text-[11px] text-slate-400 dark:text-slate-500">
+                {tr('支持跨午夜区间，例如 22:00 → 08:00', 'Supports overnight ranges, e.g. 22:00 → 08:00')}
+              </div>
+            </div>
+          </div>
         </>
       )}
     </>

@@ -10,6 +10,7 @@ import (
 
 	"mailbox-hub/internal/config"
 	"mailbox-hub/internal/crypto"
+	"mailbox-hub/internal/obs"
 	"mailbox-hub/internal/store"
 	"mailbox-hub/internal/updater"
 )
@@ -57,6 +58,17 @@ func (s *Server) inspectBackupGuard(r *http.Request) (backupGuardStatus, store.S
 
 	hasPIN := strings.TrimSpace(cfg.AccessPIN) != ""
 	needTOTP := isTOTPRequired(cfg)
+	isSSO := s.isForwardAuthAuthenticated(r)
+	if isSSO && !hasPIN && !needTOTP {
+		return backupGuardStatus{
+			IsLoopback:     false,
+			ExportAllowed:  true,
+			ImportAllowed:  true,
+			ReauthRequired: false,
+			NeedPIN:        false,
+			NeedTOTP:       false,
+		}, cfg, nil
+	}
 	if !hasPIN && !needTOTP {
 		return backupGuardStatus{
 			IsLoopback:     false,
@@ -72,7 +84,7 @@ func (s *Server) inspectBackupGuard(r *http.Request) (backupGuardStatus, store.S
 	return backupGuardStatus{
 		IsLoopback:     false,
 		ExportAllowed:  true,
-		ImportAllowed:  hasPIN || s.cfg.RequireAuth || s.hasValidAuthCookie(r, cfg),
+		ImportAllowed:  hasPIN || s.cfg.RequireAuth || isSSO || s.hasValidAuthCookie(r, cfg),
 		ReauthRequired: true,
 		NeedPIN:        hasPIN,
 		NeedTOTP:       needTOTP,
@@ -105,9 +117,12 @@ func (s *Server) verifyBackupExportAuth(w http.ResponseWriter, r *http.Request, 
 		})
 		return false
 	}
-	if !s.hasValidAuthCookie(r, cfg) {
+	if !s.hasValidAuthCookie(r, cfg) && !s.isForwardAuthAuthenticated(r) {
 		writeError(w, http.StatusUnauthorized, "未登录或会话已过期，请先重新登录")
 		return false
+	}
+	if !guard.ReauthRequired {
+		return true
 	}
 
 	ip := s.clientIP(r)
@@ -212,6 +227,9 @@ func (s *Server) requireBackupImportAuth(w http.ResponseWriter, r *http.Request)
 	if s.isPureLoopbackBackupRequest(r) {
 		return true
 	}
+	if s.isForwardAuthAuthenticated(r) {
+		return true
+	}
 	if s.store == nil {
 		writeError(w, http.StatusServiceUnavailable, "数据存储尚未就绪")
 		return false
@@ -270,7 +288,6 @@ func (s *Server) handleImportAccountsBackup(w http.ResponseWriter, r *http.Reque
 		var reloadIDs []int64
 		for _, accID := range result.TouchedAccountIDs {
 			if acc, gErr := s.store.GetAccount(accID); gErr == nil && acc != nil {
-				s.rememberDefaultOutlookClientIfEmpty(acc)
 				if s.manager != nil {
 					s.manager.DecorateAccount(acc)
 					reloadIDs = append(reloadIDs, acc.ID)
@@ -282,16 +299,18 @@ func (s *Server) handleImportAccountsBackup(w http.ResponseWriter, r *http.Reque
 		}
 		if s.manager != nil && len(reloadIDs) > 0 {
 			mgr := s.manager
-			go func(ids []int64) {
+			ids := reloadIDs
+			obs.Go(nil, "backup_reload_accounts", func() {
 				sem := make(chan struct{}, 4)
 				for _, id := range ids {
 					sem <- struct{}{}
-					go func(targetID int64) {
+					targetID := id
+					obs.Go(nil, "backup_reload_account", func() {
 						defer func() { <-sem }()
 						mgr.ReloadAccount(targetID)
-					}(id)
+					})
 				}
-			}(reloadIDs)
+			})
 		}
 		if s.hub != nil {
 			if counts, cErr := s.store.GetOverviewCounts(); cErr == nil {

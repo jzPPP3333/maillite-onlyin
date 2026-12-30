@@ -6,9 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1153,5 +1156,1219 @@ func TestDiscoverAndSyncSentMailboxAsOutboundReadWithoutOTPNoise(t *testing.T) {
 	}
 }
 
+func TestSyncDaysLimitInjectsSinceInUIDSearch(t *testing.T) {
+	now := time.Now()
+	if !syncWindowSince(nil, now).IsZero() {
+		t.Fatalf("nil 账号不应注入同步窗口")
+	}
+	if !syncWindowSince(&store.Account{SyncDaysLimit: 0}, now).IsZero() {
+		t.Fatalf("sync_days_limit=0 不应注入同步窗口")
+	}
+	acc := &store.Account{SyncDaysLimit: 30}
+	since := syncWindowSince(acc, now)
+	wantSince := now.AddDate(0, 0, -30)
+	if delta := since.Sub(wantSince); delta < -time.Second || delta > time.Second {
+		t.Fatalf("SINCE 时间下界偏差过大: got=%v want=%v", since, wantSince)
+	}
 
+	var uidSet imap.UIDSet
+	uidSet.AddRange(101, 0)
+	crit := buildUIDSearchCriteria(uidSet, since)
+	if len(crit.UID) != 1 || crit.Since.IsZero() || !crit.Since.Equal(since) {
+		t.Fatalf("UIDSearch 条件应同时含 UIDSet 与 Since: %+v", crit)
+	}
+	plainCrit := buildUIDSearchCriteria(uidSet, time.Time{})
+	if !plainCrit.Since.IsZero() {
+		t.Fatalf("未配置同步窗口时 Since 应为零值: %+v", plainCrit)
+	}
 
+	dir := t.TempDir()
+	vault, err := crypto.NewVaultFromDir(dir, true)
+	if err != nil {
+		t.Fatalf("NewVaultFromDir 失败: %v", err)
+	}
+	st, err := store.Open(filepath.Join(dir, "sync_days.db"), vault)
+	if err != nil {
+		t.Fatalf("store.Open 失败: %v", err)
+	}
+	defer st.Close()
+	created, err := st.CreateAccount(store.AccountInput{
+		Email:     "alice@example.com",
+		Provider:  "custom",
+		IMAPHost:  "imap.example.com",
+		IMAPPort:  993,
+		Password:  "dummysecret123456",
+		ProxyMode: "direct",
+	})
+	if err != nil {
+		t.Fatalf("CreateAccount 失败: %v", err)
+	}
+
+	var captured atomic.Value
+	cli, rawConn := dialMockIMAPSession(t, func(conn net.Conn) {
+		_, _ = fmt.Fprintf(conn, "* OK [CAPABILITY IMAP4rev1] Mock ready\r\n")
+		sc := bufio.NewScanner(conn)
+		for sc.Scan() {
+			line := sc.Text()
+			parts := strings.SplitN(line, " ", 2)
+			if len(parts) < 2 {
+				continue
+			}
+			tag, rest := parts[0], parts[1]
+			upper := strings.ToUpper(rest)
+			switch {
+			case strings.HasPrefix(upper, "UID SEARCH"):
+				captured.Store(rest)
+				_, _ = fmt.Fprintf(conn, "* SEARCH 105 110\r\n%s OK UID SEARCH completed\r\n", tag)
+			default:
+				_, _ = fmt.Fprintf(conn, "%s OK completed\r\n", tag)
+			}
+		}
+	})
+	defer cli.Close()
+
+	wk := newAccountWorker(created.ID, st, notify.NewHub(), dir, nil)
+	uids, err := wk.fetchNewUIDsAfterWithSince(context.Background(), cli, rawConn, 100, &imap.SelectData{NumMessages: 2}, since)
+	if err != nil {
+		t.Fatalf("fetchNewUIDsAfterWithSince 失败: %v", err)
+	}
+	if len(uids) != 2 || uids[0] != 105 || uids[1] != 110 {
+		t.Fatalf("UID SEARCH 结果解析异常: %v", uids)
+	}
+	cmdRaw, _ := captured.Load().(string)
+	cmdUpper := strings.ToUpper(cmdRaw)
+	if !strings.Contains(cmdUpper, "UID SEARCH") {
+		t.Fatalf("配置 sync_days_limit 时应走 UID SEARCH 而非 UID FETCH 快路径: got=%q", cmdRaw)
+	}
+	if !strings.Contains(cmdUpper, "SINCE ") || !strings.Contains(cmdUpper, "UID 101:*") {
+		t.Fatalf("UID SEARCH 命令应注入 SINCE 窗口与 UID 范围: got=%q", cmdRaw)
+	}
+}
+
+func TestSearchAllowedUIDsSinceBackfill(t *testing.T) {
+	dir := t.TempDir()
+	vault, err := crypto.NewVaultFromDir(dir, true)
+	if err != nil {
+		t.Fatalf("NewVaultFromDir 失败: %v", err)
+	}
+	st, err := store.Open(filepath.Join(dir, "backfill_since.db"), vault)
+	if err != nil {
+		t.Fatalf("store.Open 失败: %v", err)
+	}
+	defer st.Close()
+	acc, err := st.CreateAccount(store.AccountInput{
+		Email:     "bob@example.com",
+		Provider:  "custom",
+		IMAPHost:  "imap.example.com",
+		IMAPPort:  993,
+		Password:  "dummysecret123456",
+		ProxyMode: "direct",
+	})
+	if err != nil {
+		t.Fatalf("CreateAccount 失败: %v", err)
+	}
+
+	var captured atomic.Value
+	cli, rawConn := dialMockIMAPSession(t, func(conn net.Conn) {
+		_, _ = fmt.Fprintf(conn, "* OK [CAPABILITY IMAP4rev1] Mock ready\r\n")
+		sc := bufio.NewScanner(conn)
+		for sc.Scan() {
+			line := sc.Text()
+			parts := strings.SplitN(line, " ", 2)
+			if len(parts) < 2 {
+				continue
+			}
+			tag, rest := parts[0], parts[1]
+			if strings.HasPrefix(strings.ToUpper(rest), "UID SEARCH") {
+				captured.Store(rest)
+				_, _ = fmt.Fprintf(conn, "* SEARCH 7 9 42\r\n%s OK UID SEARCH completed\r\n", tag)
+				continue
+			}
+			_, _ = fmt.Fprintf(conn, "%s OK completed\r\n", tag)
+		}
+	})
+	defer cli.Close()
+
+	wk := newAccountWorker(acc.ID, st, notify.NewHub(), dir, nil)
+	allowed, err := wk.searchAllowedUIDsSince(context.Background(), cli, rawConn, time.Now().AddDate(0, 0, -7))
+	if err != nil {
+		t.Fatalf("searchAllowedUIDsSince 失败: %v", err)
+	}
+	if len(allowed) != 3 {
+		t.Fatalf("窗口 UID 集合数量异常: %v", allowed)
+	}
+	for _, u := range []uint32{7, 9, 42} {
+		if _, ok := allowed[u]; !ok {
+			t.Fatalf("窗口 UID 集合缺少 %d: %v", u, allowed)
+		}
+	}
+	rawCmd, _ := captured.Load().(string)
+	if !strings.Contains(strings.ToUpper(rawCmd), "SINCE ") {
+		t.Fatalf("回填窗口检索必须注入 SINCE: got=%q", rawCmd)
+	}
+	filtered := filterUIDsByAllowedSet([]imap.UID{5, 7, 42, 88}, allowed)
+	if len(filtered) != 2 || filtered[0] != 7 || filtered[1] != 42 {
+		t.Fatalf("窗口过滤结果异常: %v", filtered)
+	}
+}
+
+func TestAllMailFolderAttrSkipAndSpamDiscovery(t *testing.T) {
+	cases := []struct {
+		name    string
+		mailbox string
+		attrs   []imap.MailboxAttr
+		want    bool
+	}{
+		{"GmailAllMail属性命中", "[Gmail]/All Mail", []imap.MailboxAttr{imap.MailboxAttrAll, imap.MailboxAttrHasNoChildren}, true},
+		{"Gmail所有邮件属性命中", "[Gmail]/所有邮件", []imap.MailboxAttr{imap.MailboxAttrAll}, true},
+		{"无SpecialUse字面量兜底", "[Gmail]/All Mail", nil, true},
+		{"无SpecialUse中文兜底", "[Gmail]/所有邮件", []imap.MailboxAttr{imap.MailboxAttrHasNoChildren}, true},
+		{"普通目录不误杀", "[Gmail]/Sent Mail", []imap.MailboxAttr{imap.MailboxAttrSent}, false},
+		{"有SpecialUse但非All不按字面量兜底", "[Gmail]/All Mail", []imap.MailboxAttr{imap.MailboxAttrSent}, false},
+	}
+	for _, tc := range cases {
+		got := isAllMailFolder(&imap.ListData{Mailbox: tc.mailbox, Attrs: tc.attrs})
+		if got != tc.want {
+			t.Fatalf("[%s] isAllMailFolder=%v want=%v", tc.name, got, tc.want)
+		}
+	}
+	if !isLiteralAllMailFolder("[gmail]/all mail") || !isLiteralAllMailFolder("[Gmail]/所有邮件") {
+		t.Fatalf("字面量 All Mail 兜底判定失败")
+	}
+	if isLiteralAllMailFolder("INBOX") {
+		t.Fatalf("INBOX 不应被识别为 All Mail")
+	}
+
+	dir := t.TempDir()
+	vault, err := crypto.NewVaultFromDir(dir, true)
+	if err != nil {
+		t.Fatalf("NewVaultFromDir 失败: %v", err)
+	}
+	st, err := store.Open(filepath.Join(dir, "allmail.db"), vault)
+	if err != nil {
+		t.Fatalf("store.Open 失败: %v", err)
+	}
+	defer st.Close()
+	acc, err := st.CreateAccount(store.AccountInput{
+		Email:     "user@gmail.com",
+		Provider:  "gmail",
+		IMAPHost:  "imap.gmail.com",
+		IMAPPort:  993,
+		Password:  "dummysecret123456",
+		ProxyMode: "direct",
+	})
+	if err != nil {
+		t.Fatalf("CreateAccount 失败: %v", err)
+	}
+
+	cli, rawConn := dialMockIMAPSession(t, func(conn net.Conn) {
+		_, _ = fmt.Fprintf(conn, "* OK [CAPABILITY IMAP4rev1 SPECIAL-USE LIST-EXTENDED] Mock Gmail ready\r\n")
+		sc := bufio.NewScanner(conn)
+		for sc.Scan() {
+			line := sc.Text()
+			parts := strings.SplitN(line, " ", 2)
+			if len(parts) < 2 {
+				continue
+			}
+			tag, rest := parts[0], parts[1]
+			if strings.HasPrefix(strings.ToUpper(rest), "LIST") {
+				_, _ = fmt.Fprintf(conn, "* LIST (\\All \\HasNoChildren) \"/\" \"[Gmail]/All Mail\"\r\n* LIST (\\Junk \\HasNoChildren) \"/\" \"[Gmail]/Spam\"\r\n%s OK LIST completed\r\n", tag)
+				continue
+			}
+			_, _ = fmt.Fprintf(conn, "%s OK completed\r\n", tag)
+		}
+	})
+	defer cli.Close()
+
+	wk := newAccountWorker(acc.ID, st, notify.NewHub(), dir, nil)
+	spamBox, err := wk.discoverSpamMailbox(context.Background(), cli, rawConn, acc)
+	if err != nil {
+		t.Fatalf("discoverSpamMailbox 失败: %v", err)
+	}
+	if spamBox != "[Gmail]/Spam" {
+		t.Fatalf("垃圾箱发现应跳过 \\All 归档夹并命中 [Gmail]/Spam: got=%q", spamBox)
+	}
+}
+
+func TestPersistParsedBatchSavesDeliveredToAndDedupes(t *testing.T) {
+	dir := t.TempDir()
+	vault, err := crypto.NewVaultFromDir(dir, true)
+	if err != nil {
+		t.Fatalf("NewVaultFromDir 失败: %v", err)
+	}
+	st, err := store.Open(filepath.Join(dir, "batch.db"), vault)
+	if err != nil {
+		t.Fatalf("store.Open 失败: %v", err)
+	}
+	defer st.Close()
+	catchall := "mybrand.io"
+	acc, err := st.CreateAccount(store.AccountInput{
+		Email:          "shop@mybrand.io",
+		Provider:       "custom",
+		IMAPHost:       "imap.mybrand.io",
+		IMAPPort:       993,
+		Password:       "dummysecret123456",
+		ProxyMode:      "direct",
+		CatchallDomain: &catchall,
+	})
+	if err != nil {
+		t.Fatalf("CreateAccount 失败: %v", err)
+	}
+	wk := newAccountWorker(acc.ID, st, notify.NewHub(), dir, nil)
+
+	buildParsed := func(uid uint32, msgID, delivered string) *ParsedMessage {
+		raw := strings.Join([]string{
+			"From: Shop <notice@mybrand.io>",
+			"To: undisclosed-recipients:;",
+			"Delivered-To: " + delivered,
+			"Message-ID: <" + msgID + ">",
+			"Subject: 批量入库测试",
+			"MIME-Version: 1.0",
+			"Content-Type: text/plain; charset=utf-8",
+			"",
+			"批量回填正文",
+		}, "\r\n")
+		parsed, pErr := ParseRawMessage([]byte(raw), dir, acc.ID, uid, time.Now(), accountRecipientHints(acc)...)
+		if pErr != nil {
+			t.Fatalf("ParseRawMessage 失败: %v", pErr)
+		}
+		if parsed.DeliveredTo != delivered {
+			t.Fatalf("解析阶段 DeliveredTo 异常: got=%q want=%q", parsed.DeliveredTo, delivered)
+		}
+		return parsed
+	}
+
+	// 先单封写入 UID=10，随后批量中重复投递 UID=10 的同一 Message-ID，应被去重
+	first := buildParsed(10, "dup@mybrand.io", "shop+dup@mybrand.io")
+	if _, inserted, sErr := wk.persistParsedMessage(acc, "INBOX", imap.UID(10), []imap.Flag{imap.FlagSeen}, 128, first, true); sErr != nil || !inserted {
+		t.Fatalf("单封预写入失败: inserted=%v err=%v", inserted, sErr)
+	}
+
+	entries := []parsedPersistEntry{
+		{uid: imap.UID(10), flags: []imap.Flag{imap.FlagSeen}, rawSize: 128, parsed: buildParsed(10, "dup@mybrand.io", "shop+dup@mybrand.io")},
+		{uid: imap.UID(11), flags: []imap.Flag{imap.FlagSeen}, rawSize: 256, parsed: buildParsed(11, "m11@mybrand.io", "shop+us@mybrand.io")},
+		{uid: imap.UID(12), flags: nil, rawSize: 300, parsed: buildParsed(12, "m12@mybrand.io", "shop@mybrand.io")},
+	}
+	summaries, failed := wk.persistParsedBatch(acc, "INBOX", entries, true)
+	if len(failed) != 0 {
+		t.Fatalf("批量入库不应失败: %v", failed)
+	}
+	if len(summaries) != 2 {
+		t.Fatalf("批量入库应仅新增 2 封（重复 UID=10 去重）: got=%d", len(summaries))
+	}
+	seenDeliveredTo := map[string]bool{}
+	for _, s := range summaries {
+		seenDeliveredTo[s.DeliveredTo] = true
+		if s.AccountID != acc.ID || s.Mailbox != "INBOX" {
+			t.Fatalf("批量摘要字段异常: %+v", s)
+		}
+	}
+	if !seenDeliveredTo["shop+us@mybrand.io"] || !seenDeliveredTo["shop@mybrand.io"] {
+		t.Fatalf("批量摘要 DeliveredTo 未透传: %v", seenDeliveredTo)
+	}
+
+	msgs, total, err := st.ListMessages(store.MessageQuery{AccountID: acc.ID, Limit: 20})
+	if err != nil {
+		t.Fatalf("ListMessages 失败: %v", err)
+	}
+	if total != 3 {
+		t.Fatalf("入库总数应为 3 封: got=%d", total)
+	}
+	foundDelivered := map[string]bool{}
+	for _, m := range msgs {
+		full, gErr := st.GetMessage(m.ID)
+		if gErr != nil {
+			t.Fatalf("GetMessage 失败: %v", gErr)
+		}
+		foundDelivered[full.DeliveredTo] = true
+	}
+	if !foundDelivered["shop+us@mybrand.io"] || !foundDelivered["shop@mybrand.io"] || !foundDelivered["shop+dup@mybrand.io"] {
+		t.Fatalf("入库 DeliveredTo 字段不完整: %v", foundDelivered)
+	}
+}
+
+func TestPauseBackgroundPollSilentStandbyAndManualSingleSync(t *testing.T) {
+	dir := t.TempDir()
+	vault, err := crypto.NewVaultFromDir(dir, true)
+	if err != nil {
+		t.Fatalf("NewVaultFromDir 失败: %v", err)
+	}
+	st, err := store.Open(filepath.Join(dir, "pause_poll.db"), vault)
+	if err != nil {
+		t.Fatalf("store.Open 失败: %v", err)
+	}
+	defer st.Close()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen 失败: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+	var accepts atomic.Int64
+	go func() {
+		for {
+			c, aErr := ln.Accept()
+			if aErr != nil {
+				return
+			}
+			accepts.Add(1)
+			_ = c.Close()
+		}
+	}()
+
+	pause := true
+	port := ln.Addr().(*net.TCPAddr).Port
+	acc, err := st.CreateAccount(store.AccountInput{
+		Email:               "quiet@example.com",
+		Provider:            "custom",
+		IMAPHost:            "127.0.0.1",
+		IMAPPort:            port,
+		Password:            "dummysecret123456",
+		ProxyMode:           "direct",
+		PauseBackgroundPoll: &pause,
+	})
+	if err != nil {
+		t.Fatalf("CreateAccount 失败: %v", err)
+	}
+	if !acc.PauseBackgroundPoll {
+		t.Fatalf("PauseBackgroundPoll 未落库")
+	}
+
+	wk := newAccountWorker(acc.ID, st, notify.NewHub(), dir, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	wk.Start(ctx)
+
+	// 后台免打扰：静默待机不主动拨号，也不报错误状态
+	time.Sleep(350 * time.Millisecond)
+	if got := accepts.Load(); got != 0 {
+		cancel()
+		wk.Stop()
+		t.Fatalf("pause_background_poll 账号不应自动发起远端连接: accepts=%d", got)
+	}
+	latest, gErr := st.GetAccount(acc.ID)
+	if gErr != nil {
+		t.Fatalf("GetAccount 失败: %v", gErr)
+	}
+	if latest.Status == "error" || latest.LastError != "" {
+		cancel()
+		wk.Stop()
+		t.Fatalf("静默待机不应写报错状态: status=%q err=%q", latest.Status, latest.LastError)
+	}
+
+	// 非手动 Wakeup 仍应保持静默等待
+	wk.Wakeup()
+	time.Sleep(150 * time.Millisecond)
+	if got := accepts.Load(); got != 0 {
+		cancel()
+		wk.Stop()
+		t.Fatalf("非手动唤醒不应触发远端连接: accepts=%d", got)
+	}
+
+	// 显式 TriggerSync：立即执行一次同步尝试
+	wk.TriggerSync()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && accepts.Load() == 0 {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if accepts.Load() == 0 {
+		cancel()
+		wk.Stop()
+		t.Fatalf("TriggerSync 后应执行一次远端同步连接")
+	}
+	// 手动单次失败后应回到静默待机，不再自动重连刷连接
+	time.Sleep(1500 * time.Millisecond)
+	stable := accepts.Load()
+	time.Sleep(1200 * time.Millisecond)
+	if got := accepts.Load(); got != stable {
+		cancel()
+		wk.Stop()
+		t.Fatalf("手动单次同步结束后不应继续后台自动重连: stable=%d later=%d", stable, got)
+	}
+	cancel()
+	wk.Stop()
+
+	// 账号切换回非免打扰后静默等待立即解除
+	wk2 := newAccountWorker(acc.ID, st, notify.NewHub(), dir, nil)
+	wctx, wcancel := context.WithCancel(context.Background())
+	defer wcancel()
+	_ = wk2
+	released := make(chan bool, 1)
+	go func() {
+		a, _ := st.GetAccount(acc.ID)
+		released <- wk2.waitWhileBackgroundPollPaused(wctx, a)
+	}()
+	select {
+	case <-released:
+		t.Fatalf("pause_background_poll=true 时应保持阻塞待机")
+	case <-time.After(120 * time.Millisecond):
+	}
+	f := false
+	if _, uErr := st.UpdateAccount(acc.ID, store.AccountInput{PauseBackgroundPoll: &f}); uErr != nil {
+		t.Fatalf("UpdateAccountInput 失败: %v", uErr)
+	}
+	wk2.mu.Lock()
+	wk2.manualPending = false
+	wk2.mu.Unlock()
+	wk2.Wakeup()
+	select {
+	case ok := <-released:
+		if !ok {
+			t.Fatalf("账号关闭后台免打扰后应解除静默等待")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("等待静默待机解除超时")
+	}
+}
+
+type recordingGraphFlagQueue struct {
+	mu      sync.Mutex
+	targets []store.MessageFlagTarget
+	flag    imap.Flag
+	add     bool
+	calls   int
+}
+
+func (q *recordingGraphFlagQueue) EnqueueFlagUpdate(targets []store.MessageFlagTarget, flag imap.Flag, add bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.calls++
+	q.targets = append(q.targets, targets...)
+	q.flag = flag
+	q.add = add
+}
+
+func TestQueueFlagUpdateGraphGuardAndZeroUID(t *testing.T) {
+	wk := newAccountWorker(1, nil, nil, "", nil)
+	m := &Manager{workers: map[int64]*AccountWorker{1: wk}}
+	hook := &recordingGraphFlagQueue{}
+	m.SetGraphFlagQueue(hook)
+
+	targets := []store.MessageFlagTarget{
+		{AccountID: 1, Transport: "imap", Mailbox: "INBOX", UID: 42},
+		{AccountID: 1, Transport: "graph", Mailbox: "INBOX", UID: 7, RemoteID: "AAMk-graph-1"},
+		{AccountID: 1, Transport: "", Mailbox: "INBOX", UID: 0},
+		{AccountID: 99, Transport: "imap", Mailbox: "INBOX", UID: 55},
+	}
+	m.QueueFlagUpdate(targets, imap.FlagSeen, true)
+
+	ops := wk.drainFlagOps()
+	if len(ops) != 1 {
+		t.Fatalf("IMAP Worker 应仅收到 1 条有效 UID!=0 且非 graph 的 Flag 回写: got=%+v", ops)
+	}
+	if ops[0].uid != 42 || ops[0].mailbox != "INBOX" || ops[0].flag != imap.FlagSeen || !ops[0].add {
+		t.Fatalf("IMAP Flag 回写参数异常: %+v", ops[0])
+	}
+	if hook.calls != 1 || len(hook.targets) != 1 {
+		t.Fatalf("graph 目标应转交 graphFlagQueue 钩子一次: calls=%d targets=%+v", hook.calls, hook.targets)
+	}
+	if hook.targets[0].Transport != "graph" || hook.targets[0].RemoteID != "AAMk-graph-1" || hook.flag != imap.FlagSeen || !hook.add {
+		t.Fatalf("graphFlagQueue 钩子入参异常: %+v flag=%v add=%v", hook.targets[0], hook.flag, hook.add)
+	}
+}
+
+func drainHubEventsForTest(ch <-chan []byte) []string {
+	var out []string
+	for {
+		select {
+		case raw := <-ch:
+			out = append(out, string(raw))
+		default:
+			return out
+		}
+	}
+}
+
+func TestAccountWorkerUpdateStatusIfChanged(t *testing.T) {
+	dir := t.TempDir()
+	vault, err := crypto.NewVaultFromDir(dir, true)
+	if err != nil {
+		t.Fatalf("NewVaultFromDir 失败: %v", err)
+	}
+	st, err := store.Open(filepath.Join(dir, "status_dedupe.db"), vault)
+	if err != nil {
+		t.Fatalf("store.Open 失败: %v", err)
+	}
+	defer st.Close()
+
+	acc, err := st.CreateAccount(store.AccountInput{
+		Email:     "status@example.com",
+		Provider:  "custom",
+		IMAPHost:  "127.0.0.1",
+		IMAPPort:  1,
+		Password:  "dummysecret123456",
+		ProxyMode: "direct",
+	})
+	if err != nil {
+		t.Fatalf("CreateAccount 失败: %v", err)
+	}
+
+	hub := notify.NewHub()
+	events, unsubscribe := hub.Subscribe()
+	defer unsubscribe()
+	wk := newAccountWorker(acc.ID, st, hub, dir, nil)
+	t0 := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+
+	assertUpdate := func(now time.Time, status, lastErr string, synced, hasNewMail, want bool, desc string) {
+		t.Helper()
+		got := wk.updateStatusIfChangedAt(now, status, lastErr, synced, hasNewMail)
+		if got != want {
+			t.Fatalf("%s: updateStatusIfChangedAt 返回 %v，期望 %v", desc, got, want)
+		}
+		evs := drainHubEventsForTest(events)
+		if want {
+			if len(evs) != 2 {
+				t.Fatalf("%s: 期望广播 account_updated 与 overview_counts 共 2 条事件，实际 %d 条: %v", desc, len(evs), evs)
+			}
+			hasAccount, hasCounts := false, false
+			for _, ev := range evs {
+				if strings.Contains(ev, `"account_updated"`) {
+					hasAccount = true
+				}
+				if strings.Contains(ev, `"overview_counts"`) {
+					hasCounts = true
+				}
+			}
+			if !hasAccount || !hasCounts {
+				t.Fatalf("%s: 广播事件类型不完整: %v", desc, evs)
+			}
+		} else if len(evs) != 0 {
+			t.Fatalf("%s: 无变更时不应广播任何事件，实际 %d 条: %v", desc, len(evs), evs)
+		}
+	}
+
+	// 首次落库
+	assertUpdate(t0, "listening", "", true, false, true, "首次落库")
+	latest, err := st.GetAccount(acc.ID)
+	if err != nil {
+		t.Fatalf("GetAccount 失败: %v", err)
+	}
+	if latest.Status != "listening" || latest.LastError != "" || latest.LastSyncAt == nil {
+		t.Fatalf("首次落库后账号状态异常: %+v", latest)
+	}
+	syncAtAfterFirst := *latest.LastSyncAt
+	wk.mu.Lock()
+	if !wk.lastPersistedSyncedAt.Equal(t0) {
+		wk.mu.Unlock()
+		t.Fatalf("首次 synced 落库后 lastPersistedSyncedAt 应为 %v，实际 %v", t0, wk.lastPersistedSyncedAt)
+	}
+	wk.mu.Unlock()
+
+	// 同状态同错误、无新邮件且未满 5 分钟：跳过写库与广播
+	assertUpdate(t0.Add(time.Minute), "listening", "", false, false, false, "无变更跳过")
+	latest, err = st.GetAccount(acc.ID)
+	if err != nil {
+		t.Fatalf("GetAccount 失败: %v", err)
+	}
+	if latest.LastSyncAt == nil || !latest.LastSyncAt.Equal(syncAtAfterFirst) {
+		t.Fatalf("无变更跳过时不应刷新 last_sync_at: before=%v after=%v", syncAtAfterFirst, latest.LastSyncAt)
+	}
+
+	// 状态与错误变化立即落库
+	assertUpdate(t0.Add(time.Minute), "error", "认证失败", false, false, true, "状态与错误变化")
+	latest, _ = st.GetAccount(acc.ID)
+	if latest.Status != "error" || latest.LastError != "认证失败" {
+		t.Fatalf("状态变化未落库: status=%q err=%q", latest.Status, latest.LastError)
+	}
+	wk.mu.Lock()
+	if !wk.lastPersistedSyncedAt.Equal(t0) {
+		wk.mu.Unlock()
+		t.Fatalf("非 synced 落库不应改动 lastPersistedSyncedAt")
+	}
+	wk.mu.Unlock()
+	assertUpdate(t0.Add(2*time.Minute), "error", "认证失败", false, false, false, "同状态同错误跳过")
+
+	// 有新邮件入库立即落库并广播
+	assertUpdate(t0.Add(2*time.Minute), "error", "认证失败", false, true, true, "新邮件入库")
+	assertUpdate(t0.Add(3*time.Minute), "error", "认证失败", false, false, false, "新邮件处理后恢复跳过")
+
+	// 仅错误文案变化也立即落库
+	assertUpdate(t0.Add(3*time.Minute), "error", "连接被拒绝", false, false, true, "错误文案变化")
+	// 仅状态变化也立即落库
+	assertUpdate(t0.Add(4*time.Minute), "listening", "", true, false, true, "状态恢复 listening")
+	wk.mu.Lock()
+	if !wk.lastPersistedSyncedAt.Equal(t0.Add(4 * time.Minute)) {
+		wk.mu.Unlock()
+		t.Fatalf("synced 落库后 lastPersistedSyncedAt 未推进: %v", wk.lastPersistedSyncedAt)
+	}
+	wk.mu.Unlock()
+
+	// 距上次写库 4 分 59 秒仍未到 5 分钟：跳过
+	assertUpdate(t0.Add(8*time.Minute+59*time.Second), "listening", "", false, false, false, "未满 5 分钟跳过")
+	// 达到 5 分钟：再次写库与广播
+	assertUpdate(t0.Add(9*time.Minute), "listening", "", false, false, true, "满 5 分钟刷新")
+	// 随后 1 秒内再次调用：跳过
+	assertUpdate(t0.Add(9*time.Minute+time.Second), "listening", "", false, false, false, "刷新后立即跳过")
+}
+
+func TestGraphSyncSkipsNoopStatusWrite(t *testing.T) {
+	st, mgr, _ := setupMailOAuthTestEnv(t)
+	acc := newGraphTestAccount(t, st)
+	hub := notify.NewHub()
+	events, unsubscribe := hub.Subscribe()
+	defer unsubscribe()
+	wk := newAccountWorker(acc.ID, st, hub, mgr.attachmentsDir, nil)
+	wk.manager = mgr
+
+	var serveNew atomic.Bool
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/me/mailFolders/inbox/messages/delta") {
+			http.Error(w, "unexpected path "+r.URL.Path, http.StatusNotFound)
+			return
+		}
+		value := []any{}
+		token := "tok-empty"
+		if serveNew.Load() {
+			token = "tok-new"
+			value = []any{
+				map[string]any{
+					"id":                "remote-noop-1",
+					"internetMessageId": "<noop-new@example.com>",
+					"subject":           "Graph 新邮件",
+					"from":              map[string]any{"emailAddress": map[string]any{"name": "Bob", "address": "bob@example.com"}},
+					"toRecipients":      []any{map[string]any{"emailAddress": map[string]any{"address": acc.Email}}},
+					"receivedDateTime":  "2026-12-24T10:00:00Z",
+					"isRead":            false,
+					"hasAttachments":    false,
+					"body":              map[string]any{"contentType": "text", "content": "new graph body"},
+				},
+			}
+		}
+		writeGraphJSON(w, http.StatusOK, map[string]any{
+			"value":            value,
+			"@odata.deltaLink": srv.URL + "/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=" + token,
+		})
+	}))
+	defer srv.Close()
+	origBase := graphAPIBaseURL
+	graphAPIBaseURL = srv.URL
+	defer func() { graphAPIBaseURL = origBase }()
+
+	if !wk.updateStatusIfChanged("connecting", "", false, false) {
+		t.Fatal("首次 connecting 状态应落库并广播")
+	}
+	drainHubEventsForTest(events)
+
+	ctx := context.Background()
+	// 第一轮空页面：仅推进游标，无新邮件也无删除
+	changed, err := wk.syncGraphFolder(ctx, acc, graphSyncFolderSpecs[0])
+	if err != nil {
+		t.Fatalf("首轮空 Graph delta 同步失败: %v", err)
+	}
+	if changed {
+		t.Fatal("空 Graph delta 页面不应视作有变更")
+	}
+	if evs := drainHubEventsForTest(events); len(evs) != 0 {
+		t.Fatalf("空 Graph delta 页面不应广播 overview_counts 等事件: %v", evs)
+	}
+	if !wk.updateStatusIfChanged("listening", "", true, changed) {
+		t.Fatal("状态从 connecting 变为 listening 应落库并广播")
+	}
+	drainHubEventsForTest(events)
+	afterFirst, err := st.GetAccount(acc.ID)
+	if err != nil {
+		t.Fatalf("GetAccount 失败: %v", err)
+	}
+	if afterFirst.LastSyncAt == nil {
+		t.Fatal("首次 listening 落库后 last_sync_at 不应为空")
+	}
+	syncAt := *afterFirst.LastSyncAt
+
+	// 第二轮空页面：Graph 同步无变更，状态写入应被完全跳过
+	changed, err = wk.syncGraphFolder(ctx, acc, graphSyncFolderSpecs[0])
+	if err != nil {
+		t.Fatalf("第二轮空 Graph delta 同步失败: %v", err)
+	}
+	if changed {
+		t.Fatal("第二轮空 Graph delta 页面不应视作有变更")
+	}
+	if wk.updateStatusIfChanged("listening", "", true, changed) {
+		t.Fatal("Graph 同步无变更且未满 5 分钟时不应重复写库与广播")
+	}
+	if evs := drainHubEventsForTest(events); len(evs) != 0 {
+		t.Fatalf("Graph 同步无变更时不应有任何广播: %v", evs)
+	}
+	afterNoop, err := st.GetAccount(acc.ID)
+	if err != nil {
+		t.Fatalf("GetAccount 失败: %v", err)
+	}
+	if afterNoop.LastSyncAt == nil || !afterNoop.LastSyncAt.Equal(syncAt) {
+		t.Fatalf("Graph 无变更跳过时不应刷新 last_sync_at: before=%v after=%v", syncAt, afterNoop.LastSyncAt)
+	}
+
+	// 第三轮返回新邮件：changed=true，同步广播 overview_counts，状态写入也必须落库广播
+	serveNew.Store(true)
+	changed, err = wk.syncGraphFolder(ctx, acc, graphSyncFolderSpecs[0])
+	if err != nil {
+		t.Fatalf("含新邮件的 Graph delta 同步失败: %v", err)
+	}
+	if !changed {
+		t.Fatal("Graph delta 含新入库邮件时必须返回 changed=true")
+	}
+	syncEvents := drainHubEventsForTest(events)
+	foundOverview := false
+	for _, ev := range syncEvents {
+		if strings.Contains(ev, `"overview_counts"`) {
+			foundOverview = true
+		}
+	}
+	if !foundOverview {
+		t.Fatalf("Graph 同步有新邮件时应广播 overview_counts，实际事件: %v", syncEvents)
+	}
+	if !wk.updateStatusIfChanged("listening", "", true, changed) {
+		t.Fatal("Graph 同步有新邮件时应触发状态落库与广播")
+	}
+	statusEvents := drainHubEventsForTest(events)
+	hasAccount := false
+	for _, ev := range statusEvents {
+		if strings.Contains(ev, `"account_updated"`) {
+			hasAccount = true
+		}
+	}
+	if !hasAccount {
+		t.Fatalf("新邮件触发的状态写入应广播 account_updated，实际事件: %v", statusEvents)
+	}
+	afterNew, err := st.GetAccount(acc.ID)
+	if err != nil {
+		t.Fatalf("GetAccount 失败: %v", err)
+	}
+	if afterNew.TotalCount != 1 {
+		t.Fatalf("新 Graph 邮件未入库: total=%d", afterNew.TotalCount)
+	}
+}
+
+func TestPowerModeIntervalsAndFreeOSMemory(t *testing.T) {
+	wk := newAccountWorker(1, nil, nil, "", nil)
+	keepaliveCases := []struct {
+		configured int
+		want       time.Duration
+	}{
+		{-5, 180 * time.Second},
+		{0, 180 * time.Second},
+		{44, 180 * time.Second},
+		{55, 180 * time.Second},
+		{45, 45 * time.Second},
+		{120, 120 * time.Second},
+		{180, 180 * time.Second},
+		{300, 300 * time.Second},
+	}
+	for _, tc := range keepaliveCases {
+		if got := wk.effectiveIdleKeepalive(tc.configured); got != tc.want {
+			t.Fatalf("effectiveIdleKeepalive(%d)=%v，期望 %v", tc.configured, got, tc.want)
+		}
+	}
+
+	var freeCalls atomic.Int32
+	mgr := &Manager{
+		workers:      map[int64]*AccountWorker{wk.accountID: wk},
+		powerMode:    PowerModeForeground,
+		freeMemDelay: 60 * time.Millisecond,
+		freeMemFn:    func() { freeCalls.Add(1) },
+	}
+	wk.manager = mgr
+
+	if mgr.PowerMode() != PowerModeForeground {
+		t.Fatalf("默认运行模式应为 foreground，实际 %q", mgr.PowerMode())
+	}
+	if got := wk.idlelessPollInterval(); got != 5*time.Second {
+		t.Fatalf("前台无 IDLE 轮询间隔应为 5s，实际 %v", got)
+	}
+	if got := wk.graphPollInterval(); got != 10*time.Second {
+		t.Fatalf("前台 Graph 轮询间隔应为 10s，实际 %v", got)
+	}
+
+	// 热敏窗口下前台间隔：无 IDLE 5s、Graph 5s
+	wk.markHotActivity()
+	if got := wk.idlelessPollInterval(); got != 5*time.Second {
+		t.Fatalf("前台热敏窗口无 IDLE 轮询间隔应为 5s，实际 %v", got)
+	}
+	if got := wk.graphPollInterval(); got != 5*time.Second {
+		t.Fatalf("前台热敏窗口 Graph 轮询间隔应为 5s，实际 %v", got)
+	}
+	if got := wk.spamCheckInterval(); got != 15*time.Second {
+		t.Fatalf("前台热敏窗口垃圾箱巡检间隔应为 15s，实际 %v", got)
+	}
+	if got := wk.sentCheckInterval(); got != 15*time.Second {
+		t.Fatalf("前台热敏窗口已发送巡检间隔应为 15s，实际 %v", got)
+	}
+	wk.mu.Lock()
+	wk.lastHotAt = time.Time{}
+	wk.mu.Unlock()
+
+	// 切入后台：延迟调用 FreeOSMemory，轮询间隔降频
+	if err := mgr.SetPowerMode("background"); err != nil {
+		t.Fatalf("切换 background 失败: %v", err)
+	}
+	if err := mgr.SetPowerMode("background"); err != nil {
+		t.Fatalf("重复切换 background 应幂等成功: %v", err)
+	}
+	if mgr.PowerMode() != PowerModeBackground {
+		t.Fatalf("切换后运行模式应为 background，实际 %q", mgr.PowerMode())
+	}
+	if got := wk.idlelessPollInterval(); got != 5*time.Second {
+		t.Fatalf("后台无 IDLE 轮询间隔应保持 5s（取消后台降频），实际 %v", got)
+	}
+	if got := wk.graphPollInterval(); got != 10*time.Second {
+		t.Fatalf("后台 Graph 轮询间隔应为 10s（取消 60s 降频），实际 %v", got)
+	}
+	// 垃圾箱防漏码后台永不暂停；已发送后台降频到 120s
+	if got := wk.spamCheckInterval(); got != 20*time.Second {
+		t.Fatalf("后台垃圾箱巡检间隔应为 20s（不暂停），实际 %v", got)
+	}
+	if got := wk.sentCheckInterval(); got != 120*time.Second {
+		t.Fatalf("后台已发送巡检间隔应为 120s，实际 %v", got)
+	}
+	wk.markHotActivity()
+	if got := wk.idlelessPollInterval(); got != 5*time.Second {
+		t.Fatalf("后台热敏窗口无 IDLE 轮询间隔应保持 5s，实际 %v", got)
+	}
+	if got := wk.graphPollInterval(); got != 5*time.Second {
+		t.Fatalf("后台热敏窗口 Graph 轮询间隔应保持 5s，实际 %v", got)
+	}
+	if got := wk.spamCheckInterval(); got != 15*time.Second {
+		t.Fatalf("后台热敏窗口垃圾箱巡检间隔应为 15s，实际 %v", got)
+	}
+	if got := wk.sentCheckInterval(); got != 15*time.Second {
+		t.Fatalf("后台热敏窗口已发送巡检间隔应为 15s，实际 %v", got)
+	}
+	wk.mu.Lock()
+	wk.lastHotAt = time.Time{}
+	wk.mu.Unlock()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && freeCalls.Load() == 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := freeCalls.Load(); got != 1 {
+		t.Fatalf("切入后台后应延迟调用一次 FreeOSMemory，实际调用 %d 次", got)
+	}
+	time.Sleep(150 * time.Millisecond)
+	if got := freeCalls.Load(); got != 1 {
+		t.Fatalf("FreeOSMemory 不应重复触发，实际调用 %d 次", got)
+	}
+
+	// 切回前台：唤醒活跃 worker 置位 fgRefreshPending，且不置 manualPending
+	if err := mgr.SetPowerMode("foreground"); err != nil {
+		t.Fatalf("切回 foreground 失败: %v", err)
+	}
+	if mgr.PowerMode() != PowerModeForeground {
+		t.Fatalf("切回后运行模式应为 foreground，实际 %q", mgr.PowerMode())
+	}
+	if !wk.consumeForegroundRefreshPending() {
+		t.Fatal("从后台切回前台应置位 fgRefreshPending")
+	}
+	if wk.consumeForegroundRefreshPending() {
+		t.Fatal("fgRefreshPending 消费后应清除")
+	}
+	wk.mu.Lock()
+	manual := wk.manualPending
+	wk.mu.Unlock()
+	if manual {
+		t.Fatal("WakeForForegroundRefresh 不应置位 manualPending")
+	}
+	select {
+	case <-wk.wakeupCh:
+	default:
+		t.Fatal("从后台切回前台应向 wakeupCh 发送唤醒信号")
+	}
+
+	// 后台延迟期内切回前台：取消待触发的 FreeOSMemory
+	mgr.mu.Lock()
+	mgr.freeMemDelay = 250 * time.Millisecond
+	mgr.mu.Unlock()
+	freeCalls.Store(0)
+	if err := mgr.SetPowerMode("background"); err != nil {
+		t.Fatalf("再次切换 background 失败: %v", err)
+	}
+	if err := mgr.SetPowerMode("foreground"); err != nil {
+		t.Fatalf("延迟期内切回 foreground 失败: %v", err)
+	}
+	if !wk.consumeForegroundRefreshPending() {
+		t.Fatal("再次从后台切回前台应置位 fgRefreshPending")
+	}
+	time.Sleep(400 * time.Millisecond)
+	if got := freeCalls.Load(); got != 0 {
+		t.Fatalf("后台延迟期内切回前台应取消 FreeOSMemory，实际调用 %d 次", got)
+	}
+
+	// Manager.Stop 应停止并清空待触发的内存释放定时器
+	mgr2 := NewManager(nil, notify.NewHub(), "")
+	var stopFreeCalls atomic.Int32
+	mgr2.mu.Lock()
+	mgr2.freeMemDelay = 80 * time.Millisecond
+	mgr2.freeMemFn = func() { stopFreeCalls.Add(1) }
+	mgr2.mu.Unlock()
+	if err := mgr2.SetPowerMode("background"); err != nil {
+		t.Fatalf("mgr2 切换 background 失败: %v", err)
+	}
+	mgr2.Stop()
+	mgr2.mu.Lock()
+	if mgr2.freeMemTimer != nil {
+		mgr2.mu.Unlock()
+		t.Fatal("Manager.Stop 后 freeMemTimer 应被清空")
+	}
+	mgr2.mu.Unlock()
+	time.Sleep(200 * time.Millisecond)
+	if got := stopFreeCalls.Load(); got != 0 {
+		t.Fatalf("Manager.Stop 后不应再触发 FreeOSMemory，实际调用 %d 次", got)
+	}
+
+	// 非法模式校验
+	if _, err := NormalizePowerMode(" turbo "); err == nil {
+		t.Fatal("非法运行模式应返回错误")
+	}
+	if err := mgr.SetPowerMode("turbo"); err == nil {
+		t.Fatal("SetPowerMode 应拒绝非法运行模式")
+	}
+	if mgr.PowerMode() != PowerModeForeground {
+		t.Fatalf("非法模式切换失败后不应改变当前模式: %q", mgr.PowerMode())
+	}
+}
+
+func TestSyncSpamFolderStatusProbeSkipsSelectWhenNoNewMail(t *testing.T) {
+	dir := t.TempDir()
+	vault, err := crypto.NewVaultFromDir(dir, true)
+	if err != nil {
+		t.Fatalf("NewVaultFromDir 失败: %v", err)
+	}
+	st, err := store.Open(filepath.Join(dir, "spam_probe.db"), vault)
+	if err != nil {
+		t.Fatalf("store.Open 失败: %v", err)
+	}
+	defer st.Close()
+
+	acc, err := st.CreateAccount(store.AccountInput{
+		Email:             "alex.demo@qq.com",
+		Provider:          "qq",
+		IMAPHost:          "imap.qq.com",
+		IMAPPort:          993,
+		Password:          "dummysecret123456",
+		ProxyMode:         "direct",
+		InitialFetchLimit: 50,
+	})
+	if err != nil {
+		t.Fatalf("CreateAccount 失败: %v", err)
+	}
+	if err := st.UpdateFolderCursor(acc.ID, "Junk", 401, 500); err != nil {
+		t.Fatalf("UpdateFolderCursor 失败: %v", err)
+	}
+
+	var mu sync.Mutex
+	var sawStatus, sawJunkSelect bool
+	serve := func(conn net.Conn) {
+		_, _ = fmt.Fprintf(conn, "* OK [CAPABILITY IMAP4rev1 SPECIAL-USE] QQ XMIMAP4Server ready\r\n")
+		sc := bufio.NewScanner(conn)
+		for sc.Scan() {
+			line := sc.Text()
+			parts := strings.SplitN(line, " ", 2)
+			if len(parts) < 2 {
+				continue
+			}
+			tag, rest := parts[0], parts[1]
+			upper := strings.ToUpper(rest)
+			switch {
+			case strings.HasPrefix(upper, "STATUS "):
+				mu.Lock()
+				sawStatus = true
+				mu.Unlock()
+				// 无新垃圾邮件：UIDNEXT 501 表示最后一个 UID 仍为 500
+				_, _ = fmt.Fprintf(conn, "* STATUS \"Junk\" (MESSAGES 12 UIDNEXT 501 UIDVALIDITY 401)\r\n%s OK STATUS completed\r\n", tag)
+			case strings.HasPrefix(upper, "SELECT ") || strings.HasPrefix(upper, "EXAMINE "):
+				if strings.Contains(upper, "JUNK") {
+					mu.Lock()
+					sawJunkSelect = true
+					mu.Unlock()
+				}
+				_, _ = fmt.Fprintf(conn, "* 0 EXISTS\r\n* OK [UIDVALIDITY 401] ok\r\n* OK [UIDNEXT 501] ok\r\n%s OK [READ-ONLY] SELECT completed\r\n", tag)
+			default:
+				_, _ = fmt.Fprintf(conn, "%s OK completed\r\n", tag)
+			}
+		}
+	}
+
+	wk := newAccountWorker(acc.ID, st, notify.NewHub(), dir, nil)
+	cli, rawConn := dialMockIMAPSession(t, serve)
+	defer cli.Close()
+
+	reselected, err := wk.syncSpamFolder(context.Background(), cli, rawConn, acc, "Junk")
+	if err != nil {
+		t.Fatalf("syncSpamFolder 失败: %v", err)
+	}
+	if reselected != nil {
+		t.Fatalf("无新垃圾邮件时不应切箱，reselected 应为 nil，实际 %+v", reselected)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !sawStatus {
+		t.Fatal("syncSpamFolder 应先发送 STATUS 轻量探测")
+	}
+	if sawJunkSelect {
+		t.Fatal("垃圾箱无新邮件时不应执行 SELECT 切箱")
+	}
+}
+
+func TestSyncSpamFolderStatusProbeSelectsOnNewMail(t *testing.T) {
+	dir := t.TempDir()
+	vault, err := crypto.NewVaultFromDir(dir, true)
+	if err != nil {
+		t.Fatalf("NewVaultFromDir 失败: %v", err)
+	}
+	st, err := store.Open(filepath.Join(dir, "spam_probe_new.db"), vault)
+	if err != nil {
+		t.Fatalf("store.Open 失败: %v", err)
+	}
+	defer st.Close()
+
+	acc, err := st.CreateAccount(store.AccountInput{
+		Email:             "alex.demo@qq.com",
+		Provider:          "qq",
+		IMAPHost:          "imap.qq.com",
+		IMAPPort:          993,
+		Password:          "dummysecret123456",
+		ProxyMode:         "direct",
+		InitialFetchLimit: 50,
+	})
+	if err != nil {
+		t.Fatalf("CreateAccount 失败: %v", err)
+	}
+	if err := st.UpdateFolderCursor(acc.ID, "Junk", 401, 500); err != nil {
+		t.Fatalf("UpdateFolderCursor 失败: %v", err)
+	}
+
+	var mu sync.Mutex
+	var sawJunkSelect, sawInboxReselect bool
+	serve := func(conn net.Conn) {
+		_, _ = fmt.Fprintf(conn, "* OK [CAPABILITY IMAP4rev1 SPECIAL-USE] QQ XMIMAP4Server ready\r\n")
+		sc := bufio.NewScanner(conn)
+		for sc.Scan() {
+			line := sc.Text()
+			parts := strings.SplitN(line, " ", 2)
+			if len(parts) < 2 {
+				continue
+			}
+			tag, rest := parts[0], parts[1]
+			upper := strings.ToUpper(rest)
+			switch {
+			case strings.HasPrefix(upper, "STATUS "):
+				// UIDNEXT 502 表示最后 UID 增长为 501，确认有新的垃圾邮件
+				_, _ = fmt.Fprintf(conn, "* STATUS \"Junk\" (MESSAGES 13 UIDNEXT 502 UIDVALIDITY 401)\r\n%s OK STATUS completed\r\n", tag)
+			case strings.HasPrefix(upper, "SELECT ") || strings.HasPrefix(upper, "EXAMINE "):
+				if strings.Contains(upper, "JUNK") {
+					mu.Lock()
+					sawJunkSelect = true
+					mu.Unlock()
+					// 空箱返回以便验证随后恢复选中 INBOX
+					_, _ = fmt.Fprintf(conn, "* 0 EXISTS\r\n* OK [UIDVALIDITY 401] ok\r\n* OK [UIDNEXT 502] ok\r\n%s OK [READ-ONLY] SELECT completed\r\n", tag)
+				} else {
+					mu.Lock()
+					sawInboxReselect = true
+					mu.Unlock()
+					_, _ = fmt.Fprintf(conn, "* 0 EXISTS\r\n* OK [UIDVALIDITY 101] ok\r\n* OK [UIDNEXT 1] ok\r\n%s OK [READ-WRITE] SELECT completed\r\n", tag)
+				}
+			default:
+				_, _ = fmt.Fprintf(conn, "%s OK completed\r\n", tag)
+			}
+		}
+	}
+
+	wk := newAccountWorker(acc.ID, st, notify.NewHub(), dir, nil)
+	cli, rawConn := dialMockIMAPSession(t, serve)
+	defer cli.Close()
+
+	reselected, err := wk.syncSpamFolder(context.Background(), cli, rawConn, acc, "Junk")
+	if err != nil {
+		t.Fatalf("syncSpamFolder 失败: %v", err)
+	}
+	if reselected == nil {
+		t.Fatal("垃圾箱有新邮件并切箱后应返回重新选中的 INBOX 数据")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !sawJunkSelect {
+		t.Fatal("STATUS 探测到 UIDNEXT 增长后应 SELECT 垃圾箱拉取增量")
+	}
+	if !sawInboxReselect {
+		t.Fatal("扫描完垃圾箱后应切回 INBOX")
+	}
+}
+
+func TestSyncSpamFolderStatusProbeMissingUIDNextFallsBackToSelect(t *testing.T) {
+	dir := t.TempDir()
+	vault, err := crypto.NewVaultFromDir(dir, true)
+	if err != nil {
+		t.Fatalf("NewVaultFromDir 失败: %v", err)
+	}
+	st, err := store.Open(filepath.Join(dir, "spam_probe_missing_uidnext.db"), vault)
+	if err != nil {
+		t.Fatalf("store.Open 失败: %v", err)
+	}
+	defer st.Close()
+
+	acc, err := st.CreateAccount(store.AccountInput{
+		Email:             "alex.demo@qq.com",
+		Provider:          "qq",
+		IMAPHost:          "imap.qq.com",
+		IMAPPort:          993,
+		Password:          "dummysecret123456",
+		ProxyMode:         "direct",
+		InitialFetchLimit: 50,
+	})
+	if err != nil {
+		t.Fatalf("CreateAccount 失败: %v", err)
+	}
+	if err := st.UpdateFolderCursor(acc.ID, "Junk", 401, 500); err != nil {
+		t.Fatalf("UpdateFolderCursor 失败: %v", err)
+	}
+
+	var mu sync.Mutex
+	var sawJunkSelect, sawInboxReselect bool
+	serve := func(conn net.Conn) {
+		_, _ = fmt.Fprintf(conn, "* OK [CAPABILITY IMAP4rev1 SPECIAL-USE] Mock IMAP ready\r\n")
+		sc := bufio.NewScanner(conn)
+		for sc.Scan() {
+			line := sc.Text()
+			parts := strings.SplitN(line, " ", 2)
+			if len(parts) < 2 {
+				continue
+			}
+			tag, rest := parts[0], parts[1]
+			upper := strings.ToUpper(rest)
+			switch {
+			case strings.HasPrefix(upper, "STATUS "):
+				// 服务端未返回 UIDNEXT（解析后 UIDNext == 0），不得误判为无新邮件
+				_, _ = fmt.Fprintf(conn, "* STATUS \"Junk\" (MESSAGES 13 UIDVALIDITY 401)\r\n%s OK STATUS completed\r\n", tag)
+			case strings.HasPrefix(upper, "SELECT ") || strings.HasPrefix(upper, "EXAMINE "):
+				if strings.Contains(upper, "JUNK") {
+					mu.Lock()
+					sawJunkSelect = true
+					mu.Unlock()
+					_, _ = fmt.Fprintf(conn, "* 0 EXISTS\r\n* OK [UIDVALIDITY 401] ok\r\n* OK [UIDNEXT 502] ok\r\n%s OK [READ-ONLY] SELECT completed\r\n", tag)
+				} else {
+					mu.Lock()
+					sawInboxReselect = true
+					mu.Unlock()
+					_, _ = fmt.Fprintf(conn, "* 0 EXISTS\r\n* OK [UIDVALIDITY 101] ok\r\n* OK [UIDNEXT 1] ok\r\n%s OK [READ-WRITE] SELECT completed\r\n", tag)
+				}
+			default:
+				_, _ = fmt.Fprintf(conn, "%s OK completed\r\n", tag)
+			}
+		}
+	}
+
+	wk := newAccountWorker(acc.ID, st, notify.NewHub(), dir, nil)
+	cli, rawConn := dialMockIMAPSession(t, serve)
+	defer cli.Close()
+
+	reselected, err := wk.syncSpamFolder(context.Background(), cli, rawConn, acc, "Junk")
+	if err != nil {
+		t.Fatalf("syncSpamFolder 失败: %v", err)
+	}
+	if reselected == nil {
+		t.Fatal("STATUS 缺失 UIDNEXT 时应回退 SELECT 垃圾箱并恢复选中 INBOX")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !sawJunkSelect || !sawInboxReselect {
+		t.Fatalf("STATUS 缺失 UIDNEXT 时必须回退 SELECT 并切回 INBOX，sawJunkSelect=%v sawInboxReselect=%v", sawJunkSelect, sawInboxReselect)
+	}
+}

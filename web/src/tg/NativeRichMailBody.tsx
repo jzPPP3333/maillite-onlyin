@@ -1,7 +1,10 @@
-import React, { useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, ChevronUp, Loader2 } from 'lucide-react';
+import DOMPurify from 'dompurify';
 import type { Attachment } from '../api/client';
 import { installHostLinkInterceptor } from '../platform/bridge';
+import { ByteBudgetLRU } from '../utils/byteBudgetLru';
+import { stripTrackingParamsPreservingOrder } from '../utils/trackingStrip';
 import type { ResolvedTheme } from '../theme';
 import {
   PANE_TRANSITION_SETTLED_EVENT,
@@ -19,15 +22,27 @@ import {
 } from '../utils/richMailStability';
 import { resolveStableRichCollapseState } from '../utils/tgScrollState';
 import {
+  getRenderScope,
+  isRenderedBodyVisible,
+  registerMemoryReleaser,
+  registerRenderedBody,
+  setRenderedBodyVisible,
+  touchRenderedBody,
+} from '../utils/renderMemory';
+import {
   adaptCssDeclarationsForDark,
-  isOwnInlineAttachmentUrl,
+  buildMailDOMPurifyConfig,
+  isLikelyTrackingPixelAttrs,
   parseSimpleCssColor,
   remapColorForDark,
+  resolveRemoteImageSource,
   sanitizeCssValueUrls,
   sanitizeMailStyleSheet,
+  sanitizeMailStyleSheetNativeCSSOM,
   sanitizeSrcset,
   splitCssDeclarations,
   stripCssAtImports,
+  type RemoteImageRenderStats,
 } from './mailCssSanitizer';
 import {
   ORIG_PAPER_BASE_FONT_PX,
@@ -49,6 +64,62 @@ export {
 
 const BLANK_PIXEL_URI =
   'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+
+const RICH_SANITIZE_CACHE_MAX_ENTRIES = 64;
+const RICH_SANITIZE_CACHE_MAX_BYTES = 8 * 1024 * 1024;
+
+interface RichSanitizeCacheEntry {
+  purifiedHtml: string;
+  collectedStyles: string[];
+}
+
+function estimateRichSanitizeCacheEntryBytes(entry: RichSanitizeCacheEntry): number {
+  let chars = entry.purifiedHtml.length;
+  for (const style of entry.collectedStyles) {
+    chars += style.length;
+  }
+  // UTF-16 码元 2 字节 + 缓存键、Map 节点与对象固定开销
+  return 256 + chars * 2;
+}
+
+const richSanitizeCache = new ByteBudgetLRU<string, RichSanitizeCacheEntry>({
+  maxEntries: RICH_SANITIZE_CACHE_MAX_ENTRIES,
+  maxBytes: RICH_SANITIZE_CACHE_MAX_BYTES,
+  estimateBytes: estimateRichSanitizeCacheEntryBytes,
+});
+
+function fnv1a32Hex(input: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < input.length; i += 1) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0');
+}
+
+function buildRichSanitizeCacheKey(
+  messageId: number,
+  html: string,
+  allowRemoteCss: boolean,
+  adaptDarkColors: boolean
+): string {
+  return `${messageId}|${html.length}|${fnv1a32Hex(html)}|${allowRemoteCss ? 1 : 0}|${adaptDarkColors ? 1 : 0}`;
+}
+
+function releaseCachedRichSanitizeForMessage(messageId: number): void {
+  const prefix = `${messageId}|`;
+  for (const key of Array.from(richSanitizeCache.keys())) {
+    if (key.startsWith(prefix)) {
+      richSanitizeCache.delete(key);
+    }
+  }
+}
+
+registerMemoryReleaser(() => {
+  const released = richSanitizeCache.size;
+  richSanitizeCache.clear();
+  return released;
+});
 
 const ALLOWED_TAGS = new Set([
   'div',
@@ -190,13 +261,11 @@ function resolveSafeImgSrc(
   raw: string,
   messageId: number,
   cidMap: Map<string, number>,
-  allowRemoteImages: boolean
-): string {
-  const trimmed = raw.trim();
-  if (!trimmed) return '';
-
-  if (/^cid:/i.test(trimmed)) {
-    const cidKey = trimmed
+  mode: 'strict' | 'smart' | 'always' | 'proxy',
+  attrs: { width?: string | null; height?: string | null; style?: string | null }
+): RemoteImageRenderStats {
+  return resolveRemoteImageSource(raw, messageId, mode, attrs, (cidRaw) => {
+    const cidKey = cidRaw
       .slice(4)
       .trim()
       .replace(/^[<\s]+|[>\s]+$/g, '')
@@ -205,27 +274,8 @@ function resolveSafeImgSrc(
     if (attId && messageId > 0) {
       return `/api/messages/${messageId}/attachments/${attId}?inline=1`;
     }
-    return BLANK_PIXEL_URI;
-  }
-
-  if (isOwnInlineAttachmentUrl(trimmed, messageId)) {
-    return trimmed;
-  }
-
-  if (
-    /^data:image\/(?:png|jpe?g|gif|webp|bmp|x-icon|vnd\.microsoft\.icon);/i.test(
-      trimmed
-    )
-  ) {
-    return trimmed;
-  }
-
-  if (/^https?:\/\//i.test(trimmed) || trimmed.startsWith('//')) {
-    const normalized = trimmed.startsWith('//') ? `https:${trimmed}` : trimmed;
-    return allowRemoteImages ? normalized : BLANK_PIXEL_URI;
-  }
-
-  return '';
+    return '';
+  });
 }
 
 function isOpaqueComputedBg(bgColor: string): boolean {
@@ -897,13 +947,88 @@ function applyRootElementAttrs(
   return explicitZeroSpacing;
 }
 
+// 模块级单例全局事件分发器：多封 NativeRichMailBody 实例共享同一个 window resize / pane settled 监听，
+// 避免每封邮件各自挂载监听器；派发时使用快照并隔离单个回调异常。
+const resizeListeners = new Set<() => void>();
+let resizeWindowListenerAttached = false;
+const dispatchGlobalResize = () => {
+  for (const listener of Array.from(resizeListeners)) {
+    try {
+      listener();
+    } catch {
+      // 单个实例的 resize 回调异常不得影响其余实例
+    }
+  }
+};
+const subscribeGlobalResize = (listener: () => void): (() => void) => {
+  resizeListeners.add(listener);
+  if (!resizeWindowListenerAttached && typeof window !== 'undefined') {
+    window.addEventListener('resize', dispatchGlobalResize);
+    resizeWindowListenerAttached = true;
+  }
+  return () => {
+    resizeListeners.delete(listener);
+    if (
+      resizeListeners.size === 0 &&
+      resizeWindowListenerAttached &&
+      typeof window !== 'undefined'
+    ) {
+      window.removeEventListener('resize', dispatchGlobalResize);
+      resizeWindowListenerAttached = false;
+    }
+  };
+};
+
+const paneSettledListeners = new Set<() => void>();
+let paneSettledWindowListenerAttached = false;
+const dispatchGlobalPaneSettled = () => {
+  for (const listener of Array.from(paneSettledListeners)) {
+    try {
+      listener();
+    } catch {
+      // 单个实例的 pane settled 回调异常不得影响其余实例
+    }
+  }
+};
+const subscribeGlobalPaneSettled = (listener: () => void): (() => void) => {
+  paneSettledListeners.add(listener);
+  if (!paneSettledWindowListenerAttached && typeof window !== 'undefined') {
+    window.addEventListener(
+      PANE_TRANSITION_SETTLED_EVENT,
+      dispatchGlobalPaneSettled
+    );
+    paneSettledWindowListenerAttached = true;
+  }
+  return () => {
+    paneSettledListeners.delete(listener);
+    if (
+      paneSettledListeners.size === 0 &&
+      paneSettledWindowListenerAttached &&
+      typeof window !== 'undefined'
+    ) {
+      window.removeEventListener(
+        PANE_TRANSITION_SETTLED_EVENT,
+        dispatchGlobalPaneSettled
+      );
+      paneSettledWindowListenerAttached = false;
+    }
+  };
+};
+
 export interface NativeRichMailBodyProps {
   messageId: number;
   html: string;
   variant?: 'rich' | 'original';
   attachments?: Attachment[];
   resolvedTheme: ResolvedTheme;
-  allowRemoteImages: boolean;
+  allowRemoteImages?: boolean;
+  remoteImageMode?: 'strict' | 'smart' | 'always' | 'proxy';
+  onRemoteMediaStats?: (stats: {
+    externalTotal: number;
+    externalLoaded: number;
+    trackersBlocked: number;
+    viaProxy: boolean;
+  }) => void;
   collapsible?: boolean;
   expanded?: boolean;
   forceCollapsible?: boolean;
@@ -925,6 +1050,8 @@ export const NativeRichMailBody: React.FC<NativeRichMailBodyProps> = ({
   attachments,
   resolvedTheme,
   allowRemoteImages,
+  remoteImageMode,
+  onRemoteMediaStats,
   collapsible = true,
   expanded = true,
   forceCollapsible = false,
@@ -940,8 +1067,106 @@ export const NativeRichMailBody: React.FC<NativeRichMailBodyProps> = ({
 }) => {
   const prioritizeImagesRef = useRef(prioritizeImages);
   prioritizeImagesRef.current = prioritizeImages;
+  const onRemoteMediaStatsRef = useRef(onRemoteMediaStats);
+  onRemoteMediaStatsRef.current = onRemoteMediaStats;
+  const effectiveRemoteImageMode: 'strict' | 'smart' | 'always' | 'proxy' =
+    remoteImageMode ?? (allowRemoteImages === false ? 'strict' : 'smart');
+  const allowRemoteCss =
+    effectiveRemoteImageMode === 'smart' || effectiveRemoteImageMode === 'always';
+  const allowRemoteImagesFlag = effectiveRemoteImageMode !== 'strict';
   const hostRef = useRef<HTMLDivElement | null>(null);
   const measureTargetRef = useRef<HTMLDivElement | null>(null);
+
+  // 已渲染正文的内存预算：超出全局预算或切换会话时丢掉 Shadow DOM，回退成轻量占位，
+  // 重新进入视口再按需重建，避免解析文档、事件监听与排版对象跨会话无限累积。
+  const renderedBodyId = useMemo(
+    () => 'rich:' + messageId + ':' + variant,
+    [messageId, variant]
+  );
+  const [bodyReleased, setBodyReleased] = useState(false);
+  const bodyReleasedRef = useRef(false);
+  bodyReleasedRef.current = bodyReleased;
+  const releasedHeightRef = useRef(0);
+  // 释放后用于把仍可见的正文重新拉回挂载态：重新布防 IntersectionObserver
+  // 会再收到一次初始回调，从而在原位重建正文，不会一直停在空白占位上。
+  const rebuildReleasedBodyRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    const unregister = registerRenderedBody({
+      id: renderedBodyId,
+      scope: getRenderScope(),
+      isLive: () => !bodyReleasedRef.current,
+      // 预读余量与 IO 的 rootMargin 保持一致，屏幕上正在看的正文绝不被预算回收
+      isVisible: () => {
+        const host = hostRef.current;
+        if (!host || typeof window === 'undefined') return false;
+        const rect = host.getBoundingClientRect();
+        if (rect.height <= 0) return false;
+        return rect.bottom > -320 && rect.top < window.innerHeight + 320;
+      },
+      release: () => {
+        if (bodyReleasedRef.current) return false;
+        const host = hostRef.current;
+        if (host) {
+          const height = host.getBoundingClientRect().height;
+          if (height > 0) {
+            releasedHeightRef.current = Math.round(height);
+          }
+        }
+        bodyReleasedRef.current = true;
+        setBodyReleased(true);
+        // 兜底：正文若正处在视口内（调用方未跳过可见项），立刻重新布防以便原位重建，
+        // 避免用户面前的正文一直停在空白占位上。
+        if (
+          typeof IntersectionObserver === 'undefined' ||
+          isRenderedBodyVisible(renderedBodyId)
+        ) {
+          rebuildReleasedBodyRef.current?.();
+        }
+        return true;
+      },
+    });
+    return unregister;
+  }, [renderedBodyId]);
+
+  // 记录视口可见性：预算回收跳过视口内正文，已释放的正文重新进入视口时再重建
+  useEffect(() => {
+    const host = hostRef.current;
+    if (!host) return;
+    if (typeof IntersectionObserver === 'undefined') {
+      setRenderedBodyVisible(renderedBodyId, true);
+      rebuildReleasedBodyRef.current = () => setBodyReleased(false);
+      return () => {
+        rebuildReleasedBodyRef.current = null;
+        setRenderedBodyVisible(renderedBodyId, false);
+      };
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          const visible = entry.isIntersecting;
+          setRenderedBodyVisible(renderedBodyId, visible);
+          if (visible && bodyReleasedRef.current) {
+            touchRenderedBody(renderedBodyId);
+            setBodyReleased(false);
+          }
+        }
+      },
+      { rootMargin: '320px 0px' }
+    );
+    observer.observe(host);
+    rebuildReleasedBodyRef.current = () => {
+      const currentHost = hostRef.current;
+      if (!currentHost) return;
+      observer.unobserve(currentHost);
+      observer.observe(currentHost);
+    };
+    return () => {
+      rebuildReleasedBodyRef.current = null;
+      observer.disconnect();
+      setRenderedBodyVisible(renderedBodyId, false);
+    };
+  }, [renderedBodyId]);
   const onContentResizeRef = useRef(onContentResize);
   onContentResizeRef.current = onContentResize;
   const expandedRef = useRef(expanded);
@@ -965,11 +1190,11 @@ export const NativeRichMailBody: React.FC<NativeRichMailBodyProps> = ({
         messageId,
         variant,
         resolvedTheme,
-        allowRemoteImages,
+        allowRemoteImages: allowRemoteImagesFlag,
         htmlLength: (html || '').length,
         collapseMaxHeight,
       }),
-    [messageId, variant, resolvedTheme, allowRemoteImages, html, collapseMaxHeight]
+    [messageId, variant, resolvedTheme, allowRemoteImagesFlag, html, collapseMaxHeight]
   );
   const collapseCacheKeyRef = useRef(collapseCacheKey);
   collapseCacheKeyRef.current = collapseCacheKey;
@@ -1014,22 +1239,58 @@ export const NativeRichMailBody: React.FC<NativeRichMailBodyProps> = ({
     if (!host) return;
 
     const shadow = host.shadowRoot || host.attachShadow({ mode: 'open' });
-    const parser = new DOMParser();
-    const parsedDoc = parser.parseFromString(html || '', 'text/html');
-
-    const collectedStyles: string[] = [];
-    parsedDoc.querySelectorAll('style').forEach((styleNode) => {
-      const safeCss = sanitizeMailStyleSheet(
-        styleNode.textContent || '',
-        messageId,
-        allowRemoteImages,
-        adaptDarkColors
-      );
-      if (safeCss.trim()) {
-        collectedStyles.push(safeCss);
+    if (bodyReleased) {
+      releaseCachedRichSanitizeForMessage(messageId);
+      if (shadow.childNodes.length > 0) {
+        shadow.replaceChildren();
       }
-    });
+      measureTargetRef.current = null;
+      return;
+    }
+    const parser = new DOMParser();
+    const sanitizeCacheKey = buildRichSanitizeCacheKey(
+      messageId,
+      html || '',
+      allowRemoteCss,
+      adaptDarkColors
+    );
+    const cachedSanitize = richSanitizeCache.get(sanitizeCacheKey);
+    let purifiedHtml: string;
+    let parsedDoc: Document;
+    let collectedStyles: string[];
+    if (cachedSanitize) {
+      purifiedHtml = cachedSanitize.purifiedHtml;
+      collectedStyles = cachedSanitize.collectedStyles;
+      parsedDoc = parser.parseFromString(purifiedHtml, 'text/html');
+    } else {
+      purifiedHtml = DOMPurify.sanitize(html || '', buildMailDOMPurifyConfig());
+      parsedDoc = parser.parseFromString(purifiedHtml, 'text/html');
+      collectedStyles = [];
+      parsedDoc.querySelectorAll('style').forEach((styleNode) => {
+        const safeCss = sanitizeMailStyleSheetNativeCSSOM(
+          sanitizeMailStyleSheet(
+            styleNode.textContent || '',
+            messageId,
+            allowRemoteCss,
+            adaptDarkColors
+          )
+        );
+        if (safeCss.trim()) {
+          collectedStyles.push(safeCss);
+        }
+      });
+      richSanitizeCache.set(sanitizeCacheKey, {
+        purifiedHtml,
+        collectedStyles,
+      });
+    }
 
+    const remoteMediaStats = {
+      externalTotal: 0,
+      externalLoaded: 0,
+      trackersBlocked: 0,
+      viaProxy: false,
+    };
     const initialCanvasLum = adaptDarkColors ? 0.13 : 0.96;
     let seenImgCount = 0;
 
@@ -1065,6 +1326,7 @@ export const NativeRichMailBody: React.FC<NativeRichMailBodyProps> = ({
       let hasExplicitColor = false;
       let hasRemappedLightBgAttr = false;
       let pendingColorAttr: string | null = null;
+      let srcsetCleared = false;
 
       // 先处理 bgcolor 属性，确立元素基础背景亮度，供后续 style 与子节点继承使用
       const rawBgAttr = el.getAttribute('bgcolor');
@@ -1105,7 +1367,7 @@ export const NativeRichMailBody: React.FC<NativeRichMailBodyProps> = ({
           let safeStyle = sanitizeCssValueUrls(
             val,
             messageId,
-            allowRemoteImages
+            allowRemoteCss
           );
           if (adaptDarkColors && safeStyle.trim()) {
             const inspected = inspectInlineBgAndAdaptStyle(
@@ -1126,25 +1388,51 @@ export const NativeRichMailBody: React.FC<NativeRichMailBodyProps> = ({
 
         if (targetTag === 'a' && name === 'href') {
           if (isSafeLinkHref(val)) {
-            const trimmedHref = val.trim();
+            const trimmedHref = stripTrackingParamsPreservingOrder(val.trim());
             cleanEl.setAttribute('href', trimmedHref);
             if (!trimmedHref.startsWith('#')) {
               cleanEl.setAttribute('target', '_blank');
               cleanEl.setAttribute('rel', 'noopener noreferrer');
+              cleanEl.setAttribute('referrerpolicy', 'no-referrer');
             }
           }
           continue;
         }
 
-        if (targetTag === 'img' && name === 'src') {
-          const safeSrc = resolveSafeImgSrc(
+        if ((targetTag === 'img' || targetTag === 'source') && name === 'src') {
+          const decision = resolveSafeImgSrc(
             val,
             messageId,
             cidMap,
-            allowRemoteImages
+            effectiveRemoteImageMode,
+            {
+              width: el.getAttribute('width'),
+              height: el.getAttribute('height'),
+              style: el.getAttribute('style'),
+            }
           );
-          if (safeSrc) {
-            cleanEl.setAttribute('src', safeSrc);
+          if (decision.external) {
+            remoteMediaStats.externalTotal++;
+            if (decision.trackingBlocked) remoteMediaStats.trackersBlocked++;
+            if (decision.proxied) remoteMediaStats.viaProxy = true;
+            if (
+              (effectiveRemoteImageMode === 'smart' ||
+                effectiveRemoteImageMode === 'always' ||
+                effectiveRemoteImageMode === 'proxy') &&
+              !decision.trackingBlocked &&
+              decision.src &&
+              !decision.dropped
+            ) {
+              remoteMediaStats.externalLoaded++;
+            }
+          }
+          if (decision.clearedSrcset) {
+            srcsetCleared = true;
+            // srcset 可能排在 src 之前已被写入，命中追踪像素后要立即摘除，不能只置标记
+            cleanEl.removeAttribute('srcset');
+          }
+          if (decision.src) {
+            cleanEl.setAttribute('src', decision.src);
           }
           continue;
         }
@@ -1153,7 +1441,33 @@ export const NativeRichMailBody: React.FC<NativeRichMailBodyProps> = ({
           (targetTag === 'img' || targetTag === 'source') &&
           name === 'srcset'
         ) {
-          const safeSet = sanitizeSrcset(val, allowRemoteImages);
+          if (srcsetCleared) {
+            cleanEl.removeAttribute('srcset');
+            continue;
+          }
+          // 仅含 srcset 无 src、或 srcset 排在 src 之前的 1x1 追踪像素：smart 模式下同样必须拦截 srcset
+          if (
+            targetTag === 'img' &&
+            effectiveRemoteImageMode === 'smart' &&
+            isLikelyTrackingPixelAttrs({
+              width: el.getAttribute('width'),
+              height: el.getAttribute('height'),
+              style: el.getAttribute('style'),
+            })
+          ) {
+            srcsetCleared = true;
+            cleanEl.removeAttribute('srcset');
+            const rawSrc = (el.getAttribute('src') || '').trim();
+            if (!rawSrc && /^(?:https?:)?\/\//i.test(val.trim())) {
+              remoteMediaStats.externalTotal++;
+              remoteMediaStats.trackersBlocked++;
+            }
+            continue;
+          }
+          const allowSrcset =
+            effectiveRemoteImageMode === 'smart' ||
+            effectiveRemoteImageMode === 'always';
+          const safeSet = sanitizeSrcset(val, allowSrcset);
           if (safeSet) {
             cleanEl.setAttribute('srcset', safeSet);
           }
@@ -1384,14 +1698,14 @@ export const NativeRichMailBody: React.FC<NativeRichMailBodyProps> = ({
       parsedDoc.documentElement,
       scrollWrap,
       messageId,
-      allowRemoteImages,
+      allowRemoteCss,
       adaptDarkColors
     );
     const bodyZeroSpacing = applyRootElementAttrs(
       parsedDoc.body,
       bodyContainer,
       messageId,
-      allowRemoteImages,
+      allowRemoteCss,
       adaptDarkColors
     );
 
@@ -1456,6 +1770,7 @@ export const NativeRichMailBody: React.FC<NativeRichMailBodyProps> = ({
       }
     }
 
+    onRemoteMediaStatsRef.current?.({ ...remoteMediaStats });
     measureTargetRef.current = scrollWrap;
 
     let lastFittedAvailWidth = -1;
@@ -1733,9 +2048,7 @@ export const NativeRichMailBody: React.FC<NativeRichMailBodyProps> = ({
         syncLayoutAndHeight(true);
       }
     };
-    if (typeof window !== 'undefined') {
-      window.addEventListener('resize', onWindowResize);
-    }
+    const unsubscribeGlobalResize = subscribeGlobalResize(onWindowResize);
 
     let ro: ResizeObserver | null = null;
     let pendingAfterPaneAnim = false;
@@ -1750,9 +2063,8 @@ export const NativeRichMailBody: React.FC<NativeRichMailBodyProps> = ({
         syncLayoutAndHeight(false);
       });
     };
-    if (typeof window !== 'undefined') {
-      window.addEventListener(PANE_TRANSITION_SETTLED_EVENT, onPaneSettled);
-    }
+    const unsubscribeGlobalPaneSettled =
+      subscribeGlobalPaneSettled(onPaneSettled);
     if (typeof ResizeObserver !== 'undefined') {
       ro = new ResizeObserver(() => {
         if (isPaneTransitioning()) {
@@ -1816,10 +2128,8 @@ export const NativeRichMailBody: React.FC<NativeRichMailBodyProps> = ({
         img.removeEventListener('load', onImgSettled);
         img.removeEventListener('error', onImgSettled);
       });
-      if (typeof window !== 'undefined') {
-        window.removeEventListener('resize', onWindowResize);
-        window.removeEventListener(PANE_TRANSITION_SETTLED_EVENT, onPaneSettled);
-      }
+      unsubscribeGlobalResize();
+      unsubscribeGlobalPaneSettled();
       if (settleRafId !== null) {
         cancelAnimationFrame(settleRafId);
       }
@@ -1828,15 +2138,26 @@ export const NativeRichMailBody: React.FC<NativeRichMailBodyProps> = ({
       }
       recheckCollapseRef.current = null;
       ro?.disconnect();
+      // 卸载/重建前清空 Shadow DOM：解析文档与事件监听不随组件闭包残留
+      if (shadow.childNodes.length > 0) {
+        try {
+          shadow.replaceChildren();
+        } catch {
+          // Shadow DOM 已被宿主回收时忽略
+        }
+      }
     };
   }, [
     html,
     messageId,
     cidMap,
-    allowRemoteImages,
+    allowRemoteImagesFlag,
+    effectiveRemoteImageMode,
+    allowRemoteCss,
     resolvedTheme,
     isOriginalPaper,
     adaptDarkColors,
+    bodyReleased,
   ]);
 
   // 当用户实时调节消息气泡最大高度或切换自动折叠开关时，原位重测折叠状态而不销毁重建 Shadow DOM
@@ -1987,7 +2308,17 @@ export const NativeRichMailBody: React.FC<NativeRichMailBodyProps> = ({
         }
         className={`tg-body-expand-stage${shouldClamp ? ' tg-fade-mask pb-5' : ''}`}
       >
-        <div ref={hostRef} data-privacy="rich" className="w-full min-w-0" />
+        <div
+          ref={hostRef}
+          data-privacy="rich"
+          data-body-released={bodyReleased ? '1' : undefined}
+          style={
+            bodyReleased && releasedHeightRef.current > 0
+              ? { minHeight: releasedHeightRef.current + 'px' }
+              : undefined
+          }
+          className="w-full min-w-0"
+        />
       </div>
 
       {isLongRichBody &&

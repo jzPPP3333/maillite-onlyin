@@ -43,12 +43,12 @@ import {
 } from '../utils/animeMotion';
 import type { ClassicLayoutStyle } from '../utils/classicLayoutPrefs';
 import {
-  createClassicThreadSnapshotCache,
   mergeClassicThreadMessagesDesc,
   type ClassicContactDrillTarget,
   type ClassicDetailViewMode,
   type ClassicThreadStyle,
 } from '../utils/classicContactView';
+import { createByteBudgetedClassicThreadCache } from '../utils/byteBudgetLru';
 import {
   ATTACHMENT_THUMB_HEIGHT_PRESETS,
   filterVisibleMessageAttachments,
@@ -76,7 +76,6 @@ import {
   resolveBubbleReplyTarget,
 } from '../utils/tgReplyQuote';
 import {
-  formatTGBubbleTime,
   formatTGDatePill,
   getDayKey,
 } from '../tg/tgUtils';
@@ -96,13 +95,18 @@ import {
   type PreviewAttachmentTarget,
 } from './AttachmentPreviewModal';
 import { MessageAttachmentTray } from './MessageAttachmentTray';
+import { ToggleableTimestamp } from './ToggleableTimestamp';
 import { SenderAvatar } from './SenderAvatar';
 import { EmptyStageMood } from './EmptyStageMood';
+import { setRenderScope } from '../utils/renderMemory';
 
 const THREAD_PAGE_SIZE = 16;
 const MAX_AUTO_FOCUS_PAGES = 4;
-// 模块级常驻 LRU 快照缓存：即使组件在「单封 ⇄ 聚合」间卸载重挂也能 0ms 秒开
-const classicThreadCache = createClassicThreadSnapshotCache<ChatBubbleMessage>(32);
+// 模块级常驻双上限字节预算快照缓存：即使组件在「单封 ⇄ 聚合」间卸载重挂也能 0ms 秒开
+const classicThreadCache = createByteBudgetedClassicThreadCache<ChatBubbleMessage>({
+  maxEntries: 12,
+  maxBytes: 8 * 1024 * 1024,
+});
 
 export function patchClassicThreadCacheMessage(
   msgId: number,
@@ -117,6 +121,12 @@ export function removeClassicThreadCacheMessage(msgId: number): void {
 
 export function clearClassicThreadCache(): void {
   classicThreadCache.clear();
+}
+
+export function pruneClassicThreadCacheExcept(
+  keepScopeKey?: string | null
+): number {
+  return classicThreadCache.pruneExcept(keepScopeKey);
 }
 
 export interface ClassicContactThreadViewProps {
@@ -158,6 +168,10 @@ export interface ClassicContactThreadViewProps {
     replyToMsgId?: number;
     forwardFromMsgId?: number;
     forwardedAttachmentsHint?: Attachment[];
+    defaultIdentityId?: number;
+    defaultFromEmail?: string;
+    defaultFromName?: string;
+    defaultReplyTo?: string;
   }) => void;
   onTranslationUpdated?: (
     messageId: number,
@@ -260,6 +274,14 @@ export const ClassicContactThreadView: React.FC<ClassicContactThreadViewProps> =
 
   const senderKey = contact?.senderKey?.trim().toLowerCase() || '';
   const scopeKey = `${senderKey}|${selectedAccountId}`;
+  const scopeKeyRef = useRef(scopeKey);
+  scopeKeyRef.current = scopeKey;
+
+  // 切换联系人线程即把上一线程已渲染的正文整批释放。子组件的登记发生在被动 effect，
+  // 这里用 layout effect 先落地新作用域，避免误释放新线程刚挂载的正文。
+  useLayoutEffect(() => {
+    setRenderScope('classic:' + scopeKey);
+  }, [scopeKey]);
   const prevRevealedScopeRef = useRef<string>('');
 
   const orderedMessages = useMemo(() => [...messagesDesc].reverse(), [messagesDesc]);
@@ -303,6 +325,8 @@ export const ClassicContactThreadView: React.FC<ClassicContactThreadViewProps> =
       if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
       if (loadingDelayTimerRef.current) clearTimeout(loadingDelayTimerRef.current);
+      // 卸载时仅保留当前联系人会话快照，释放其余联系人缓存
+      classicThreadCache.pruneExcept(scopeKeyRef.current);
     };
   }, []);
 
@@ -734,6 +758,36 @@ export const ClassicContactThreadView: React.FC<ClassicContactThreadViewProps> =
     [onDelete]
   );
 
+  const handleUnsubscribeMsg = useCallback(
+    async (msg: ChatBubbleMessage) => {
+      if (msg.dkim_status !== 'pass') {
+        onCopyToast?.(
+          '',
+          tr(
+            '该邮件 DKIM 未通过可信验证，已禁用一键退订',
+            'DKIM verification not trusted — one-click unsubscribe disabled'
+          )
+        );
+        return;
+      }
+      try {
+        await api.unsubscribeMessage(msg.id, false);
+        onCopyToast?.(
+          '',
+          tr('已提交一键退订请求', 'One-click unsubscribe request sent')
+        );
+      } catch (err) {
+        onCopyToast?.(
+          '',
+          err instanceof Error && err.message
+            ? err.message
+            : tr('退订失败，请稍后重试', 'Unsubscribe failed')
+        );
+      }
+    },
+    [onCopyToast, tr]
+  );
+
   const handleForwardMsg = useCallback(
     async (msg: ChatBubbleMessage) => {
       if (!onOpenComposeWithDraft) return;
@@ -775,7 +829,7 @@ export const ClassicContactThreadView: React.FC<ClassicContactThreadViewProps> =
       };
       void effectiveDetail; void isEn; void contact; void senderKey; return;
     },
-    [onOpenComposeWithDraft, fullTextById, fullHTMLById, isEn, contact, senderKey]
+    [onOpenComposeWithDraft, fullTextById, fullHTMLById, isEn, contact, senderKey, accounts]
   );
 
   const handleHeaderReply = useCallback(() => {
@@ -1006,7 +1060,9 @@ export const ClassicContactThreadView: React.FC<ClassicContactThreadViewProps> =
       ev.preventDefault();
       ev.stopPropagation();
       const selectedText = extractBubbleSelectedText(ev.currentTarget);
-      const anchorEl = (ev.target as HTMLElement | null)?.closest('a');
+      const targetEl = ev.target instanceof Element ? ev.target : null;
+      const anchorEl =
+        typeof targetEl?.closest === 'function' ? targetEl.closest('a') : null;
       const linkHref = normalizeContextMenuLinkHref(
         anchorEl?.getAttribute('href') || ''
       );
@@ -1045,7 +1101,7 @@ export const ClassicContactThreadView: React.FC<ClassicContactThreadViewProps> =
   }
 
   const iconBtnCls =
-    'p-1.5 rounded-lg text-[#66645E] dark:text-[#989690] hover:text-[#18181B] dark:hover:text-[#F4F3EF] hover:bg-black/[0.05] dark:hover:bg-white/[0.075] transition-colors shrink-0 cursor-pointer';
+    'p-1 @[360px]:p-1.5 rounded-lg text-[#66645E] dark:text-[#989690] hover:text-[#18181B] dark:hover:text-[#F4F3EF] hover:bg-black/[0.05] dark:hover:bg-white/[0.075] transition-colors shrink-0 cursor-pointer';
   const renderThreadSelectCheckbox = (
     msgId: number,
     checked: boolean,
@@ -1075,20 +1131,22 @@ export const ClassicContactThreadView: React.FC<ClassicContactThreadViewProps> =
     <main className={`${islandShellCls} flex flex-col min-w-0 h-full safe-area-top safe-area-bottom`}>
       {/* 顶栏：与单封视图严丝合缝齐平，左侧承接「单封 ⇄ 聚合」分段切换与联系人摘要，右侧收纳样式微切与更多选项 */}
       <div
-        className={`classic-detail-topbar classic-detail-surface relative z-30 ${
+        className={`classic-detail-topbar classic-detail-surface @container relative z-30 ${
           isTriIslands
             ? 'h-14 bg-white dark:bg-tg-canvas border-b border-[#eef1f6] dark:border-white/[0.08]'
             : 'h-12.5 bg-white dark:bg-[#1F1F23] border-b border-black/[0.055] dark:border-white/[0.065]'
-        } px-3.5 md:px-5 flex items-center justify-between gap-2 shrink-0 desktop-drag-region`}
+        } px-2 @[380px]:px-2.5 @[420px]:px-3.5 @[560px]:px-5 flex items-center justify-between gap-1 @[380px]:gap-1.5 @[420px]:gap-2 shrink-0 desktop-drag-region`}
       >
-        <div className="flex items-center gap-2 min-w-0">
+        <div className="flex items-center gap-1.5 @[420px]:gap-2 min-w-0 overflow-hidden">
           <button
             type="button"
             onClick={onBackMobile}
-            className="md:hidden inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium text-[#484641] dark:text-[#D4D2CC] hover:bg-black/[0.05] dark:hover:bg-white/[0.08] shrink-0 cursor-pointer"
+            title={tr('返回列表', 'Back to list')}
+            aria-label={tr('返回列表', 'Back to list')}
+            className="md:hidden inline-flex items-center gap-1 p-1.5 @[580px]:px-2 rounded-lg text-xs font-medium text-[#484641] dark:text-[#D4D2CC] hover:bg-black/[0.05] dark:hover:bg-white/[0.08] shrink-0 cursor-pointer"
           >
-            <ArrowLeft className="w-4 h-4" />
-            <span>{tr('返回', 'Back')}</span>
+            <ArrowLeft className="w-4 h-4 shrink-0" />
+            <span className="hidden @[580px]:inline">{tr('返回', 'Back')}</span>
           </button>
 
           {/* 单封 ⇄ 聚合 分段切换胶囊 */}
@@ -1110,7 +1168,7 @@ export const ClassicContactThreadView: React.FC<ClassicContactThreadViewProps> =
               aria-selected={detailViewMode === 'single'}
               data-classic-detail-mode="single"
               onClick={() => onChangeDetailViewMode('single')}
-              className={`relative z-[1] px-2 py-1 rounded-[7px] text-[11.5px] font-medium transition-colors cursor-pointer ${
+              className={`relative z-[1] whitespace-nowrap px-1.5 @[400px]:px-2 py-1 rounded-[7px] text-[11.5px] font-medium transition-colors cursor-pointer ${
                 detailViewMode === 'single'
                   ? 'text-[#18181B] dark:text-[#F4F3EF]'
                   : 'text-[#6A6862] dark:text-[#989690] hover:text-[#18181B] dark:hover:text-white'
@@ -1125,7 +1183,7 @@ export const ClassicContactThreadView: React.FC<ClassicContactThreadViewProps> =
               aria-selected={detailViewMode === 'thread'}
               data-classic-detail-mode="thread"
               onClick={() => onChangeDetailViewMode('thread')}
-              className={`relative z-[1] inline-flex items-center gap-1 px-2 py-1 rounded-[7px] text-[11.5px] font-medium transition-colors cursor-pointer ${
+              className={`relative z-[1] whitespace-nowrap inline-flex items-center gap-1 px-1.5 @[400px]:px-2 py-1 rounded-[7px] text-[11.5px] font-medium transition-colors cursor-pointer ${
                 detailViewMode === 'thread'
                   ? 'text-[#18181B] dark:text-[#F4F3EF]'
                   : 'text-[#6A6862] dark:text-[#989690] hover:text-[#18181B] dark:hover:text-white'
@@ -1133,16 +1191,16 @@ export const ClassicContactThreadView: React.FC<ClassicContactThreadViewProps> =
             >
               <span>{tr('聚合', 'Thread')}</span>
               {displayTotal > 0 && (
-                <span className="text-[10px] tabular-nums opacity-70">
+                <span className="hidden @[380px]:inline text-[10px] tabular-nums opacity-70">
                   {displayTotal}
                 </span>
               )}
             </button>
           </div>
 
-          <div className="hidden sm:block w-px h-4 bg-black/[0.08] dark:bg-white/[0.09] shrink-0" />
+          <div className="hidden @[560px]:block w-px h-4 bg-black/[0.08] dark:bg-white/[0.09] shrink-0" />
 
-          {/* 当前聚合联系人信息（点击在中栏聚焦目录） */}
+          {/* 当前聚合联系人信息（容器宽度充裕时展示，点击在中栏聚焦目录） */}
           <button
             type="button"
             disabled={!onViewContactMessages}
@@ -1155,7 +1213,7 @@ export const ClassicContactThreadView: React.FC<ClassicContactThreadViewProps> =
                   )
                 : headerName
             }
-            className={`hidden sm:flex items-center gap-2 min-w-0 px-1.5 py-1 rounded-lg transition-colors text-left ${
+            className={`hidden @[560px]:flex items-center gap-2 min-w-0 px-1.5 py-1 rounded-lg transition-colors text-left ${
               onViewContactMessages
                 ? 'hover:bg-black/[0.045] dark:hover:bg-white/[0.07] cursor-pointer'
                 : 'cursor-default'
@@ -1187,19 +1245,20 @@ export const ClassicContactThreadView: React.FC<ClassicContactThreadViewProps> =
           </button>
         </div>
 
-        <div className="flex items-center gap-1 shrink-0">
+        <div className="flex items-center gap-0.5 @[420px]:gap-1 ml-auto shrink-0">
           {!IS_LITE_EDITION && onOpenComposeWithDraft && (
             <>
               <button
                 type="button"
                 onClick={handleHeaderReply}
                 title={tr('回复此联系人最新往来邮件', 'Reply to latest email')}
-                className="classic-outline-chip mh-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[8px] text-xs font-medium bg-[#F4F3EE] hover:bg-[#EAE8E0] dark:bg-[#2A2A2F] dark:hover:bg-[#333339] border border-black/[0.08] dark:border-white/[0.10] text-[#1C1B19] dark:text-[#F2F1ED] shadow-[0_1px_1px_rgba(24,24,27,0.03)] transition-colors cursor-pointer"
+                aria-label={tr('回复此联系人', 'Reply')}
+                className="classic-outline-chip mh-pressable inline-flex items-center gap-1.5 px-1.5 @[360px]:px-2 @[460px]:px-3 py-1.5 rounded-[8px] text-xs font-medium bg-[#F4F3EE] hover:bg-[#EAE8E0] dark:bg-[#2A2A2F] dark:hover:bg-[#333339] border border-black/[0.08] dark:border-white/[0.10] text-[#1C1B19] dark:text-[#F2F1ED] shadow-[0_1px_1px_rgba(24,24,27,0.03)] transition-colors shrink-0 cursor-pointer"
               >
-                <Reply className="w-3.5 h-3.5 stroke-[1.85]" />
-                <span>{tr('回复', 'Reply')}</span>
+                <Reply className="w-3.5 h-3.5 stroke-[1.85] shrink-0" />
+                <span className="hidden @[460px]:inline">{tr('回复', 'Reply')}</span>
               </button>
-              <div className="w-px h-4 bg-black/[0.08] dark:bg-white/[0.09] mx-0.5" />
+              <div className="hidden @[380px]:block w-px h-4 bg-black/[0.08] dark:bg-white/[0.09] mx-0.5 shrink-0" />
             </>
           )}
 
@@ -1277,7 +1336,7 @@ export const ClassicContactThreadView: React.FC<ClassicContactThreadViewProps> =
               title={tr('更多聚合阅读选项', 'More thread options')}
               aria-label={tr('更多选项', 'More options')}
               aria-expanded={moreMenuOpen}
-              className={`p-1.5 rounded-lg transition-colors cursor-pointer ${
+              className={`p-1 @[360px]:p-1.5 rounded-lg transition-colors cursor-pointer ${
                 moreMenuOpen
                   ? 'bg-black/[0.08] text-slate-900 dark:bg-white/[0.12] dark:text-white'
                   : 'text-slate-500 dark:text-tg-muted hover:text-slate-900 dark:hover:text-white hover:bg-black/[0.055] dark:hover:bg-white/[0.08]'
@@ -1716,9 +1775,10 @@ export const ClassicContactThreadView: React.FC<ClassicContactThreadViewProps> =
                                     </span>
                                   )}
                                 </div>
-                                <span className="text-[10.5px] opacity-60 tabular-nums shrink-0 mt-0.5">
-                                  {formatTGBubbleTime(msg.received_at)}
-                                </span>
+                                <ToggleableTimestamp
+                                  iso={msg.received_at}
+                                  className="text-[10.5px] opacity-60 hover:opacity-100 shrink-0 mt-0.5"
+                                />
                               </div>
 
                               <TelegramMessageBody
@@ -1731,6 +1791,10 @@ export const ClassicContactThreadView: React.FC<ClassicContactThreadViewProps> =
                                 loadingFullContent={Boolean(loadingFullIds[msg.id])}
                                 resolvedTheme={resolvedTheme}
                                 allowRemoteImages={allowRemoteImages}
+                                accountProxyMode={
+                                  msg.account_proxy_mode ||
+                                  accounts.find((a) => a.id === msg.account_id)?.proxy_mode
+                                }
                                 bubbleMaxHeight={bubbleMaxHeight}
                                 collapseLongBubbles={collapseLongBubbles}
                                 transErr={translateErrById[msg.id]}
@@ -1851,6 +1915,29 @@ export const ClassicContactThreadView: React.FC<ClassicContactThreadViewProps> =
                                   >
                                     <Trash2 className="w-3 h-3" />
                                   </button>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      const rect = e.currentTarget.getBoundingClientRect();
+                                      setBubbleCtxMenu({
+                                        anchorX: rect.right,
+                                        anchorY: rect.bottom + 4,
+                                        msg,
+                                        isOutbound,
+                                        replyTargetId: replyTarget?.id,
+                                        effectiveBodyMode: bodyState.effectiveBodyMode,
+                                        rawBody: bodyState.rawBody,
+                                        selectedText: '',
+                                        linkHref: '',
+                                      });
+                                    }}
+                                    title={tr('更多操作', 'More actions')}
+                                    aria-label={tr('更多操作', 'More actions')}
+                                    className="p-1 rounded hover:bg-black/[0.06] dark:hover:bg-white/[0.10] cursor-pointer"
+                                  >
+                                    <MoreHorizontal className="w-3 h-3" />
+                                  </button>
                                 </div>
                               </div>
                             </div>
@@ -1956,9 +2043,10 @@ export const ClassicContactThreadView: React.FC<ClassicContactThreadViewProps> =
                           onClick={(e) => e.stopPropagation()}
                           className={`${selectionMode ? 'hidden' : 'flex'} items-center gap-1 shrink-0`}
                         >
-                          <span className="text-[11px] text-[#8A8780] dark:text-[#7E7C76] tabular-nums mr-1">
-                            {formatTGBubbleTime(msg.received_at)}
-                          </span>
+                          <ToggleableTimestamp
+                            iso={msg.received_at}
+                            className="text-[11px] text-[#8A8780] dark:text-[#7E7C76] mr-1"
+                          />
                           {!IS_LITE_EDITION && onOpenComposeWithDraft && (
                             <button
                               type="button"
@@ -2043,6 +2131,29 @@ export const ClassicContactThreadView: React.FC<ClassicContactThreadViewProps> =
                           >
                             <Trash2 className="w-3.5 h-3.5" />
                           </button>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              const rect = e.currentTarget.getBoundingClientRect();
+                              setBubbleCtxMenu({
+                                anchorX: rect.right,
+                                anchorY: rect.bottom + 4,
+                                msg,
+                                isOutbound,
+                                replyTargetId: replyTarget?.id,
+                                effectiveBodyMode: bodyState.effectiveBodyMode,
+                                rawBody: bodyState.rawBody,
+                                selectedText: '',
+                                linkHref: '',
+                              });
+                            }}
+                            title={tr('更多操作', 'More actions')}
+                            aria-label={tr('更多操作', 'More actions')}
+                            className="p-1 rounded hover:bg-black/[0.06] dark:hover:bg-white/[0.10] text-[#6A6862] dark:text-[#989690] cursor-pointer"
+                          >
+                            <MoreHorizontal className="w-3.5 h-3.5" />
+                          </button>
                         </div>
                       </div>
 
@@ -2068,6 +2179,10 @@ export const ClassicContactThreadView: React.FC<ClassicContactThreadViewProps> =
                           loadingFullContent={Boolean(loadingFullIds[msg.id])}
                           resolvedTheme={resolvedTheme}
                           allowRemoteImages={allowRemoteImages}
+                          accountProxyMode={
+                            msg.account_proxy_mode ||
+                            accounts.find((a) => a.id === msg.account_id)?.proxy_mode
+                          }
                           bubbleMaxHeight={bubbleMaxHeight}
                           collapseLongBubbles={collapseLongBubbles}
                           transErr={translateErrById[msg.id]}
@@ -2125,6 +2240,7 @@ export const ClassicContactThreadView: React.FC<ClassicContactThreadViewProps> =
           onToggleStar={(m) => void handleToggleStarMsg(m)}
           onToggleRead={(m) => void handleToggleReadMsg(m)}
           onSelectForBatch={onBatchAction ? handleSelectForBatch : undefined}
+          onUnsubscribe={(m) => void handleUnsubscribeMsg(m)}
           onChangeBodyMode={(m, mode) =>
             setRichModeOverrideIds((prev) => ({ ...prev, [m.id]: mode }))
           }
@@ -2135,6 +2251,7 @@ export const ClassicContactThreadView: React.FC<ClassicContactThreadViewProps> =
       {/* 原信独立大窗 */}
       <TelegramHTMLModal
         message={htmlModalMsg}
+        accounts={accounts}
         resolvedTheme={resolvedTheme}
         onClose={() => setHtmlModalMsg(null)}
         onTranslationCached={(msgId, subject, body, hasHTML, translatedHTML) => {

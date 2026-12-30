@@ -85,12 +85,13 @@ type HostState struct {
 
 // HostPrefsUpdate 为前端同步桌面/移动宿主偏好的增量更新载荷
 type HostPrefsUpdate struct {
-	CloseAction   *string `json:"close_action,omitempty"`
-	Autostart     *bool   `json:"autostart,omitempty"`
-	Language      *string `json:"language,omitempty"`
-	Theme         *string `json:"theme,omitempty"`
-	Route         *string `json:"route,omitempty"`
-	ClassicLayout *string `json:"classic_layout,omitempty"`
+	CloseAction     *string `json:"close_action,omitempty"`
+	Autostart       *bool   `json:"autostart,omitempty"`
+	Language        *string `json:"language,omitempty"`
+	Theme           *string `json:"theme,omitempty"`
+	Route           *string `json:"route,omitempty"`
+	ClassicLayout   *string `json:"classic_layout,omitempty"`
+	HasUnsavedDraft *bool   `json:"has_unsaved_draft,omitempty"`
 }
 
 // ConnectionSwitchReq 描述切换本地托管与远程服务器模式的参数
@@ -236,6 +237,7 @@ func NewRedirectSigner() *RedirectSigner {
 
 // SignURL 对合法的外部 http(s) / mailto 链接签发同源安全跳转路径
 func (rs *RedirectSigner) SignURL(rawURL string) string {
+	rawURL = StripTrackingParamsPreservingOrder(rawURL)
 	cleaned, ok := SanitizeExternalURL(rawURL)
 	if !ok || rs == nil {
 		return ""

@@ -1,13 +1,17 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
-  Check, ChevronDown, ChevronUp, Copy, ExternalLink, KeyRound, Link2, Loader2,
+  Check, ChevronDown, ChevronUp, Copy, ExternalLink, Image as ImageIcon, KeyRound, Link2, Loader2,
 } from 'lucide-react';
 import { type Attachment, type ChatBubbleMessage } from '../../api/client';
 import { MessageAttachmentTray } from '../../components/MessageAttachmentTray';
 import { CompactAccountLabelText } from '../../components/CompactAccountLabelText';
 import { getProviderDotColor } from '../../components/ProviderBadge';
 import { useI18n } from '../../i18n';
-import type { DefaultMailBodyMode } from '../../mailPrefs';
+import {
+  resolveInitialMailRemoteMode,
+  useMailDisplayPrefs,
+  type DefaultMailBodyMode,
+} from '../../mailPrefs';
 import type { ResolvedTheme } from '../../theme';
 import {
   resolveAccountCompactLabel,
@@ -22,6 +26,7 @@ import {
   resolveSmartMailActionLink,
   type SmartMailActionLink,
 } from '../../utils/mailActionLink';
+import { hasExternalImageCandidateInHTML } from '../../utils/mailUnsubscribe';
 import { NativeRichMailBody } from '../NativeRichMailBody';
 import { resolveMailRouteDisplay } from '../../utils/mailRouteDisplay';
 import { resolveStableRichCollapseState } from '../../utils/tgScrollState';
@@ -297,6 +302,7 @@ interface TelegramMessageBodyProps {
   loadingFullContent: boolean;
   resolvedTheme: ResolvedTheme;
   allowRemoteImages: boolean;
+  accountProxyMode?: string;
   bubbleMaxHeight?: number;
   collapseLongBubbles?: boolean;
   transErr?: string;
@@ -315,7 +321,7 @@ interface TelegramMessageBodyProps {
 
 export const TelegramMessageBody: React.FC<TelegramMessageBodyProps> = ({
   variant, isOutbound = false, msg, bodyState, expanded, hasCachedFullHTML, loadingFullContent,
-  resolvedTheme, allowRemoteImages, bubbleMaxHeight = BUBBLE_MAX_HEIGHT_DEFAULT,
+  resolvedTheme, allowRemoteImages, accountProxyMode, bubbleMaxHeight = BUBBLE_MAX_HEIGHT_DEFAULT,
   collapseLongBubbles = true,
   transErr, copiedId, hideInlineOTPActions = false,
   hideAttachments = false, onToggleExpand,
@@ -323,6 +329,24 @@ export const TelegramMessageBody: React.FC<TelegramMessageBodyProps> = ({
   onPreviewAttachment, prioritizeImages = true,
 }) => {
   const { isEn, tr } = useI18n();
+  const { remoteImagePolicy } = useMailDisplayPrefs();
+  const [proxyImageOverrideForMsgId, setProxyImageOverrideForMsgId] = useState<
+    number | null
+  >(null);
+  const resolvedAccountProxyMode = (
+    accountProxyMode ||
+    msg.account_proxy_mode ||
+    ''
+  ).trim();
+  const isCustomProxyAccount =
+    resolvedAccountProxyMode.toLowerCase() === 'custom';
+  const proxyImagesUnlocked =
+    isCustomProxyAccount && proxyImageOverrideForMsgId === msg.id;
+  const effectiveRemoteImageMode = proxyImagesUnlocked
+    ? 'proxy'
+    : !allowRemoteImages
+    ? 'strict'
+    : resolveInitialMailRemoteMode(remoteImagePolicy, resolvedAccountProxyMode);
   const {
     effectiveBodyMode,
     isOriginalMode,
@@ -334,6 +358,24 @@ export const TelegramMessageBody: React.FC<TelegramMessageBodyProps> = ({
     rawBody,
     smartActionLink: stateActionLink,
   } = bodyState;
+  const showCustomProxyLoadImagesPill = useMemo(
+    () =>
+      isCustomProxyAccount &&
+      effectiveRemoteImageMode === 'strict' &&
+      effectiveBodyMode !== 'plain' &&
+      hasExternalImageCandidateInHTML(
+        activeRichHTML || msg.html_body,
+        msg.has_remote_images
+      ),
+    [
+      isCustomProxyAccount,
+      effectiveRemoteImageMode,
+      effectiveBodyMode,
+      activeRichHTML,
+      msg.html_body,
+      msg.has_remote_images,
+    ]
+  );
   // 收起动画期间渲染期同步保留完整文本，消除点击收起第 0 帧闪回截断摘要导致的高度瞬跳
   const [holdFullTextForCollapse, setHoldFullTextForCollapse] = useState(false);
   const [prevExpandedState, setPrevExpandedState] = useState(expanded);
@@ -571,6 +613,25 @@ export const TelegramMessageBody: React.FC<TelegramMessageBodyProps> = ({
         </div>
       )}
 
+      {showCustomProxyLoadImagesPill && (
+        <div className={isCard ? 'mt-2.5' : 'mb-1.5'}>
+          <button
+            type="button"
+            data-tg-proxy-load-images="1"
+            onClick={(e) => {
+              e.stopPropagation();
+              setProxyImageOverrideForMsgId(msg.id);
+            }}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-amber-500/12 hover:bg-amber-500/20 dark:bg-amber-500/20 dark:hover:bg-amber-500/28 border border-amber-500/25 text-amber-800 dark:text-amber-200 text-[11px] font-medium transition-colors cursor-pointer select-none"
+          >
+            <ImageIcon className="w-3 h-3 shrink-0 text-amber-600 dark:text-amber-300" />
+            <span>
+              {tr('经账号代理加载图片', 'Load images via account proxy')}
+            </span>
+          </button>
+        </div>
+      )}
+
       {showNativeRich ? (
         <div className={isCard ? 'mt-3' : 'my-0.5'}>
           <NativeRichMailBody
@@ -579,7 +640,8 @@ export const TelegramMessageBody: React.FC<TelegramMessageBodyProps> = ({
             variant={isOriginalMode ? 'original' : 'rich'}
             attachments={msg.attachments}
             resolvedTheme={resolvedTheme}
-            allowRemoteImages={allowRemoteImages}
+            allowRemoteImages={effectiveRemoteImageMode !== 'strict'}
+            remoteImageMode={effectiveRemoteImageMode}
             collapsible={collapseLongBubbles || needsServerFullHTML}
             expanded={expanded}
             forceCollapsible={needsServerFullHTML}

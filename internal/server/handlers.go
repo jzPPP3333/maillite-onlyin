@@ -11,7 +11,9 @@ import (
 	"time"
 
 	"mailbox-hub/internal/config"
+	"mailbox-hub/internal/mail"
 	"mailbox-hub/internal/notify"
+	"mailbox-hub/internal/obs"
 	"mailbox-hub/internal/store"
 	"mailbox-hub/internal/updater"
 )
@@ -49,7 +51,7 @@ func decodeJSONRequest(w http.ResponseWriter, r *http.Request, maxBytes int64, d
 
 // requireRemoteAdminAuth 在 AllowLAN 未设置访问口令 PIN 的模式下，拒绝非回环来源的高危管理/探测写操作
 func (s *Server) requireRemoteAdminAuth(w http.ResponseWriter, r *http.Request, actionDesc string) bool {
-	if s.cfg.RequireAuth || isLoopbackRequest(r) {
+	if s.cfg.RequireAuth || isLoopbackRequest(r) || s.isForwardAuthAuthenticated(r) {
 		return true
 	}
 	cfg, err := s.store.GetSettings()
@@ -57,7 +59,8 @@ func (s *Server) requireRemoteAdminAuth(w http.ResponseWriter, r *http.Request, 
 		writeError(w, http.StatusInternalServerError, "读取安全配置失败")
 		return false
 	}
-	if strings.TrimSpace(cfg.AccessPIN) == "" {
+	// 与主路由鉴权口径保持一致：仅开启 2FA（无 PIN）时也应校验已登录 Cookie，而不是误判为局域网免密直接 403
+	if strings.TrimSpace(cfg.AccessPIN) == "" && !isTOTPRequired(cfg) {
 		writeError(w, http.StatusForbidden, fmt.Sprintf("局域网免密访问模式下禁止%s，请先在本机「设置」中设置访问口令 (PIN)", actionDesc))
 		return false
 	}
@@ -142,6 +145,8 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 
 	ch, unsubscribe := s.hub.Subscribe()
 	defer unsubscribe()
+	releaseWatcher := s.acquireSSEWatermarkWatcher()
+	defer releaseWatcher()
 	if r.URL.Query().Get("client") == "desktop_host" && isLoopbackRequest(r) {
 		untrack := s.hub.TrackDesktopClient()
 		defer untrack()
@@ -159,9 +164,6 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 
 	pingTicker := time.NewTicker(20 * time.Second)
 	defer pingTicker.Stop()
-	// 轻量级数据库新邮件水位自愈巡检（防止多实例共享同一 SQLite 抢占游标导致当前实例漏推 SSE）
-	dbSyncTicker := time.NewTicker(1500 * time.Millisecond)
-	defer dbSyncTicker.Stop()
 
 	for {
 		select {
@@ -173,13 +175,39 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 			}
 			_, _ = fmt.Fprintf(w, "data: %s\n\n", msg)
 			flusher.Flush()
-		case <-dbSyncTicker.C:
-			s.reconcileExternalNewMessages()
 		case <-pingTicker.C:
 			_, _ = fmt.Fprint(w, ": ping\n\n")
 			flusher.Flush()
 		}
 	}
+}
+
+func (s *Server) handleSetPowerMode(w http.ResponseWriter, r *http.Request) {
+	if !s.requireRemoteAdminAuth(w, r, "切换系统运行模式") {
+		return
+	}
+	var req struct {
+		Mode string `json:"mode"`
+	}
+	if !decodeJSONRequest(w, r, defaultMaxJSONBodyBytes, &req, false, "请求体格式错误，需提供 mode 字段") {
+		return
+	}
+	mode, err := mail.NormalizePowerMode(req.Mode)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if s.manager != nil {
+		if err := s.manager.SetPowerMode(mode); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	s.NotifyPowerModeChanged()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":   true,
+		"mode": mode,
+	})
 }
 
 func (s *Server) reconcileExternalNewMessages() {
@@ -244,6 +272,15 @@ func writeJSON(w http.ResponseWriter, status int, data any) {
 }
 
 func writeError(w http.ResponseWriter, status int, msg string) {
+	if status >= http.StatusInternalServerError {
+		obs.RecordServerError(w, status, msg)
+		payload := map[string]any{"error": msg}
+		if reqID := obs.RequestIDFromWriter(w); reqID != "" {
+			payload["request_id"] = reqID
+		}
+		writeJSON(w, status, payload)
+		return
+	}
 	writeJSON(w, status, map[string]any{
 		"error": msg,
 	})

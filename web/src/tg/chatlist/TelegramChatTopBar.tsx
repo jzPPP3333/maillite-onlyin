@@ -8,8 +8,8 @@ import React, {
 } from 'react';
 import {
   AlertCircle, Archive, ArrowLeft, ArrowUpDown, Check, CheckCheck, CheckSquare, Clock,
-  Columns3, EyeOff, Folder, FolderPlus, Inbox, KeyRound, Layers, LayoutGrid,
-  ListChecks, Mail, Moon, PanelLeft, PanelLeftOpen, Plus, Radio, RefreshCw, Search,
+  Columns3, EyeOff, Folder, FolderPlus, Inbox, KeyRound, Keyboard, Layers, LayoutGrid,
+  Link2, ListChecks, Mail, Moon, PanelLeft, PanelLeftOpen, Plus, Radio, RefreshCw, Search,
   Settings, SlidersHorizontal, Sparkles, SquarePen, Star, Sun, Trash2, X,
 } from 'lucide-react';
 import {
@@ -55,6 +55,13 @@ import {
 } from '../OpticalMailboxCapsule';
 import { renderTGFolderIcon } from '../TelegramFolderModal';
 import { getFolderColorStyles } from '../tgUtils';
+
+const MAILBOX_ACCENT_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
+
+function resolveMailboxAccentColor(raw?: string): string {
+  const value = (raw || '').trim();
+  return MAILBOX_ACCENT_RE.test(value) ? value : '';
+}
 
 interface TelegramChatTopBarProps {
   viewMode: TGViewMode;
@@ -108,6 +115,8 @@ interface TelegramChatTopBarProps {
   onSyncAll: () => void | Promise<unknown>;
   onSyncAccount?: (id: number) => void | Promise<unknown>;
   onOpenAddAccount: () => void;
+  onOpenShareLinks?: () => void;
+  onOpenShortcuts?: () => void;
   onEditAccount?: (acc: Account) => void;
   onOpenSettings: () => void;
   onOpenUpdates?: () => void;
@@ -130,7 +139,7 @@ export const TelegramChatTopBar: React.FC<TelegramChatTopBarProps> = React.memo(
     onOpenTriage, onRefreshTriage, onOpenCompose, onSyncAll, onSyncAccount,
     onMarkAllChatsRead, markingAllChatsRead = false,
     threadSelectionMode = false, onToggleThreadSelectionMode,
-    onOpenAddAccount, onEditAccount, onOpenSettings, onOpenUpdates, onToggleTheme,
+    onOpenAddAccount, onOpenShareLinks, onOpenShortcuts, onEditAccount, onOpenSettings, onOpenUpdates, onToggleTheme,
     onSwitchClassic,
   } = props;
 
@@ -142,6 +151,20 @@ export const TelegramChatTopBar: React.FC<TelegramChatTopBarProps> = React.memo(
   const updateShortLabel = formatUpdateShortLabel(updateState, tr);
   const [chatMenuOpen, setChatMenuOpen] = useState(false);
   const [mailboxMenuOpen, setMailboxMenuOpen] = useState(false);
+  const [mailboxQuery, setMailboxQuery] = useState('');
+  const normalizedMailboxQuery = mailboxQuery.trim().toLowerCase();
+  const showMailboxFilter = accounts.length >= 8;
+  const filteredMailboxAccounts = normalizedMailboxQuery
+    ? accounts.filter((acc) => {
+        const haystack = [acc.email, acc.display_name, acc.group_name, acc.provider];
+        return haystack.some((field) =>
+          (field || '').toLowerCase().includes(normalizedMailboxQuery)
+        );
+      })
+    : accounts;
+  useEffect(() => {
+    if (!mailboxMenuOpen) setMailboxQuery('');
+  }, [mailboxMenuOpen]);
   const [appMenuOpen, setAppMenuOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
@@ -764,6 +787,14 @@ export const TelegramChatTopBar: React.FC<TelegramChatTopBarProps> = React.memo(
   );
 
   const hasSidebarToggle = Boolean(onToggleSidebar || onExpandSidebar);
+  const hasPinnedIsland = Boolean(canShowPinnedStrip && onTogglePinnedStrip);
+  const isStripOpen = !pinnedStripCollapsed;
+  const islandMode: 'otp' | 'card' | 'dots' = isOtpIslandActive
+    ? 'otp'
+    : isStripOpen
+    ? 'card'
+    : 'dots';
+  const yieldClassicForOtp = hasPinnedIsland && islandMode === 'otp';
 
   return (
     <div
@@ -1287,39 +1318,6 @@ export const TelegramChatTopBar: React.FC<TelegramChatTopBarProps> = React.memo(
                 )}
               </button>
 
-              {onMarkAllChatsRead && (
-                <button
-                  type="button"
-                  disabled={markingAllChatsRead}
-                  onClick={() => {
-                    setAppMenuOpen(false);
-                    void onMarkAllChatsRead();
-                  }}
-                  title={tr(
-                    `一键将「${markAllReadScopeHint}」范围内的未读标为已读`,
-                    `Mark all unread in "${markAllReadScopeHint}" as read`
-                  )}
-                  className={`w-full px-3 py-2 rounded-xl flex items-center justify-between gap-2 hover:bg-black/[0.06] dark:hover:bg-white/[0.09] ${
-                    markingAllChatsRead ? 'opacity-50 cursor-default' : 'cursor-pointer'
-                  }`}
-                >
-                  <span className="inline-flex items-center gap-2.5 min-w-0">
-                    <CheckCheck className="w-3.5 h-3.5 text-tg-accent shrink-0" />
-                    <span className="truncate">
-                      {tr('一键全部已读', 'Mark all as read')}
-                      <span className="text-[10px] text-[#8e8e93] ml-1">
-                        {markAllReadScopeHint}
-                      </span>
-                    </span>
-                  </span>
-                  {markAllReadScopeUnread > 0 && (
-                    <span className="shrink-0 px-1.5 py-0.5 rounded-full bg-tg-accent/14 text-tg-accent-ink dark:bg-white/[0.12] dark:text-tg-accent-soft text-[10px] font-semibold tabular-nums">
-                      {markAllReadScopeUnread > 99 ? '99+' : markAllReadScopeUnread}
-                    </span>
-                  )}
-                </button>
-              )}
-
               {viewMode === 'sender' && onToggleThreadSelectionMode && (
                 <button
                   type="button"
@@ -1343,6 +1341,28 @@ export const TelegramChatTopBar: React.FC<TelegramChatTopBarProps> = React.memo(
                       ? tr('退出多选会话', 'Exit chat selection')
                       : tr('多选会话', 'Select chats')}
                   </span>
+                </button>
+              )}
+
+              {yieldClassicForOtp && onMarkAllChatsRead && (
+                <button
+                  type="button"
+                  disabled={markingAllChatsRead}
+                  onClick={() => {
+                    setAppMenuOpen(false);
+                    void onMarkAllChatsRead();
+                  }}
+                  className="w-full px-3 py-2 rounded-xl flex items-center justify-between gap-2 hover:bg-black/[0.06] dark:hover:bg-white/[0.09] cursor-pointer disabled:opacity-50"
+                >
+                  <span className="inline-flex items-center gap-2.5">
+                    <CheckCheck className="w-3.5 h-3.5 text-tg-accent" />
+                    <span>{tr('一键全部已读', 'Mark All as Read')}</span>
+                  </span>
+                  {markAllReadScopeUnread > 0 && (
+                    <span className="px-1.5 py-0.5 rounded-full bg-tg-accent/14 text-tg-accent-ink dark:bg-white/[0.12] dark:text-tg-accent-soft text-[10px] font-semibold tabular-nums">
+                      {markAllReadScopeUnread > 99 ? '99+' : markAllReadScopeUnread}
+                    </span>
+                  )}
                 </button>
               )}
 
@@ -1443,6 +1463,37 @@ export const TelegramChatTopBar: React.FC<TelegramChatTopBarProps> = React.memo(
               </button>
 
               <div className="my-1 border-t border-black/[0.07] dark:border-white/[0.09]" />
+
+              {onOpenShareLinks && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAppMenuOpen(false);
+                    onOpenShareLinks();
+                  }}
+                  className="w-full px-3 py-2 rounded-xl flex items-center gap-2.5 hover:bg-black/[0.06] dark:hover:bg-white/[0.09] cursor-pointer"
+                >
+                  <Link2 className="w-3.5 h-3.5 text-[#6e6e73] dark:text-tg-muted" />
+                  <span>{tr('免密只读临时分享', 'Read-only Share Links')}</span>
+                </button>
+              )}
+
+              {onOpenShortcuts && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAppMenuOpen(false);
+                    onOpenShortcuts();
+                  }}
+                  className="w-full px-3 py-2 rounded-xl flex items-center justify-between gap-2 hover:bg-black/[0.06] dark:hover:bg-white/[0.09] cursor-pointer"
+                >
+                  <span className="inline-flex items-center gap-2.5">
+                    <Keyboard className="w-3.5 h-3.5 text-[#6e6e73] dark:text-tg-muted" />
+                    <span>{tr('快捷键与搜索算子', 'Shortcuts & Operators')}</span>
+                  </span>
+                  <span className="text-[10px] font-mono text-[#8e8e93]">?</span>
+                </button>
+              )}
 
               <button
                 type="button"
@@ -1614,6 +1665,34 @@ export const TelegramChatTopBar: React.FC<TelegramChatTopBarProps> = React.memo(
                   onClick={(e) => e.stopPropagation()}
                   className="absolute left-0 top-8 z-50 w-[264px] max-w-[84vw] p-1.5 rounded-2xl tg-mac-menu tg-mailbox-lens-menu text-xs text-[#1d1d1f] dark:text-tg-text desktop-no-drag"
                 >
+                  {showMailboxFilter && (
+                    <div className="relative flex items-center mb-1 px-0.5">
+                      <Search className="w-3 h-3 absolute left-2 text-[#8e8e93] dark:text-tg-subtle pointer-events-none" />
+                      <input
+                        type="text"
+                        value={mailboxQuery}
+                        onChange={(e) => setMailboxQuery(e.target.value)}
+                        onKeyDown={(e) => e.stopPropagation()}
+                        placeholder={tr('搜索邮箱或分组…', 'Filter accounts or groups…')}
+                        aria-label={tr('搜索邮箱或分组', 'Filter accounts or groups')}
+                        autoCorrect="off"
+                        autoCapitalize="off"
+                        spellCheck={false}
+                        className="w-full pl-6 pr-7 py-1.5 rounded-[9px] border border-black/[0.07] dark:border-white/[0.09] bg-black/[0.035] dark:bg-white/[0.06] text-[11.5px] text-[#1d1d1f] dark:text-tg-text placeholder:text-[#8e8e93] dark:placeholder:text-tg-subtle outline-none focus:border-tg-accent"
+                      />
+                      {mailboxQuery && (
+                        <button
+                          type="button"
+                          onClick={() => setMailboxQuery('')}
+                          title={tr('清空筛选', 'Clear filter')}
+                          aria-label={tr('清空筛选', 'Clear filter')}
+                          className="absolute right-1.5 p-0.5 rounded text-[#8e8e93] hover:text-[#1d1d1f] dark:hover:text-white hover:bg-black/[0.06] dark:hover:bg-white/[0.1] cursor-pointer"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      )}
+                    </div>
+                  )}
                   <div className="px-2.5 py-1 flex items-center justify-between gap-2 text-[10.5px] font-semibold text-[#8e8e93]">
                     <span>
                       {tr(
@@ -1651,7 +1730,12 @@ export const TelegramChatTopBar: React.FC<TelegramChatTopBarProps> = React.memo(
                       className="tg-mailbox-hover-magnet"
                     />
 
-                    {accounts.map((acc) => {
+                    {filteredMailboxAccounts.length === 0 && (
+                      <div className="px-2.5 py-3 text-center text-[11px] text-[#8e8e93] dark:text-tg-muted">
+                        {tr('没有匹配的邮箱账号', 'No mailboxes match your filter')}
+                      </div>
+                    )}
+                    {filteredMailboxAccounts.map((acc) => {
                       const isScoped = viewMode === 'sender' && accountScopeId === acc.id;
                       const isScopedUnread = isScoped && folder === 'unread';
                       const isErr = acc.status === 'error' && Boolean(acc.last_error);
@@ -1659,6 +1743,8 @@ export const TelegramChatTopBar: React.FC<TelegramChatTopBarProps> = React.memo(
                       const primaryLabel = formatAccountCompactLabel(acc, accounts) || acc.email;
                       const showSubEmail =
                         primaryLabel.toLowerCase() !== acc.email.toLowerCase();
+                      const accentColor = resolveMailboxAccentColor(acc.accent_color);
+                      const groupName = (acc.group_name || '').trim();
                       const dotCls = isErr ? 'bg-rose-500' : getProviderDotColor(acc.provider);
 
                       return (
@@ -1686,14 +1772,25 @@ export const TelegramChatTopBar: React.FC<TelegramChatTopBarProps> = React.memo(
                             setMailboxMenuOpen(false);
                             onEditAccount(acc);
                           }}
-                          title={
-                            parsedErr
-                              ? `${acc.email} · ${parsedErr.summary}`
+                          title={(() => {
+                            const markLabels: string[] = [];
+                            if (groupName) markLabels.push(groupName);
+                            if (acc.exclude_from_unified) {
+                              markLabels.push(tr('独立视图', 'Separate View'));
+                            }
+                            if (acc.pause_background_poll) {
+                              markLabels.push(tr('已暂停轮询', 'Polling Paused'));
+                            }
+                            const markSuffix = markLabels.length
+                              ? ` · ${markLabels.join(' · ')}`
+                              : '';
+                            return parsedErr
+                              ? `${acc.email}${markSuffix} · ${parsedErr.summary}`
                               : tr(
-                                  `${acc.email} · 点击筛选此邮箱（再点切回全部，右键查看详情）`,
-                                  `${acc.email} · Click to filter (click again for all, right-click for details)`
-                                )
-                          }
+                                  `${acc.email}${markSuffix} · 点击筛选此邮箱（再点切回全部，右键查看详情）`,
+                                  `${acc.email}${markSuffix} · Click to filter (click again for all, right-click for details)`
+                                );
+                          })()}
                           className={`relative z-[1] w-full px-2.5 py-1.5 rounded-[11px] flex items-center justify-between gap-2 text-left transition-colors cursor-pointer ${
                             isScoped
                               ? 'text-tg-accent-ink dark:text-[#8cc8ff] font-semibold'
@@ -1703,7 +1800,17 @@ export const TelegramChatTopBar: React.FC<TelegramChatTopBarProps> = React.memo(
                           }`}
                         >
                           <span className="flex items-center gap-2 min-w-0 flex-1">
-                            <span className={`w-2 h-2 rounded-full shrink-0 ${dotCls}`} />
+                            <span
+                              className={`w-2 h-2 rounded-full shrink-0 ${accentColor ? '' : dotCls}`}
+                              style={
+                                accentColor
+                                  ? {
+                                      backgroundColor: accentColor,
+                                      boxShadow: `0 0 0 1.5px ${accentColor}33`,
+                                    }
+                                  : undefined
+                              }
+                            />
                             <span className="min-w-0 flex-1">
                               <span
                                 data-privacy="identity"
@@ -1724,6 +1831,28 @@ export const TelegramChatTopBar: React.FC<TelegramChatTopBarProps> = React.memo(
                                     {acc.email}
                                   </span>
                                 )
+                              )}
+                              {(groupName || acc.exclude_from_unified || acc.pause_background_poll) && (
+                                <span className="flex flex-wrap items-center gap-1 mt-1">
+                                  {groupName && (
+                                    <span
+                                      className="max-w-full truncate text-[9.5px] leading-tight px-1 py-[1px] rounded bg-black/[0.06] dark:bg-white/[0.08] font-normal text-[#6e6e73] dark:text-tg-muted"
+                                      style={accentColor ? { color: accentColor } : undefined}
+                                    >
+                                      {groupName}
+                                    </span>
+                                  )}
+                                  {acc.exclude_from_unified && (
+                                    <span className="text-[9.5px] leading-tight px-1 py-[1px] rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 font-normal">
+                                      {tr('独立视图', 'Separate View')}
+                                    </span>
+                                  )}
+                                  {acc.pause_background_poll && (
+                                    <span className="text-[9.5px] leading-tight px-1 py-[1px] rounded bg-slate-500/15 text-slate-600 dark:text-slate-300 font-normal">
+                                      {tr('已暂停轮询', 'Polling Paused')}
+                                    </span>
+                                  )}
+                                </span>
                               )}
                             </span>
                           </span>
@@ -1889,9 +2018,8 @@ export const TelegramChatTopBar: React.FC<TelegramChatTopBarProps> = React.memo(
             )}
           </div>
 
-          {/* 右侧固定双子胶囊微仪组：左侧「经典三栏 (/)」一键切换 + 右侧单形态灵动岛（三圆圈 ⇄ 微缩卡片 ⇄ 新鲜验证码一键复制） */}
+          {/* 右侧固定停靠微仪组：「一键已读」+「经典三栏 (/)」一键切换 + 单形态灵动岛（三圆圈 ⇄ 微缩卡片 ⇄ 新鲜验证码一键复制） */}
           {(() => {
-            const hasPinnedIsland = Boolean(canShowPinnedStrip && onTogglePinnedStrip);
             const dots =
               pinnedPreviewDots && pinnedPreviewDots.length > 0
                 ? pinnedPreviewDots
@@ -1900,14 +2028,17 @@ export const TelegramChatTopBar: React.FC<TelegramChatTopBarProps> = React.memo(
                     { gradient: 'from-sky-400 to-blue-500' },
                     { gradient: 'from-violet-400 to-indigo-500' },
                   ];
-            const isStripOpen = !pinnedStripCollapsed;
-            const islandMode: 'otp' | 'card' | 'dots' = isOtpIslandActive
-              ? 'otp'
-              : isStripOpen
-              ? 'card'
-              : 'dots';
             const isLongOtp = rawOtpCode.length > 6;
-            const yieldClassicForOtp = hasPinnedIsland && islandMode === 'otp';
+            const markAllReadTitle =
+              markAllReadScopeUnread > 0
+                ? tr(
+                    `一键将「${markAllReadScopeHint}」范围内的 ${markAllReadScopeUnread} 封未读标为已读`,
+                    `Mark ${markAllReadScopeUnread} unread in "${markAllReadScopeHint}" as read`
+                  )
+                : tr(
+                    `一键将「${markAllReadScopeHint}」范围内的未读标为已读`,
+                    `Mark all unread in "${markAllReadScopeHint}" as read`
+                  );
             return (
               <div
                 data-tg-right-twin-dock="independent"
@@ -1916,6 +2047,39 @@ export const TelegramChatTopBar: React.FC<TelegramChatTopBarProps> = React.memo(
                   yieldClassicForOtp ? 'gap-0' : 'gap-1.5'
                 }`}
               >
+                {onMarkAllChatsRead && (
+                  <button
+                    type="button"
+                    data-tg-mark-all-read="1"
+                    disabled={markingAllChatsRead || yieldClassicForOtp}
+                    tabIndex={yieldClassicForOtp ? -1 : 0}
+                    aria-hidden={yieldClassicForOtp || undefined}
+                    onClick={(e) => {
+                      if (yieldClassicForOtp || markingAllChatsRead) return;
+                      triggerMicroFeedback(e.currentTarget, 'check');
+                      setChatMenuOpen(false);
+                      setMailboxMenuOpen(false);
+                      setAppMenuOpen(false);
+                      void onMarkAllChatsRead();
+                    }}
+                    title={markAllReadTitle}
+                    aria-label={markAllReadTitle}
+                    className={`group/markread inline-flex items-center justify-center h-6.5 rounded-full bg-black/[0.055] hover:bg-black/[0.095] dark:bg-white/[0.08] dark:hover:bg-white/[0.14] text-[#52525b] hover:text-[#18181b] dark:text-[#a6a8b0] dark:hover:text-white transition-[width,opacity,transform,background-color,color] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] active:scale-95 shrink-0 select-none overflow-hidden ${
+                      yieldClassicForOtp
+                        ? 'w-0 opacity-0 scale-75 pointer-events-none'
+                        : markingAllChatsRead
+                        ? 'w-6.5 opacity-45 scale-100 cursor-default'
+                        : 'w-6.5 opacity-100 scale-100 cursor-pointer'
+                    }`}
+                  >
+                    <CheckCheck
+                      className={`w-[13px] h-[13px] shrink-0 stroke-[1.9] transition-transform duration-150 group-hover/markread:scale-[1.06] ${
+                        markingAllChatsRead ? 'animate-pulse' : ''
+                      }`}
+                    />
+                  </button>
+                )}
+
                 <a
                   href="/"
                   data-tg-classic-entry="1"

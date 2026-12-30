@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"fmt"
 	"sort"
 	"strings"
@@ -63,12 +64,15 @@ func (s *Store) fillLatestOTPBotFields(accountID int64, out *OTPBotSummary) {
 	if accountID > 0 {
 		accFilter = " AND m.account_id = ?"
 		args = append(args, accountID)
+	} else {
+		accFilter = " AND a.exclude_from_unified = 0"
 	}
 
 	_ = s.readDB.QueryRow(`SELECT COUNT(*) FROM agent_bots WHERE enabled = 1`).Scan(&out.ActiveBotCount)
 	_ = s.readDB.QueryRow(fmt.Sprintf(`
 		SELECT COUNT(*)
 		FROM messages m
+		JOIN accounts a ON a.id = m.account_id
 		WHERE m.is_deleted = 0 AND m.otp_code = '' AND m.verify_url != ''%s
 	`, accFilter), args...).Scan(&out.VerifyOnlyCount)
 
@@ -82,6 +86,7 @@ func (s *Store) fillLatestOTPBotFields(accountID int64, out *OTPBotSummary) {
 	freshRows, fErr := s.readDB.Query(fmt.Sprintf(`
 		SELECT m.received_at, m.otp_ttl_sec
 		FROM messages m
+		JOIN accounts a ON a.id = m.account_id
 		WHERE m.is_deleted = 0 AND (m.otp_code != '' OR m.verify_url != '') AND m.received_at >= ?%s
 	`, accFilter), freshArgs...)
 	if fErr == nil {
@@ -127,8 +132,84 @@ func (s *Store) fillLatestOTPBotFields(accountID int64, out *OTPBotSummary) {
 
 // GetArchivedSummary 统计当前归档夹内的会话总数与未读邮件数
 func (s *Store) GetArchivedSummary(accountID int64) (ArchivedSummary, error) {
-	_, arch, _, err := s.computeTGSidebarMeta(accountID, nil)
+	_, arch, _, err := s.computeTGSidebarMetaScoped(accountID, nil)
 	return arch, err
+}
+
+// computeTGSidebarMetaScoped 与 computeTGSidebarMeta 同口径，但在全局账号查询（accountID <= 0）时强制执行 a.exclude_from_unified = 0 隔离
+func (s *Store) computeTGSidebarMetaScoped(accountID int64, baseSnaps []folderRuleSnapshot) (OTPBotSummary, ArchivedSummary, []TGCustomFolder, error) {
+	snaps := make([]folderRuleSnapshot, len(baseSnaps))
+	for i := range baseSnaps {
+		snaps[i] = baseSnaps[i]
+		snaps[i].folder.ThreadCount = 0
+		snaps[i].folder.UnreadCount = 0
+	}
+
+	var otpBot OTPBotSummary
+	var arch ArchivedSummary
+
+	scopeCond := "a.exclude_from_unified = 0"
+	var scopeArgs []any
+	if accountID > 0 {
+		scopeCond = "m.account_id = ?"
+		scopeArgs = append(scopeArgs, accountID)
+	}
+
+	rows, err := s.readDB.Query(`
+		SELECT
+			m.sender_key,
+			COALESCE(GROUP_CONCAT(DISTINCT m.account_id), '') AS acc_ids_csv,
+			MAX(CASE WHEN m.direction != 'outbound' AND TRIM(m.from_address) != '' THEN LOWER(TRIM(m.from_address)) ELSE '' END) AS peer_addr,
+			COALESCE(sp.is_archived, 0) AS is_archived,
+			COALESCE(sp.is_blocked, 0) AS is_blocked,
+			COALESCE(SUM(CASE WHEN m.is_read = 0 THEN 1 ELSE 0 END), 0) AS unread_cnt,
+			COALESCE(SUM(CASE WHEN m.otp_code != '' THEN 1 ELSE 0 END), 0) AS otp_cnt,
+			COALESCE(SUM(CASE WHEN m.otp_code != '' AND m.is_read = 0 THEN 1 ELSE 0 END), 0) AS unread_otp_cnt
+		FROM messages m
+		JOIN accounts a ON a.id = m.account_id
+		LEFT JOIN sender_prefs sp ON sp.sender_key = m.sender_key
+		WHERE m.is_deleted = 0 AND `+scopeCond+` AND `+sqlTGDefaultVisibleCondition("m")+`
+		GROUP BY m.sender_key
+	`, scopeArgs...)
+	if err != nil {
+		return otpBot, arch, exportCustomFoldersFromSnapshots(snaps), err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var sk, accCSV, peerAddr string
+		var isArchived, isBlocked, unreadCnt, otpCnt, unreadOTPCnt int
+		if rows.Scan(&sk, &accCSV, &peerAddr, &isArchived, &isBlocked, &unreadCnt, &otpCnt, &unreadOTPCnt) != nil {
+			continue
+		}
+		otpBot.TotalCount += otpCnt
+		otpBot.UnreadCount += unreadOTPCnt
+
+		if isBlocked != 0 {
+			continue
+		}
+		if isArchived != 0 {
+			arch.ThreadCount++
+			arch.UnreadCount += unreadCnt
+			continue
+		}
+		if len(snaps) > 0 {
+			skNorm := strings.ToLower(strings.TrimSpace(sk))
+			accIDs := parseAccountIDsCSV(accCSV)
+			for i := range snaps {
+				if snaps[i].matches(skNorm, peerAddr, accIDs) {
+					snaps[i].folder.ThreadCount++
+					snaps[i].folder.UnreadCount += unreadCnt
+				}
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return otpBot, arch, exportCustomFoldersFromSnapshots(snaps), err
+	}
+
+	s.fillLatestOTPBotFields(accountID, &otpBot)
+	return otpBot, arch, exportCustomFoldersFromSnapshots(snaps), nil
 }
 
 // GetOTPBotSummary 返回置顶「验证码速递 Bot」的实时统计与最新验证码摘要
@@ -139,11 +220,14 @@ func (s *Store) GetOTPBotSummary(accountID int64) (OTPBotSummary, error) {
 	if accountID > 0 {
 		accFilter = " AND m.account_id = ?"
 		args = append(args, accountID)
+	} else {
+		accFilter = " AND a.exclude_from_unified = 0"
 	}
 
 	err := s.readDB.QueryRow(fmt.Sprintf(`
 		SELECT COUNT(*), COALESCE(SUM(CASE WHEN m.is_read = 0 THEN 1 ELSE 0 END), 0)
 		FROM messages m
+		JOIN accounts a ON a.id = m.account_id
 		WHERE m.is_deleted = 0 AND m.otp_code != ''%s
 	`, accFilter), args...).Scan(&out.TotalCount, &out.UnreadCount)
 	if err != nil {
@@ -163,7 +247,7 @@ func (s *Store) QueryTGThreadsView(mode string, q ThreadQuery) (*TGThreadsBundle
 
 	folderSnaps, folderExists, fErr := s.loadOrderedFolderRuleSnapshots()
 	if normMode == "channel" {
-		otpBot, arch, folders, _ := s.computeTGSidebarMeta(q.AccountID, folderSnaps)
+		otpBot, arch, folders, _ := s.computeTGSidebarMetaScoped(q.AccountID, folderSnaps)
 		channels, err := s.ListChannelThreads(q.Filter, q.Search)
 		if err != nil {
 			return nil, err
@@ -191,7 +275,7 @@ func (s *Store) QueryTGThreadsView(mode string, q ThreadQuery) (*TGThreadsBundle
 	}
 
 	// 携带全文搜索词时：复用同一份文件夹快照，分别统计不受搜索词影响的侧栏角标与受搜索词过滤的会话列表
-	otpBot, arch, folders, _ := s.computeTGSidebarMeta(q.AccountID, folderSnaps)
+	otpBot, arch, folders, _ := s.computeTGSidebarMetaScoped(q.AccountID, folderSnaps)
 	bundle, err := s.scanSenderThreads(q, folderSnaps, folderExists, false)
 	if err != nil {
 		return nil, err
@@ -260,22 +344,33 @@ func normalizeSenderPeerFields(t *SenderThread, peerName, peerAddr, latestFromNa
 	return peerAddr
 }
 
-func appendSenderThreadSearchCondition(where *[]string, args *[]any, rawSearch string) {
+func appendSenderThreadSearchCondition(where *[]string, args *[]any, rawSearch string) (bool, error) {
 	kw := strings.TrimSpace(rawSearch)
 	if kw == "" {
-		return
+		return false, nil
 	}
 	aliasSub := fmt.Sprintf("(%s) IN (SELECT sender_key FROM sender_prefs WHERE custom_name != '' AND LOWER(custom_name) LIKE ?)", SenderKeyExpr)
-	aliasLike := "%" + strings.ToLower(kw) + "%"
-	if utf8.RuneCountInString(kw) >= 3 {
-		escaped := `"` + strings.ReplaceAll(kw, `"`, `""`) + `"`
-		*where = append(*where, "(m.id IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?) OR a.email LIKE ? OR "+aliasSub+")")
-		*args = append(*args, escaped, "%"+kw+"%", aliasLike)
-	} else {
-		like := "%" + kw + "%"
-		*where = append(*where, "(m.subject LIKE ? OR m.from_name LIKE ? OR m.from_address LIKE ? OR m.to_address LIKE ? OR m.text_body LIKE ? OR m.otp_code LIKE ? OR a.email LIKE ? OR "+aliasSub+")")
-		*args = append(*args, like, like, like, like, like, like, like, aliasLike)
+	termBuilder := func(term string) (string, []any) {
+		aliasLike := "%" + strings.ToLower(term) + "%"
+		if utf8.RuneCountInString(term) >= 3 {
+			escaped := ftsPhraseQuery(term)
+			return "(m.id IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?) OR a.email LIKE ? OR " + aliasSub + " OR EXISTS (SELECT 1 FROM attachments att JOIN attachments_fts fts ON fts.rowid = att.id WHERE att.message_id = m.id AND att.is_inline = 0 AND attachments_fts MATCH ?))",
+				[]any{escaped, "%" + term + "%", aliasLike, escaped}
+		}
+		like := "%" + term + "%"
+		return "(m.subject LIKE ? OR m.from_name LIKE ? OR m.from_address LIKE ? OR m.to_address LIKE ? OR m.cc_address LIKE ? OR m.text_body LIKE ? OR m.otp_code LIKE ? OR a.email LIKE ? OR " + aliasSub + " OR EXISTS (SELECT 1 FROM attachments att WHERE att.message_id = m.id AND att.is_inline = 0 AND att.filename LIKE ?))",
+			[]any{like, like, like, like, like, like, like, like, aliasLike, like}
 	}
+	conds, condArgs, err := buildSearchConditionsWithTermBuilder(kw, termBuilder)
+	if err != nil {
+		return false, err
+	}
+	if len(conds) == 0 {
+		return false, nil
+	}
+	*where = append(*where, conds...)
+	*args = append(*args, condArgs...)
+	return true, nil
 }
 
 func sortUniqueAccountIDs(ids []int64) []int64 {
@@ -300,9 +395,17 @@ func sortUniqueAccountIDs(ids []int64) []int64 {
 	return out
 }
 
-func (s *Store) hydrateCrossAccountIDs(threads []SenderThread, visibleCond string) {
+func (s *Store) hydrateCrossAccountIDs(threads []SenderThread, visibleCond string, accountID ...int64) {
 	if len(threads) == 0 {
 		return
+	}
+	scopeAccountID := int64(0)
+	if len(accountID) > 0 {
+		scopeAccountID = accountID[0]
+	}
+	globalScopeCond := ""
+	if scopeAccountID <= 0 {
+		globalScopeCond = " AND a.exclude_from_unified = 0"
 	}
 	if strings.TrimSpace(visibleCond) == "" {
 		visibleCond = sqlTGDefaultVisibleCondition("m")
@@ -328,9 +431,10 @@ func (s *Store) hydrateCrossAccountIDs(threads []SenderThread, visibleCond strin
 	query := fmt.Sprintf(`
 		SELECT %s AS sender_key, GROUP_CONCAT(DISTINCT m.account_id) AS account_ids_csv
 		FROM messages m
-		WHERE m.is_deleted = 0 AND %s AND (%s) IN (%s)
+		JOIN accounts a ON a.id = m.account_id
+		WHERE m.is_deleted = 0 AND %s%s AND (%s) IN (%s)
 		GROUP BY sender_key
-	`, SenderKeyExpr, visibleCond, SenderKeyExpr, strings.Join(placeholders, ","))
+	`, SenderKeyExpr, visibleCond, globalScopeCond, SenderKeyExpr, strings.Join(placeholders, ","))
 	rows, err := s.readDB.Query(query, args...)
 	if err != nil {
 		return
@@ -388,12 +492,21 @@ func (s *Store) scanSenderThreads(
 	if q.AccountID > 0 {
 		where = append(where, "m.account_id = ?")
 		args = append(args, q.AccountID)
+	} else {
+		where = append(where, "a.exclude_from_unified = 0")
 	}
 
 	filterNorm := strings.ToLower(strings.TrimSpace(q.Filter))
 	isSpamFilter := filterNorm == "spam"
 	filterSQL := ""
-	hasSearch := strings.TrimSpace(q.Search) != ""
+	hasSearch := false
+	if !collectSidebar {
+		applied, sErr := appendSenderThreadSearchCondition(&where, &args, q.Search)
+		if sErr != nil {
+			return nil, sErr
+		}
+		hasSearch = applied
+	}
 	if isSpamFilter && !collectSidebar {
 		// 垃圾箱视图只聚合垃圾箱内邮件，计数与消息流口径保持一致
 		where = append(where, sqlSpamCondition("m"))
@@ -401,7 +514,6 @@ func (s *Store) scanSenderThreads(
 		where = append(where, sqlTGDefaultVisibleCondition("m"))
 	}
 	if !collectSidebar {
-		appendSenderThreadSearchCondition(&where, &args, q.Search)
 		var filterConds []string
 		switch filterNorm {
 		case "unread":
@@ -431,10 +543,9 @@ func (s *Store) scanSenderThreads(
 	listSQL := fmt.Sprintf(`
 		WITH base AS (
 			SELECT
-				m.id, m.account_id, a.email AS account_email, a.display_name AS account_name,
-				a.provider AS account_provider, %s AS sender_key, m.direction, m.from_name,
-				m.from_address, m.to_address, m.subject, m.snippet, m.otp_code, m.verify_url,
-				m.received_at, m.is_read, m.is_starred, m.has_attachments
+				m.id, m.account_id, %s AS sender_key, m.direction, m.from_name,
+				m.from_address, m.otp_code, m.verify_url,
+				m.received_at, m.is_read, m.is_starred
 			FROM messages m
 			JOIN accounts a ON a.id = m.account_id
 			WHERE %s
@@ -457,13 +568,15 @@ func (s *Store) scanSenderThreads(
 			GROUP BY sender_key
 		),
 		latest AS (
-			SELECT base.*, ROW_NUMBER() OVER (PARTITION BY sender_key ORDER BY received_at DESC, id DESC) AS rn
+			SELECT id, sender_key, received_at,
+				ROW_NUMBER() OVER (PARTITION BY sender_key ORDER BY received_at DESC, id DESC) AS rn
 			FROM base
 		),
 		fresh_otp AS (
-			SELECT sender_key, otp_code, ROW_NUMBER() OVER (PARTITION BY sender_key ORDER BY received_at DESC, id DESC) AS rn
-			FROM base
-			WHERE is_read = 0 AND otp_code != '' AND received_at >= ?
+			SELECT %s AS sender_key, m.otp_code, ROW_NUMBER() OVER (PARTITION BY %s ORDER BY m.received_at DESC, m.id DESC) AS rn
+			FROM messages m
+			JOIN accounts a ON a.id = m.account_id
+			WHERE %s AND m.is_read = 0 AND m.otp_code != '' AND m.received_at >= ?
 		)
 		SELECT
 			agg.sender_key, agg.peer_name, agg.peer_addr,
@@ -472,26 +585,35 @@ func (s *Store) scanSenderThreads(
 			agg.total_count, agg.unread_count, agg.otp_count, agg.unread_otp_count,
 			agg.verify_count, agg.outbound_count, agg.starred_count, agg.account_count,
 			COALESCE(agg.account_ids_csv, ''),
-			latest.id, latest.account_id, latest.account_email, latest.account_name,
-			latest.account_provider, latest.direction, latest.from_name, latest.from_address,
-			latest.to_address, latest.subject, latest.snippet,
-			COALESCE(NULLIF(latest.otp_code, ''), fresh_otp.otp_code, ''),
-			latest.verify_url,
-			latest.received_at, latest.is_read, latest.is_starred, latest.has_attachments
+			lm.id, lm.account_id, la.email, la.display_name,
+			la.provider, lm.direction, lm.from_name, lm.from_address,
+			lm.to_address, lm.subject, lm.snippet,
+			COALESCE(NULLIF(lm.otp_code, ''), fresh_otp.otp_code, ''),
+			lm.verify_url,
+			lm.received_at, lm.is_read, lm.is_starred, lm.has_attachments
 		FROM agg
 		JOIN latest ON latest.sender_key = agg.sender_key AND latest.rn = 1
+		JOIN messages lm ON lm.id = latest.id
+		JOIN accounts la ON la.id = lm.account_id
 		LEFT JOIN fresh_otp ON fresh_otp.sender_key = agg.sender_key AND fresh_otp.rn = 1
 		LEFT JOIN sender_prefs sp ON sp.sender_key = agg.sender_key
 		WHERE 1=1%s
-		ORDER BY COALESCE(sp.is_pinned, 0) DESC, sp.pinned_at DESC, latest.received_at DESC, latest.id DESC
-	`, SenderKeyExpr, strings.Join(where, " AND "), filterSQL)
+		ORDER BY COALESCE(sp.is_pinned, 0) DESC, sp.pinned_at DESC, lm.received_at DESC, lm.id DESC
+	`, SenderKeyExpr, strings.Join(where, " AND "), SenderKeyExpr, SenderKeyExpr, strings.Join(where, " AND "), filterSQL)
 
 	freshCutoff := time.Now().Add(-15 * time.Minute).UTC()
-	queryArgs := make([]any, 0, len(args)+1)
+	queryArgs := make([]any, 0, len(args)*2+1)
+	queryArgs = append(queryArgs, args...)
 	queryArgs = append(queryArgs, args...)
 	queryArgs = append(queryArgs, freshCutoff)
 
-	rows, err := s.readDB.Query(listSQL, queryArgs...)
+	queryCtx := context.Background()
+	var cancel context.CancelFunc
+	if strings.TrimSpace(q.Search) != "" {
+		queryCtx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+	}
+	rows, err := s.readDB.QueryContext(queryCtx, listSQL, queryArgs...)
 	if err != nil {
 		return nil, err
 	}
@@ -636,7 +758,7 @@ func (s *Store) scanSenderThreads(
 		if isSpamFilter {
 			cond = sqlSpamCondition("m")
 		}
-		s.hydrateCrossAccountIDs(paged, cond)
+		s.hydrateCrossAccountIDs(paged, cond, q.AccountID)
 	}
 
 	return &TGThreadsBundle{
@@ -660,12 +782,15 @@ func (s *Store) GetTGTriagePlan(accountID int64) (TGTriagePlan, error) {
 	otpSQL := `
 		SELECT m.id, m.received_at
 		FROM messages m
+		JOIN accounts a ON a.id = m.account_id
 		WHERE m.is_deleted = 0 AND m.is_read = 0 AND m.otp_code != ''
 	`
 	var args []any
 	if accountID > 0 {
 		otpSQL += " AND m.account_id = ?"
 		args = append(args, accountID)
+	} else {
+		otpSQL += " AND a.exclude_from_unified = 0"
 	}
 	otpSQL += " ORDER BY m.received_at DESC, m.id DESC"
 
@@ -738,20 +863,25 @@ func (s *Store) ListChannelThreads(filter, search string) ([]ChannelThread, erro
 	isSpam := filterNorm == "spam"
 	where := []string{"m.is_deleted = 0"}
 	var args []any
+	searchApplied, err := appendSearchCondition(&where, &args, search)
+	if err != nil {
+		return nil, err
+	}
 	if isSpam {
 		where = append(where, sqlSpamCondition("m"))
-	} else if strings.TrimSpace(search) == "" {
+	} else if !searchApplied {
 		where = append(where, sqlTGDefaultVisibleCondition("m"))
 	}
-	appendSearchCondition(&where, &args, search)
+	if err != nil {
+		return nil, err
+	}
 	whereSQL := strings.Join(where, " AND ")
 
 	msgQuery := fmt.Sprintf(`
 		WITH base AS (
 			SELECT
-				m.id, m.account_id, m.direction, m.from_name, m.from_address,
-				m.subject, m.snippet, m.otp_code, m.verify_url, m.received_at,
-				m.is_read, m.is_starred, m.has_attachments
+				m.id, m.account_id, m.otp_code, m.received_at,
+				m.is_read, m.is_starred
 			FROM messages m
 			JOIN accounts a ON a.id = m.account_id
 			WHERE %s
@@ -767,32 +897,42 @@ func (s *Store) ListChannelThreads(filter, search string) ([]ChannelThread, erro
 			GROUP BY account_id
 		),
 		latest AS (
-			SELECT base.*, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY received_at DESC, id DESC) AS rn
+			SELECT id, account_id, received_at,
+				ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY received_at DESC, id DESC) AS rn
 			FROM base
 		),
 		fresh_otp AS (
-			SELECT account_id, otp_code, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY received_at DESC, id DESC) AS rn
-			FROM base
-			WHERE is_read = 0 AND otp_code != '' AND received_at >= ?
+			SELECT m.account_id, m.otp_code, ROW_NUMBER() OVER (PARTITION BY m.account_id ORDER BY m.received_at DESC, m.id DESC) AS rn
+			FROM messages m
+			JOIN accounts a ON a.id = m.account_id
+			WHERE %s AND m.is_read = 0 AND m.otp_code != '' AND m.received_at >= ?
 		)
 		SELECT
 			agg.account_id, agg.total_count, agg.unread_count, agg.otp_count, agg.starred_count,
-			latest.id, latest.direction, latest.from_name, latest.from_address, latest.subject,
-			latest.snippet,
-			COALESCE(NULLIF(latest.otp_code, ''), fresh_otp.otp_code, ''),
-			latest.verify_url, latest.received_at,
-			latest.is_read, latest.is_starred, latest.has_attachments
+			lm.id, lm.direction, lm.from_name, lm.from_address, lm.subject,
+			lm.snippet,
+			COALESCE(NULLIF(lm.otp_code, ''), fresh_otp.otp_code, ''),
+			lm.verify_url, lm.received_at,
+			lm.is_read, lm.is_starred, lm.has_attachments
 		FROM agg
 		JOIN latest ON latest.account_id = agg.account_id AND latest.rn = 1
+		JOIN messages lm ON lm.id = latest.id
 		LEFT JOIN fresh_otp ON fresh_otp.account_id = agg.account_id AND fresh_otp.rn = 1
-	`, whereSQL)
+	`, whereSQL, whereSQL)
 
 	chFreshCutoff := time.Now().Add(-15 * time.Minute).UTC()
-	chArgs := make([]any, 0, len(args)+1)
+	chArgs := make([]any, 0, len(args)*2+1)
+	chArgs = append(chArgs, args...)
 	chArgs = append(chArgs, args...)
 	chArgs = append(chArgs, chFreshCutoff)
 
-	rows, err := s.readDB.Query(msgQuery, chArgs...)
+	chCtx := context.Background()
+	var chCancel context.CancelFunc
+	if strings.TrimSpace(search) != "" {
+		chCtx, chCancel = context.WithTimeout(context.Background(), 5*time.Second)
+		defer chCancel()
+	}
+	rows, err := s.readDB.QueryContext(chCtx, msgQuery, chArgs...)
 	if err != nil {
 		return nil, err
 	}

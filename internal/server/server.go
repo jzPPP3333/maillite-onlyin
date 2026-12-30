@@ -1,26 +1,33 @@
 package server
 
 import (
+	"compress/gzip"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"io/fs"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"golang.org/x/sync/semaphore"
+
 	"mailbox-hub/internal/config"
 	"mailbox-hub/internal/mail"
 	"mailbox-hub/internal/notify"
+	"mailbox-hub/internal/obs"
 	"mailbox-hub/internal/store"
 )
 
@@ -61,6 +68,20 @@ type Server struct {
 	botPollMu        sync.Mutex
 	botActivePolls   map[int64]int
 	lastBotSyncAllNs atomic.Int64
+
+	ephemeralSem *semaphore.Weighted
+
+	shareLimitMu  sync.Mutex
+	shareLimiters map[string]*shareIPBucket
+	sharePollSem  *semaphore.Weighted
+
+	sseWatchMu       sync.Mutex
+	sseClientCount   int
+	sseWatchActive   bool
+	sseWatchWake     chan struct{}
+	sseWatchStop     chan struct{}
+	sseWatchDone     chan struct{}
+	sseWatchTickHook func()
 }
 
 // New 创建并注册全部 HTTP 路由
@@ -75,6 +96,7 @@ func New(cfg *config.Config, st *store.Store, mgr *mail.Manager, hub *notify.Hub
 		pairTickets:    make(map[string]pairTicket),
 		redirectSigner: NewRedirectSigner(),
 		botActivePolls: make(map[int64]int),
+		ephemeralSem:   semaphore.NewWeighted(1),
 	}
 	if cfg != nil {
 		var iconBytes []byte
@@ -89,6 +111,8 @@ func New(cfg *config.Config, st *store.Store, mgr *mail.Manager, hub *notify.Hub
 		}
 	}
 	s.registerRoutes()
+	s.initShareGate()
+	s.registerShareRoutes()
 	return s
 }
 
@@ -156,7 +180,11 @@ func newStaticFrontendHandler(distFS fs.FS, hasIndex bool) http.Handler {
 				if info, statErr := fs.Stat(distFS, targetPath); statErr == nil && !info.IsDir() && !strings.HasPrefix(targetPath, ".") {
 					if strings.HasPrefix(targetPath, "assets/") {
 						w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-					} else if targetPath == "index.html" || strings.HasSuffix(targetPath, ".webmanifest") || isPublicPWAAsset("/"+cleanPath) {
+					} else if targetPath == "index.html" {
+						// 入口 HTML 用 no-store：no-cache 仍允许 WebKit 把整页放进后退/前进页面缓存，
+						// 关闭前换空白页时旧 DOM 会被它钉在 WebContent 里不放。
+						w.Header().Set("Cache-Control", "no-store")
+					} else if strings.HasSuffix(targetPath, ".webmanifest") || isPublicPWAAsset("/"+cleanPath) {
 						w.Header().Set("Cache-Control", "no-cache, must-revalidate")
 					}
 					if targetPath != cleanPath {
@@ -168,6 +196,11 @@ func newStaticFrontendHandler(distFS fs.FS, hasIndex bool) http.Handler {
 						fileServer.ServeHTTP(w, r)
 					}
 					return
+				}
+				if strings.HasPrefix(targetPath, "assets/") && !strings.HasSuffix(targetPath, ".gz") {
+					if servePrecompressedAsset(w, r, distFS, targetPath) {
+						return
+					}
 				}
 			}
 			if isPublicPWAAsset(r.URL.Path) || strings.HasPrefix(cleanPath, "assets/") {
@@ -182,13 +215,108 @@ func newStaticFrontendHandler(distFS fs.FS, hasIndex bool) http.Handler {
 			_, _ = w.Write([]byte("<!doctype html><html><head><meta charset=\"utf-8\"><title>MailLite</title></head><body><p>Frontend bundle not built yet. Run <code>make build</code> first.</p></body></html>"))
 			return
 		}
-		// SPA 前端路由（如 / 与 /tg）回退至 index.html，禁止 WebKit/浏览器启发式强缓存旧入口 HTML
-		w.Header().Set("Cache-Control", "no-cache, must-revalidate")
+		// SPA 前端路由（如 / 与 /tg）回退至 index.html：no-store 同时禁止强缓存与页面缓存（bfcache）保留旧 DOM
+		w.Header().Set("Cache-Control", "no-store")
 		r2 := r.Clone(r.Context())
 		r2.URL.Path = "/"
 		r2.URL.RawPath = ""
 		fileServer.ServeHTTP(w, r2)
 	})
+}
+
+func servePrecompressedAsset(w http.ResponseWriter, r *http.Request, distFS fs.FS, targetPath string) bool {
+	gzPath := targetPath + ".gz"
+	gzInfo, err := fs.Stat(distFS, gzPath)
+	if err != nil || gzInfo.IsDir() {
+		return false
+	}
+	f, err := distFS.Open(gzPath)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+
+	ext := strings.ToLower(filepath.Ext(targetPath))
+	contentType := mime.TypeByExtension(ext)
+	switch ext {
+	case ".js", ".mjs":
+		contentType = "text/javascript; charset=utf-8"
+	case ".css":
+		contentType = "text/css; charset=utf-8"
+	}
+	if contentType != "" {
+		w.Header().Set("Content-Type", contentType)
+	}
+	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	w.Header().Set("Vary", "Accept-Encoding")
+
+	if requestAcceptsGzip(r) {
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Set("Content-Length", strconv.FormatInt(gzInfo.Size(), 10))
+		w.WriteHeader(http.StatusOK)
+		if r.Method != http.MethodHead {
+			_, _ = io.Copy(w, f)
+		}
+		return true
+	}
+
+	zr, err := gzip.NewReader(f)
+	if err != nil {
+		return false
+	}
+	defer zr.Close()
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = io.Copy(w, zr)
+	}
+	return true
+}
+
+// requestAcceptsGzip 按 RFC 9110 解析 Accept-Encoding 的 q 权重：gzip;q=0.8 应视为接受，
+// 只有显式 q=0（或通配符 *;q=0 且无 gzip 声明）才拒绝压缩
+func requestAcceptsGzip(r *http.Request) bool {
+	gzipQ := -1.0
+	wildcardQ := -1.0
+	for _, hdr := range r.Header.Values("Accept-Encoding") {
+		for _, part := range strings.Split(hdr, ",") {
+			token := strings.TrimSpace(part)
+			if token == "" {
+				continue
+			}
+			segments := strings.Split(token, ";")
+			coding := strings.ToLower(strings.TrimSpace(segments[0]))
+			q := 1.0
+			for _, seg := range segments[1:] {
+				kv := strings.SplitN(strings.TrimSpace(seg), "=", 2)
+				if len(kv) != 2 || !strings.EqualFold(strings.TrimSpace(kv[0]), "q") {
+					continue
+				}
+				if parsed, err := strconv.ParseFloat(strings.TrimSpace(kv[1]), 64); err == nil {
+					q = parsed
+				}
+			}
+			if q < 0 {
+				q = 0
+			}
+			if q > 1 {
+				q = 1
+			}
+			switch coding {
+			case "gzip", "x-gzip":
+				if q > gzipQ {
+					gzipQ = q
+				}
+			case "*":
+				if q > wildcardQ {
+					wildcardQ = q
+				}
+			}
+		}
+	}
+	if gzipQ >= 0 {
+		return gzipQ > 0
+	}
+	return wildcardQ > 0
 }
 
 func isPublicPWAAsset(path string) bool {
@@ -230,13 +358,29 @@ func resolvePublicAssetAlias(cleanPath string) string {
 
 // Handler 返回带安全响应头及局域网/公网云端访问守卫的顶层 http.Handler
 func (s *Server) Handler() http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 
 		// 放行纯静态公开 PWA 清单与图标（含 HEAD 预检），避免 iOS/Android 添加到主屏幕无 Cookie 抓取图标失败
 		if (r.Method == http.MethodGet || r.Method == http.MethodHead) && isPublicPWAAsset(r.URL.Path) {
 			s.mux.ServeHTTP(w, r)
 			return
+		}
+
+		// 免密只读临时分享单页与公开只读 Feed 走独立 Bearer 令牌校验，豁免主站 RequireAuth / AllowLAN / AccessPIN
+		if (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
+			(r.URL.Path == "/s" || strings.HasPrefix(r.URL.Path, "/s/") || r.URL.Path == "/api/share/v1/feed") {
+			s.mux.ServeHTTP(w, r)
+			return
+		}
+
+		// 沙箱 iframe（opaque origin 无 Cookie）内的短期 HMAC 签名图片代理由 handleProxyImage 独立验签与校验过期
+		if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/messages/") && strings.HasSuffix(r.URL.Path, "/proxy-image") {
+			q := r.URL.Query()
+			if q.Get("u") != "" && q.Get("exp") != "" && q.Get("sig") != "" {
+				s.mux.ServeHTTP(w, r)
+				return
+			}
 		}
 
 		// 外部自动化接码只读接口与零正文子 Bot 隔离舱接口走独立的 Bearer / Query Token 校验
@@ -255,17 +399,23 @@ func (s *Server) Handler() http.Handler {
 		if s.cfg.RequireAuth {
 			isLocalNotifyOpen := r.Method == http.MethodGet && r.URL.Path == "/api/notify/open" && isLoopbackRequest(r) && notify.VerifyLocalNotifyOpenToken(r.URL.Query().Get("token"))
 			if r.URL.Path != "/api/health" && r.URL.Path != "/api/lan-auth" && r.URL.Path != "/api/pairing/claim" && !isLocalNotifyOpen {
+				if s.isForwardAuthAuthenticated(r) {
+					s.mux.ServeHTTP(w, r)
+					return
+				}
 				cfg, err := s.store.GetSettings()
 				if err != nil {
 					writeError(w, http.StatusServiceUnavailable, "读取安全配置失败，拒绝访问")
 					return
 				}
 				pin := strings.TrimSpace(cfg.AccessPIN)
-				if pin == "" {
+				hasCookie := s.hasValidAuthCookie(r, cfg)
+				// 纯 SSO 无 PIN 模式下允许通过手机配对票据认领后签发的有效会话 Cookie 正常访问，不再一律 503
+				if pin == "" && !hasCookie {
 					writeError(w, http.StatusServiceUnavailable, "云端模式尚未初始化访问口令，拒绝访问")
 					return
 				}
-				if !s.hasValidAuthCookie(r, cfg) {
+				if !hasCookie {
 					if strings.HasPrefix(r.URL.Path, "/api/") {
 						writeError(w, http.StatusUnauthorized, "未登录或口令已失效")
 						return
@@ -285,6 +435,10 @@ func (s *Server) Handler() http.Handler {
 
 		if !isLoopbackRequest(r) {
 			if r.URL.Path == "/api/health" {
+				s.mux.ServeHTTP(w, r)
+				return
+			}
+			if s.isForwardAuthAuthenticated(r) {
 				s.mux.ServeHTTP(w, r)
 				return
 			}
@@ -322,14 +476,20 @@ func (s *Server) Handler() http.Handler {
 					return
 				}
 			}
-		} else if !isAllowedLoopbackHost(r.Host) {
-			// DNS Rebinding 防护：本机回环免密通道仅放行 localhost / 127.0.0.1 / [::1] 主机头
+		} else if !isAllowedLoopbackHost(r.Host) && !s.isForwardAuthAuthenticated(r) {
+			// DNS Rebinding 防护：本机回环免密通道仅放行 localhost / 127.0.0.1 / [::1] 主机头（显式配置的同机反代 ForwardAuth 除外）
 			writeError(w, http.StatusForbidden, "非法 Host 请求头，拒绝回环免密访问")
 			return
 		}
 
 		s.mux.ServeHTTP(w, r)
 	})
+	return obs.Middleware(obs.HTTPOptions{
+		PatternLookup: func(r *http.Request) string {
+			_, pattern := s.mux.Handler(r)
+			return pattern
+		},
+	}, inner)
 }
 
 func (s *Server) hasValidAuthCookie(r *http.Request, cfg store.SystemSettings) bool {
@@ -627,6 +787,9 @@ func isSameOriginMutation(r *http.Request) bool {
 
 // isAdminAuthorizedRequest 判断请求是否来自本机回环或已通过访问口令/2FA 鉴权的管理会话（拦截 AllowLAN 免密访客及未携带有效会话 Cookie 的非本机请求）
 func (s *Server) isAdminAuthorizedRequest(r *http.Request) bool {
+	if s.isForwardAuthAuthenticated(r) {
+		return true
+	}
 	if (s.cfg == nil || !s.cfg.RequireAuth) && isLoopbackRequest(r) {
 		return r.Host == "" || isAllowedLoopbackHost(r.Host)
 	}
@@ -928,6 +1091,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/service/status", s.handleServiceStatus)
 	s.mux.HandleFunc("POST /api/service/toggle", s.handleServiceToggle)
 	s.mux.HandleFunc("GET /api/system/version", s.handleSystemVersion)
+	s.mux.HandleFunc("GET /api/system/diagnostics/log", s.handleSystemDiagnosticsLog)
+	s.mux.HandleFunc("POST /api/system/power-mode", s.handleSetPowerMode)
 	s.mux.HandleFunc("GET /api/system/update/config", s.handleGetUpdateConfig)
 	s.mux.HandleFunc("PUT /api/system/update/config", s.handleSaveUpdateConfig)
 
@@ -938,9 +1103,15 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/accounts/backup/export", s.handleExportAccountsBackup)
 	s.mux.HandleFunc("POST /api/accounts/backup/import", s.handleImportAccountsBackup)
 	s.mux.HandleFunc("POST /api/accounts/test", s.handleTestAccount)
+	s.mux.HandleFunc("POST /api/accounts/batch-test", s.handleBatchTestAccounts)
+	s.mux.HandleFunc("POST /api/ephemeral/preview", s.handleEphemeralPreview)
 	s.mux.HandleFunc("PUT /api/accounts/reorder", s.handleReorderAccounts)
 	s.mux.HandleFunc("PUT /api/accounts/{id}", s.handleUpdateAccount)
 	s.mux.HandleFunc("DELETE /api/accounts/{id}", s.handleDeleteAccount)
+	s.mux.HandleFunc("GET /api/accounts/{id}/identities", s.handleListAccountIdentities)
+	s.mux.HandleFunc("POST /api/accounts/{id}/identities", s.handleCreateAccountIdentity)
+	s.mux.HandleFunc("PUT /api/accounts/{id}/identities/{identId}", s.handleUpdateAccountIdentity)
+	s.mux.HandleFunc("DELETE /api/accounts/{id}/identities/{identId}", s.handleDeleteAccountIdentity)
 	s.mux.HandleFunc("POST /api/accounts/{id}/sync", s.handleSyncAccount)
 	s.mux.HandleFunc("POST /api/accounts/{id}/sync-full", s.handleFullSyncAccount)
 	s.mux.HandleFunc("POST /api/accounts/sync-all", s.handleSyncAll)
@@ -948,6 +1119,10 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/oauth/outlook/flow/{id}", s.handleGetOutlookOAuthFlow)
 	s.mux.HandleFunc("POST /api/oauth/outlook/flow/{id}/callback", s.handleCompleteOutlookOAuthCallback)
 	s.mux.HandleFunc("POST /api/oauth/outlook/flow/{id}/cancel", s.handleCancelOutlookOAuthFlow)
+	s.mux.HandleFunc("POST /api/oauth/google/start", s.handleStartGoogleOAuth)
+	s.mux.HandleFunc("GET /api/oauth/google/flows/{id}", s.handleGetGoogleOAuthFlow)
+	s.mux.HandleFunc("POST /api/oauth/google/flows/{id}/callback", s.handleCompleteGoogleOAuthCallback)
+	s.mux.HandleFunc("POST /api/oauth/google/flows/{id}/cancel", s.handleCancelGoogleOAuthFlow)
 
 	s.mux.HandleFunc("GET /api/messages", s.handleListMessages)
 	s.mux.HandleFunc("POST /api/messages/actions", s.handleMessageActions)
@@ -972,6 +1147,7 @@ func (s *Server) registerRoutes() {
 
 	s.registerFullEditionRoutes()
 
+
 	s.mux.HandleFunc("GET /api/v1/otp/latest", s.handleAutomationLatestOTP)
 	s.mux.HandleFunc("GET /api/v1/messages", s.handleAutomationListMessages)
 	s.mux.HandleFunc("GET /api/tg/otp-bot/audit", s.handleOTPBotAudit)
@@ -989,12 +1165,146 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("DELETE /api/tg/bots/{id}", s.handleDeleteAgentBot)
 	s.mux.HandleFunc("GET /api/tg/bots/audit", s.handleListAgentBotAudit)
 
+
 	// 原生宿主极薄桥接路由（动态读取 s.hostBridge，普通 Web/Docker 模式下安全降级且严格限本机回环）
+	s.registerSavedSearchRoutes()
 	ServeHostBridgeRoutes(s.mux, &dynamicHostBridgeProxy{srv: s}, s.redirectSigner, s.fetchAttachmentBytes)
 
 	if embeddedUI := NewEmbeddedFrontendHandler(); embeddedUI != nil {
 		s.mux.Handle("/", embeddedUI)
 	} else if distFS, err := distSubFS(); err == nil {
 		s.mux.Handle("/", newStaticFrontendHandler(distFS, false))
+	}
+}
+
+// sseWatermarkInterval 返回 SSE 全局水位巡检的当前轮询间隔：后台模式降频至 6 秒，前台保持 1.5 秒
+func (s *Server) sseWatermarkInterval() time.Duration {
+	if s.manager != nil && s.manager.PowerMode() == mail.PowerModeBackground {
+		return 6 * time.Second
+	}
+	return 1500 * time.Millisecond
+}
+
+// acquireSSEWatermarkWatcher 登记一个 SSE 客户端；首个客户端连接时启动全局唯一的巡检协程，
+// 返回幂等的释放函数，最后一个客户端断开后立即停止巡检协程，无客户端时零协程休眠。
+func (s *Server) acquireSSEWatermarkWatcher() func() {
+	s.sseWatchMu.Lock()
+	s.sseClientCount++
+	if !s.sseWatchActive {
+		wake := make(chan struct{}, 1)
+		stop := make(chan struct{})
+		done := make(chan struct{})
+		s.sseWatchWake = wake
+		s.sseWatchStop = stop
+		s.sseWatchDone = done
+		s.sseWatchActive = true
+		obs.GoCritical(nil, "sse_watermark_watcher", func() { s.runSSEWatermarkWatcher(wake, stop, done) })
+	}
+	s.sseWatchMu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.sseWatchMu.Lock()
+			if s.sseClientCount > 0 {
+				s.sseClientCount--
+			}
+			if s.sseClientCount > 0 {
+				s.sseWatchMu.Unlock()
+				return
+			}
+			s.sseClientCount = 0
+			var stop chan struct{}
+			if s.sseWatchActive {
+				s.sseWatchActive = false
+				stop = s.sseWatchStop
+				s.sseWatchStop = nil
+				s.sseWatchWake = nil
+			}
+			s.sseWatchMu.Unlock()
+			if stop != nil {
+				close(stop)
+			}
+		})
+	}
+}
+
+// NotifyPowerModeChanged 通知正在运行的 SSE 水位巡检协程按最新运行模式重置定时器
+func (s *Server) NotifyPowerModeChanged() {
+	if s == nil {
+		return
+	}
+	s.sseWatchMu.Lock()
+	active := s.sseWatchActive
+	wake := s.sseWatchWake
+	s.sseWatchMu.Unlock()
+	if active && wake != nil {
+		select {
+		case wake <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// StopSSEWatermarkWatcher 停止并等待 SSE 全局水位巡检协程退出（用于服务关闭与测试清理）
+func (s *Server) StopSSEWatermarkWatcher() {
+	if s == nil {
+		return
+	}
+	s.sseWatchMu.Lock()
+	s.sseClientCount = 0
+	active := s.sseWatchActive
+	var stop chan struct{}
+	var done chan struct{}
+	if active {
+		s.sseWatchActive = false
+		stop = s.sseWatchStop
+		s.sseWatchStop = nil
+		s.sseWatchWake = nil
+	}
+	done = s.sseWatchDone
+	s.sseWatchMu.Unlock()
+	if stop != nil {
+		close(stop)
+	}
+	if done != nil {
+		<-done
+	}
+}
+
+// runSSEWatermarkWatcher 为全部 SSE 客户端共享的唯一数据库水位巡检循环
+func (s *Server) runSSEWatermarkWatcher(wake <-chan struct{}, stop <-chan struct{}, done chan struct{}) {
+	defer close(done)
+	timer := time.NewTimer(s.sseWatermarkInterval())
+	stopAndDrain := func() {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+	}
+	for {
+		select {
+		case <-stop:
+			stopAndDrain()
+			return
+		case <-wake:
+			stopAndDrain()
+			timer.Reset(s.sseWatermarkInterval())
+		case <-timer.C:
+			s.invokeSSEWatchTickHook()
+			s.reconcileExternalNewMessages()
+			timer.Reset(s.sseWatermarkInterval())
+		}
+	}
+}
+
+func (s *Server) invokeSSEWatchTickHook() {
+	s.sseWatchMu.Lock()
+	hook := s.sseWatchTickHook
+	s.sseWatchMu.Unlock()
+	if hook != nil {
+		hook()
 	}
 }

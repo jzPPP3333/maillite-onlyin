@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
@@ -17,6 +18,7 @@ import (
 
 	"mailbox-hub/internal/crypto"
 	"mailbox-hub/internal/notify"
+	"mailbox-hub/internal/obs"
 	"mailbox-hub/internal/store"
 )
 
@@ -27,6 +29,11 @@ const (
 	maxOnDemandRFC822Bytes int64 = maxOnDemandAttachmentBytes*4/3 + 4*1024*1024
 	// 全局并发 IMAP 附件按需拉取槽位上限，防止并发 Range/视频请求挤占内存与连接池
 	maxConcurrentAttachmentFetch = 3
+)
+
+const (
+	PowerModeForeground = "foreground"
+	PowerModeBackground = "background"
 )
 
 var (
@@ -55,8 +62,14 @@ type Manager struct {
 	workers        map[int64]*AccountWorker
 	fullGate       *fullSyncGate
 	paused         bool
+	powerMode      string
+	freeMemTimer   *time.Timer
+	freeMemDelay   time.Duration
+	freeMemFn      func()
 	desktopManaged bool
 	notifyFn       func(notify.DesktopNotifyPayload)
+	graphFlagQueue GraphFlagQueue
+	outboxWorker   *outboxWorker
 	bgWG           sync.WaitGroup
 
 	oauthMu           sync.Mutex
@@ -133,6 +146,98 @@ func (m *Manager) IsPaused() bool {
 	return m.paused
 }
 
+// NormalizePowerMode 规范化运行模式字符串，仅接受 foreground 与 background
+func NormalizePowerMode(mode string) (string, error) {
+	normalized := strings.ToLower(strings.TrimSpace(mode))
+	switch normalized {
+	case PowerModeForeground, PowerModeBackground:
+		return normalized, nil
+	default:
+		return "", fmt.Errorf("无效的运行模式 %q：仅支持 %s（前台）或 %s（后台）", mode, PowerModeForeground, PowerModeBackground)
+	}
+}
+
+// PowerMode 返回当前系统运行模式（未初始化时默认前台）
+func (m *Manager) PowerMode() string {
+	if m == nil {
+		return PowerModeForeground
+	}
+	m.mu.RLock()
+	mode := m.powerMode
+	m.mu.RUnlock()
+	if mode == "" {
+		return PowerModeForeground
+	}
+	return mode
+}
+
+// SetPowerMode 切换前台/后台运行模式：
+// 切入后台时延迟释放一次 OS 内存并降频后台巡检；切回前台时取消待释放定时器并唤醒全部活跃协程补拉。
+func (m *Manager) SetPowerMode(mode string) error {
+	normalized, err := NormalizePowerMode(mode)
+	if err != nil {
+		return err
+	}
+	if normalized == PowerModeBackground {
+		m.mu.Lock()
+		if m.powerMode == PowerModeBackground {
+			m.mu.Unlock()
+			return nil
+		}
+		m.powerMode = PowerModeBackground
+		if m.freeMemTimer != nil {
+			m.freeMemTimer.Stop()
+			m.freeMemTimer = nil
+		}
+		delay := m.freeMemDelay
+		if delay <= 0 {
+			delay = 15 * time.Second
+		}
+		freeFn := m.freeMemFn
+		if freeFn == nil {
+			freeFn = debug.FreeOSMemory
+		}
+		var timer *time.Timer
+		timer = time.AfterFunc(delay, func() {
+			m.mu.Lock()
+			shouldFree := !m.stopped && m.powerMode == PowerModeBackground && m.freeMemTimer == timer
+			if shouldFree {
+				m.freeMemTimer = nil
+			}
+			m.mu.Unlock()
+			if shouldFree {
+				freeFn()
+			}
+		})
+		m.freeMemTimer = timer
+		m.mu.Unlock()
+		return nil
+	}
+
+	m.mu.Lock()
+	wasBackground := m.powerMode == PowerModeBackground
+	if m.freeMemTimer != nil {
+		m.freeMemTimer.Stop()
+		m.freeMemTimer = nil
+	}
+	m.powerMode = PowerModeForeground
+	var workers []*AccountWorker
+	if wasBackground {
+		workers = make([]*AccountWorker, 0, len(m.workers))
+		for _, wk := range m.workers {
+			workers = append(workers, wk)
+		}
+	}
+	m.mu.Unlock()
+
+	if wasBackground {
+		for _, wk := range workers {
+			wk.WakeForForegroundRefresh()
+		}
+	}
+	return nil
+}
+
 // NewManager 创建多邮箱协程池管理器
 func NewManager(st *store.Store, hub *notify.Hub, attachmentsDir string) *Manager {
 	ctx, cancel := context.WithCancel(context.Background())
@@ -143,6 +248,9 @@ func NewManager(st *store.Store, hub *notify.Hub, attachmentsDir string) *Manage
 		ctx:            ctx,
 		cancel:         cancel,
 		workers:        make(map[int64]*AccountWorker),
+		powerMode:      PowerModeForeground,
+		freeMemDelay:   15 * time.Second,
+		freeMemFn:      debug.FreeOSMemory,
 		attFetchSem:    make(chan struct{}, maxConcurrentAttachmentFetch),
 	}
 	m.fullGate = newFullSyncGate(maxConcurrentFullSync, func(nextAccountID int64) {
@@ -153,6 +261,8 @@ func NewManager(st *store.Store, hub *notify.Hub, attachmentsDir string) *Manage
 			wk.Wakeup()
 		}
 	})
+	m.graphFlagQueue = newGraphFlagQueue(m)
+	m.outboxWorker = newOutboxWorker(m)
 	return m
 }
 
@@ -164,10 +274,13 @@ func (m *Manager) AttachmentsDir() string {
 	return m.attachmentsDir
 }
 
-// Start 启动所有已启用邮箱账号的后台监听协程
+// Start 启动所有已启用邮箱账号的后台监听协程，并恢复 outbox 待发投递引擎
 func (m *Manager) Start() error {
 	accounts, err := m.store.ListAccounts()
 	if err != nil {
+		return err
+	}
+	if err := m.resetAndStartOutboxWorker(); err != nil {
 		return err
 	}
 	for _, acc := range accounts {
@@ -183,6 +296,10 @@ func (m *Manager) Stop() {
 	m.mu.Lock()
 	m.stopped = true
 	m.cancel()
+	if m.freeMemTimer != nil {
+		m.freeMemTimer.Stop()
+		m.freeMemTimer = nil
+	}
 	list := make([]*AccountWorker, 0, len(m.workers))
 	for _, w := range m.workers {
 		list = append(list, w)
@@ -190,13 +307,18 @@ func (m *Manager) Stop() {
 	m.workers = make(map[int64]*AccountWorker)
 	m.mu.Unlock()
 
+	if m.outboxWorker != nil {
+		m.outboxWorker.Stop()
+	}
+
 	var wg sync.WaitGroup
 	for _, w := range list {
 		wg.Add(1)
-		go func(wk *AccountWorker) {
+		wk := w
+		obs.Go(nil, "worker_stop", func() {
 			defer wg.Done()
 			wk.Stop()
-		}(w)
+		})
 	}
 	wg.Wait()
 	m.bgWG.Wait()
@@ -377,21 +499,60 @@ func (m *Manager) SyncAllNow(ctx context.Context, timeout time.Duration) {
 	var wg sync.WaitGroup
 	for _, wk := range list {
 		wg.Add(1)
-		go func(w *AccountWorker) {
+		wkCopy := wk
+		obs.Go(nil, "worker_sync_now", func() {
 			defer wg.Done()
-			w.SyncNow(ctx, timeout)
-		}(wk)
+			wkCopy.SyncNow(ctx, timeout)
+		})
 	}
 	wg.Wait()
 }
 
 // QueueFlagUpdate 将本地已读/未读、星标或删除变更异步回写至远端 IMAP 服务器
+// GraphFlagQueue 预留 Graph 远端 Flag 回写队列钩子：M2 接入 Microsoft Graph 后实现托管账号的远端已读/星标同步
+type GraphFlagQueue interface {
+	EnqueueFlagUpdate(targets []store.MessageFlagTarget, flag imap.Flag, add bool)
+}
+
+// SetGraphFlagQueue 注册 Microsoft Graph 远端 Flag 回写队列钩子（M2 接入）
+func (m *Manager) SetGraphFlagQueue(q GraphFlagQueue) {
+	m.mu.Lock()
+	m.graphFlagQueue = q
+	m.mu.Unlock()
+}
+
+// QueueFlagUpdate 将本地 Flag 变更分发到对应账号的 IMAP 回写队列；
+// Transport 为 graph 的远端邮件绝不交给 IMAP Worker（不产生无效 UID 操作），统一转交预留的 Graph 队列钩子
 func (m *Manager) QueueFlagUpdate(targets []store.MessageFlagTarget, flag imap.Flag, add bool) {
+	var graphTargets []store.MessageFlagTarget
 	m.mu.RLock()
-	defer m.mu.RUnlock()
 	for _, t := range targets {
+		if strings.EqualFold(strings.TrimSpace(t.Transport), "graph") {
+			graphTargets = append(graphTargets, t)
+			continue
+		}
+		if t.UID == 0 {
+			// 无远端 IMAP UID 的条目（无效占位/未同步）不得误发给 IMAP Worker
+			continue
+		}
 		if wk, ok := m.workers[t.AccountID]; ok {
 			wk.EnqueueFlagOp(t.Mailbox, t.UID, flag, add)
+		}
+	}
+	graphHook := m.graphFlagQueue
+	m.mu.RUnlock()
+
+	if len(graphTargets) > 0 {
+		if graphHook == nil && m.store != nil {
+			m.mu.Lock()
+			if m.graphFlagQueue == nil {
+				m.graphFlagQueue = newGraphFlagQueue(m)
+			}
+			graphHook = m.graphFlagQueue
+			m.mu.Unlock()
+		}
+		if graphHook != nil {
+			graphHook.EnqueueFlagUpdate(graphTargets, flag, add)
 		}
 	}
 }
@@ -417,35 +578,37 @@ func (m *Manager) startWorker(accountID int64) {
 
 // TestConnectionInput 保存前连接测试请求参数
 type TestConnectionInput struct {
-	AccountID         int64  `json:"account_id"`
-	Email             string `json:"email"`
-	Provider          string `json:"provider"`
-	IMAPHost          string `json:"imap_host"`
-	IMAPPort          int    `json:"imap_port"`
-	AuthType          string `json:"auth_type"`
-	Password          string `json:"password"`
-	OAuthTicket       string `json:"oauth_ticket,omitempty"`
-	OAuthProvider     string `json:"oauth_provider,omitempty"`
-	OAuthClientID     string `json:"oauth_client_id,omitempty"`
-	OAuthClientSecret string `json:"oauth_client_secret,omitempty"`
-	OAuthTenant       string `json:"oauth_tenant,omitempty"`
-	OAuthRefreshToken string `json:"oauth_refresh_token,omitempty"`
-	OAuthAccessToken  string `json:"oauth_access_token,omitempty"`
-	OAuthScope        string `json:"oauth_scope,omitempty"`
-	OAuthExpiresAt    string `json:"oauth_expires_at,omitempty"`
-	ProxyMode         string `json:"proxy_mode"`
-	CustomProxy       string `json:"custom_proxy"`
+	AccountID          int64  `json:"account_id"`
+	Email              string `json:"email"`
+	Provider           string `json:"provider"`
+	IMAPHost           string `json:"imap_host"`
+	IMAPPort           int    `json:"imap_port"`
+	AuthType           string `json:"auth_type"`
+	Password           string `json:"password"`
+	OAuthTicket        string `json:"oauth_ticket,omitempty"`
+	OAuthProvider      string `json:"oauth_provider,omitempty"`
+	OAuthClientID      string `json:"oauth_client_id,omitempty"`
+	OAuthClientSecret  string `json:"oauth_client_secret,omitempty"`
+	OAuthTenant        string `json:"oauth_tenant,omitempty"`
+	OAuthRefreshToken  string `json:"oauth_refresh_token,omitempty"`
+	OAuthAccessToken   string `json:"oauth_access_token,omitempty"`
+	OAuthScope         string `json:"oauth_scope,omitempty"`
+	OAuthExpiresAt     string `json:"oauth_expires_at,omitempty"`
+	ProxyMode          string `json:"proxy_mode"`
+	CustomProxy        string `json:"custom_proxy"`
+	PreferredTransport string `json:"preferred_transport,omitempty"`
 }
 
 // TestConnectionResult 连接测试实测诊断结果
 type TestConnectionResult struct {
-	Success       bool   `json:"success"`
-	MessageCount  uint32 `json:"message_count"`
-	LatencyMs     int64  `json:"latency_ms"`
+	Success        bool   `json:"success"`
+	MessageCount   uint32 `json:"message_count"`
+	LatencyMs      int64  `json:"latency_ms"`
 	EffectiveRoute string `json:"effective_route"`
-	SupportsIdle  bool   `json:"supports_idle"`
-	AuthType      string `json:"auth_type,omitempty"`
-	Error         string `json:"error,omitempty"`
+	SupportsIdle   bool   `json:"supports_idle"`
+	AuthType       string `json:"auth_type,omitempty"`
+	TransportUsed  string `json:"transport_used,omitempty"`
+	Error          string `json:"error,omitempty"`
 }
 
 func isLoginCommandRejectedForSASLFallback(err error) bool {
@@ -769,6 +932,130 @@ func (m *Manager) TestConnection(ctx context.Context, in TestConnectionInput) Te
 		return "", errors.New("请先完成 Microsoft OAuth2 授权登录或填写 Refresh Token")
 	}
 
+	// 识别 Microsoft OAuth2 上下文与显式 Graph 传输偏好，用于 443 端口 Graph 探活回退
+	preferredTransport := strings.ToLower(strings.TrimSpace(in.PreferredTransport))
+	if preferredTransport == "" && existingAcc != nil {
+		preferredTransport = strings.ToLower(strings.TrimSpace(existingAcc.PreferredTransport))
+	}
+	isMSContext := false
+	if existingAcc != nil {
+		isMSContext = isMicrosoftOAuthAccount(existingAcc)
+	} else {
+		inProvider := strings.ToLower(strings.TrimSpace(provider))
+		inOAuthProvider := strings.ToLower(strings.TrimSpace(in.OAuthProvider))
+		domain := extractEmailDomain(email)
+		isMSContext = inProvider == "outlook" || inOAuthProvider == "microsoft" || inOAuthProvider == "outlook" ||
+			IsPersonalMicrosoftDomain(domain) ||
+			strings.HasSuffix(domain, ".onmicrosoft.com") ||
+			strings.HasSuffix(domain, ".partner.onmschina.cn") ||
+			domain == "partner.outlook.cn" ||
+			isMicrosoftOfficialIMAPHost(host)
+	}
+	start := time.Now()
+	graphProbeFailure := func(gErr error) TestConnectionResult {
+		return TestConnectionResult{
+			Success:        false,
+			EffectiveRoute: routeDesc,
+			AuthType:       authType,
+			TransportUsed:  "graph_api",
+			LatencyMs:      time.Since(start).Milliseconds(),
+			Error:          "Microsoft Graph 连接失败: " + gErr.Error(),
+		}
+	}
+	graphProbe := func() (TestConnectionResult, bool) {
+		if authType != store.AuthTypeOAuth2 || !isMSContext {
+			return TestConnectionResult{}, false
+		}
+		// 仅显式 preferred_transport=graph 时把 Graph 探活失败当作最终结果（绝不静默跌落 IMAP）；
+		// 普通 OAuth 账号仍沿用原回退策略，Graph 探活失败时交由后续 IMAP/OAuth 流程给出更贴合账号情况的错误。
+		hardFail := preferredTransport == "graph"
+		if existingAcc != nil {
+			res, ok, gErr := m.probeMicrosoftGraphInbox(ctx, existingAcc, routeDesc, authType, time.Now())
+			if !ok {
+				if hardFail {
+					return graphProbeFailure(errors.New("当前账号不满足 Microsoft Graph 探活条件")), true
+				}
+				return TestConnectionResult{}, false
+			}
+			if gErr != nil {
+				if !hardFail {
+					return TestConnectionResult{}, false
+				}
+				return graphProbeFailure(gErr), true
+			}
+			return res, true
+		}
+		if !hasInlineOAuth {
+			if hardFail {
+				return graphProbeFailure(errors.New("缺少 OAuth 授权凭据，无法完成 Microsoft Graph 探活")), true
+			}
+			return TestConnectionResult{}, false
+		}
+		// 未入库行内 OAuth2：使用内存态临时凭据完成 Graph 受众换票与收件箱探活，绝不写数据库
+		tmpIn := store.AccountInput{
+			Email:             email,
+			Provider:          provider,
+			IMAPHost:          host,
+			IMAPPort:          port,
+			ProxyMode:         proxyMode,
+			CustomProxy:       customProxy,
+			AuthType:          store.AuthTypeOAuth2,
+			OAuthTicket:       in.OAuthTicket,
+			OAuthProvider:     in.OAuthProvider,
+			OAuthClientID:     in.OAuthClientID,
+			OAuthClientSecret: in.OAuthClientSecret,
+			OAuthTenant:       in.OAuthTenant,
+			OAuthRefreshToken: in.OAuthRefreshToken,
+			OAuthAccessToken:  in.OAuthAccessToken,
+			OAuthScope:        in.OAuthScope,
+			OAuthExpiresAt:    in.OAuthExpiresAt,
+		}
+		cred, cErr := m.ResolveInlineMicrosoftGraphCredentials(ctx, &tmpIn)
+		if cErr != nil {
+			if hardFail {
+				return graphProbeFailure(cErr), true
+			}
+			return TestConnectionResult{}, false
+		}
+		if cred == nil || strings.TrimSpace(cred.GraphAccessToken) == "" {
+			if hardFail {
+				return graphProbeFailure(errors.New("未能获取 Microsoft Graph 访问令牌，请重新完成授权")), true
+			}
+			return TestConnectionResult{}, false
+		}
+		virtualAcc := &store.Account{
+			Email:         email,
+			Provider:      provider,
+			IMAPHost:      host,
+			IMAPPort:      port,
+			AuthType:      store.AuthTypeOAuth2,
+			OAuthProvider: "microsoft",
+			ProxyMode:     proxyMode,
+			CustomProxy:   customProxy,
+		}
+		res, ok, gErr := m.probeMicrosoftGraphInboxWithToken(ctx, virtualAcc, cred.GraphAccessToken, routeDesc, authType, time.Now())
+		if !ok {
+			if hardFail {
+				return graphProbeFailure(errors.New("当前账号不满足 Microsoft Graph 探活条件")), true
+			}
+			return TestConnectionResult{}, false
+		}
+		if gErr != nil {
+			if !hardFail {
+				return TestConnectionResult{}, false
+			}
+			return graphProbeFailure(gErr), true
+		}
+		return res, true
+	}
+
+	if authType == store.AuthTypeOAuth2 && isMSContext && preferredTransport == "graph" {
+		// 显式 preferred_transport=graph 账号只走 Graph 探活：失败时直接返回 Graph 错误，绝不静默跌落 IMAP
+		if res, ok := graphProbe(); ok {
+			res.LatencyMs = time.Since(start).Milliseconds()
+			return res
+		}
+	}
 	if authType == store.AuthTypeOAuth2 {
 		var tErr error
 		oauthToken, tErr = resolveOAuthToken(false)
@@ -778,6 +1065,11 @@ func (m *Manager) TestConnection(ctx context.Context, in TestConnectionInput) Te
 			}
 		}
 		if tErr != nil {
+			if IsOAuthAudienceOrIMAPBlockedError(tErr) {
+				if res, ok := graphProbe(); ok {
+					return res
+				}
+			}
 			return TestConnectionResult{
 				Success:        false,
 				EffectiveRoute: routeDesc,
@@ -814,7 +1106,6 @@ func (m *Manager) TestConnection(ctx context.Context, in TestConnectionInput) Te
 		}
 	}
 
-	start := time.Now()
 	dialAndAuth := func(token string) (*imapclient.Client, net.Conn, error) {
 		c, raw, dErr := DialIMAPTLS(ctx, host, port, proxyUsed, nil)
 		if dErr != nil {
@@ -845,6 +1136,13 @@ func (m *Manager) TestConnection(ctx context.Context, in TestConnectionInput) Te
 		}
 	}
 	if err != nil {
+		if authType == store.AuthTypeOAuth2 && isMSContext && ctx.Err() == nil &&
+			(IsOAuthAudienceOrIMAPBlockedError(err) || IsBasicAuthDisabled(err) || isLikelyOAuthIMAPRejection(err)) {
+			if res, ok := graphProbe(); ok {
+				res.LatencyMs = time.Since(start).Milliseconds()
+				return res
+			}
+		}
 		errText := HumanizeError(provider, host, proxyUsed, err)
 		if authType == store.AuthTypeOAuth2 &&
 			ticketResolvedEmail != "" &&
@@ -919,6 +1217,13 @@ func (m *Manager) TestConnection(ctx context.Context, in TestConnectionInput) Te
 		}
 	}
 	if selectErr != nil {
+		if authType == store.AuthTypeOAuth2 && isMSContext && ctx.Err() == nil &&
+			(IsOAuthAudienceOrIMAPBlockedError(selectErr) || IsOutlookMailboxNotConnected(selectErr) || IsBasicAuthDisabled(selectErr)) {
+			if res, ok := graphProbe(); ok {
+				res.LatencyMs = time.Since(start).Milliseconds()
+				return res
+			}
+		}
 		return TestConnectionResult{
 			Success:        false,
 			EffectiveRoute: routeDesc,
@@ -927,6 +1232,10 @@ func (m *Manager) TestConnection(ctx context.Context, in TestConnectionInput) Te
 		}
 	}
 
+	transportUsed := "imap_tls"
+	if authType == store.AuthTypeOAuth2 {
+		transportUsed = "imap_oauth2"
+	}
 	return TestConnectionResult{
 		Success:        true,
 		MessageCount:   mbox.NumMessages,
@@ -934,6 +1243,7 @@ func (m *Manager) TestConnection(ctx context.Context, in TestConnectionInput) Te
 		EffectiveRoute: routeDesc,
 		SupportsIdle:   client.Caps().Has(imap.CapIdle),
 		AuthType:       authType,
+		TransportUsed:  transportUsed,
 	}
 }
 
@@ -1058,26 +1368,39 @@ func (m *Manager) FetchAttachmentOnDemand(ctx context.Context, att *store.Attach
 	if att == nil {
 		return "", fmt.Errorf("附件参数不能为空")
 	}
+	isGraph := strings.EqualFold(strings.TrimSpace(att.Transport), "graph")
+	hasRemoteLocator := att.PartID != "" && att.MessageUID != 0
+	if isGraph {
+		hasRemoteLocator = strings.TrimSpace(att.MessageRemoteID) != "" && strings.TrimSpace(att.RemoteAttID) != ""
+	}
 	if att.LocalPath != "" {
 		if !isPathWithinDir(att.LocalPath, m.attachmentsDir) {
 			// 若越界路径在磁盘上真实存在（含符号链接）或缺少远端回源定位，直接拒绝读取；
 			// 仅当旧路径已不存在且具备完整远端定位信息时，视为迁移后的失效缓存重新安全拉取。
-			if _, lErr := os.Lstat(att.LocalPath); lErr == nil || att.PartID == "" || att.MessageUID == 0 {
+			if _, lErr := os.Lstat(att.LocalPath); lErr == nil || !hasRemoteLocator {
 				return "", fmt.Errorf("%w: %s", ErrAttachmentPathOutsideDir, filepath.Base(att.LocalPath))
 			}
 		} else if st, err := os.Stat(att.LocalPath); err == nil && st.Mode().IsRegular() {
 			return att.LocalPath, nil
 		}
 	}
-	if att.PartID == "" || att.MessageUID == 0 {
+	if !hasRemoteLocator {
+		if isGraph {
+			return "", fmt.Errorf("附件缺少 Graph 远端定位信息")
+		}
 		return "", fmt.Errorf("附件缺少远端分片定位信息")
 	}
 	if att.Size > maxOnDemandAttachmentBytes {
 		return "", fmt.Errorf("%w（%d 字节，上限 %d MB）", ErrAttachmentTooLarge, att.Size, maxOnDemandAttachmentBytes/(1024*1024))
 	}
 
+	fetchFn := m.fetchAttachmentFromIMAP
+	if isGraph {
+		fetchFn = m.fetchAttachmentFromGraph
+	}
+
 	// 按 att.ID 单飞去重：视频预览时浏览器/WKWebView 会并发或连续发起多个 Range 请求，
-	// 共享同一趟 IMAP 下载并原子落盘，避免重复建立 IMAP 连接与竞态写坏本地缓存文件。
+	// 共享同一趟远端下载并原子落盘，避免重复建立连接与竞态写坏本地缓存文件。
 	if att.ID > 0 {
 		m.attFetchMu.Lock()
 		if m.attInFlight == nil {
@@ -1103,7 +1426,7 @@ func (m *Manager) FetchAttachmentOnDemand(ctx context.Context, att *store.Attach
 			baseCtx = context.Background()
 		}
 		fetchCtx, cancel := context.WithTimeout(baseCtx, 150*time.Second)
-		go func() {
+		obs.Go(nil, "attachment_fetch", func() {
 			defer cancel()
 			defer func() {
 				m.attFetchMu.Lock()
@@ -1122,8 +1445,8 @@ func (m *Manager) FetchAttachmentOnDemand(ctx context.Context, att *store.Attach
 					}
 				}
 			}
-			flight.path, flight.err = m.fetchAttachmentFromIMAP(fetchCtx, att)
-		}()
+			flight.path, flight.err = fetchFn(fetchCtx, att)
+		})
 
 		select {
 		case <-flight.done:
@@ -1133,7 +1456,7 @@ func (m *Manager) FetchAttachmentOnDemand(ctx context.Context, att *store.Attach
 		}
 	}
 
-	return m.fetchAttachmentFromIMAP(ctx, att)
+	return fetchFn(ctx, att)
 }
 
 func (m *Manager) fetchAttachmentFromIMAP(ctx context.Context, att *store.Attachment) (string, error) {

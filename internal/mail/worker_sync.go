@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"log/slog"
 	"math"
 	"net"
 	"os"
@@ -17,6 +18,7 @@ import (
 	"github.com/emersion/go-imap/v2/imapclient"
 
 	"mailbox-hub/internal/notify"
+	"mailbox-hub/internal/obs"
 	"mailbox-hub/internal/otp"
 	"mailbox-hub/internal/store"
 	"mailbox-hub/internal/translate"
@@ -49,6 +51,28 @@ func (w *AccountWorker) syncMailbox(
 
 	// 首次接入该账号：先拉取末尾最新邮件秒级呈现（全量模式先拉最新 50 封建立实时游标，随后由 syncFullHistory 倒序回填全部历史），静默入库不弹系统通知
 	if lastUID == 0 {
+		if since := syncWindowSince(acc, time.Now()); !since.IsZero() {
+			// 已配置 sync_days_limit：通过 UID SEARCH SINCE 仅拉取同步天数窗口内的邮件，避免陈年旧邮件入库
+			windowUIDs, err := w.searchUIDsSince(ctx, client, rawConn, since)
+			if err != nil {
+				return fmt.Errorf("按同步天数窗口检索收件箱失败: %w", err)
+			}
+			if len(windowUIDs) == 0 {
+				var initUID uint32
+				if mbox.UIDNext > 1 {
+					initUID = uint32(mbox.UIDNext - 1)
+				}
+				return w.store.UpdateAccountCursor(acc.ID, mbox.UIDValidity, initUID)
+			}
+			limit := 50
+			if acc.InitialFetchLimit > 0 {
+				limit = acc.InitialFetchLimit
+			}
+			if len(windowUIDs) > limit {
+				windowUIDs = windowUIDs[len(windowUIDs)-limit:]
+			}
+			return w.fetchAndSaveUIDs(ctx, client, rawConn, acc, mbox.UIDValidity, windowUIDs, true)
+		}
 		if mbox.NumMessages == 0 {
 			var initUID uint32
 			if mbox.UIDNext > 1 {
@@ -95,7 +119,7 @@ func (w *AccountWorker) syncIncremental(
 		uidValidity = mbox.UIDValidity
 	}
 
-	newUIDs, err := w.fetchNewUIDsAfter(ctx, client, rawConn, acc.LastSyncedUID, mbox)
+	newUIDs, err := w.fetchNewUIDsAfterWithSince(ctx, client, rawConn, acc.LastSyncedUID, mbox, syncWindowSince(acc, time.Now()))
 	if err != nil {
 		if errors.Is(err, errRetryWithoutBodyStructure) {
 			return err
@@ -116,6 +140,39 @@ func (w *AccountWorker) syncIncremental(
 	return w.fetchAndSaveUIDs(ctx, client, rawConn, acc, uidValidity, newUIDs, isInitial)
 }
 
+// syncWindowSince 根据账号 sync_days_limit 计算 IMAP SINCE 同步窗口下界；未配置时返回零值表示不限制
+func syncWindowSince(acc *store.Account, now time.Time) time.Time {
+	if acc == nil || acc.SyncDaysLimit <= 0 {
+		return time.Time{}
+	}
+	return now.AddDate(0, 0, -acc.SyncDaysLimit)
+}
+
+// buildUIDSearchCriteria 构造带 UIDSet 与可选 SINCE 同步天数窗口的 UID SEARCH 条件
+func buildUIDSearchCriteria(uidSet imap.UIDSet, since time.Time) *imap.SearchCriteria {
+	crit := &imap.SearchCriteria{}
+	if len(uidSet) > 0 {
+		crit.UID = []imap.UIDSet{uidSet}
+	}
+	if !since.IsZero() {
+		crit.Since = since
+	}
+	return crit
+}
+
+func (w *AccountWorker) searchUIDsSince(ctx context.Context, client *imapclient.Client, rawConn net.Conn, since time.Time) ([]imap.UID, error) {
+	var searchData *imap.SearchData
+	searchErr := runWithConnTimeout(ctx, rawConn, 20*time.Second, func() error {
+		var e error
+		searchData, e = client.UIDSearch(buildUIDSearchCriteria(nil, since), nil).Wait()
+		return e
+	})
+	if searchErr != nil {
+		return nil, searchErr
+	}
+	return dedupeAndSortUIDsAsc(searchData.AllUIDs()), nil
+}
+
 // fetchNewUIDsAfter 使用轻量无 literal 的 UID FETCH <last+1>:* (UID RFC822.SIZE) 扫描增量邮件（避免大收件箱 UID SEARCH 超时或报 LIMIT，
 // 同时携带 RFC822.SIZE 规避腾讯 XMIMAP4Server 单属性 UID FETCH (UID) 尾随空格拼接缺陷），在特殊非标服务端上自动记忆并回退 UID SEARCH
 func (w *AccountWorker) fetchNewUIDsAfter(
@@ -124,6 +181,17 @@ func (w *AccountWorker) fetchNewUIDsAfter(
 	rawConn net.Conn,
 	lastUID uint32,
 	mbox *imap.SelectData,
+) ([]imap.UID, error) {
+	return w.fetchNewUIDsAfterWithSince(ctx, client, rawConn, lastUID, mbox, time.Time{})
+}
+
+func (w *AccountWorker) fetchNewUIDsAfterWithSince(
+	ctx context.Context,
+	client *imapclient.Client,
+	rawConn net.Conn,
+	lastUID uint32,
+	mbox *imap.SelectData,
+	since time.Time,
 ) ([]imap.UID, error) {
 	if lastUID == math.MaxUint32 {
 		return nil, nil
@@ -135,7 +203,7 @@ func (w *AccountWorker) fetchNewUIDsAfter(
 	var uidSet imap.UIDSet
 	uidSet.AddRange(imap.UID(lastUID+1), 0)
 
-	if !w.shouldPreferUIDSearch() {
+	if since.IsZero() && !w.shouldPreferUIDSearch() {
 		var fetchList []*imapclient.FetchMessageBuffer
 		fetchErr := runWithConnTimeout(ctx, rawConn, 20*time.Second, func() error {
 			var e error
@@ -177,9 +245,7 @@ func (w *AccountWorker) fetchNewUIDsAfter(
 	var searchData *imap.SearchData
 	searchErr := runWithConnTimeout(ctx, rawConn, 20*time.Second, func() error {
 		var e error
-		searchData, e = client.UIDSearch(&imap.SearchCriteria{
-			UID: []imap.UIDSet{uidSet},
-		}, nil).Wait()
+		searchData, e = client.UIDSearch(buildUIDSearchCriteria(uidSet, since), nil).Wait()
 		return e
 	})
 	if searchErr != nil {
@@ -245,6 +311,10 @@ func (w *AccountWorker) fetchAndSaveUIDsInMailbox(
 ) error {
 	if strings.TrimSpace(mailbox) == "" {
 		mailbox = "INBOX"
+	}
+	if isLiteralAllMailFolder(mailbox) {
+		// \All 聚合视图（如 [Gmail]/All Mail）仅作无 Special-Use 扩展邮局的兜底跳过，避免与 INBOX 双倍重复入库
+		return nil
 	}
 	sortedUIDs := dedupeAndSortUIDsAsc(uids)
 	isInbox := strings.EqualFold(mailbox, "INBOX")
@@ -345,7 +415,8 @@ func (w *AccountWorker) dispatchNewlyArrived(ctx context.Context, newlyArrived [
 		settings, _ := w.store.GetSettings()
 		proxyForPush := ResolveEffectiveProxy("auto_proxy", "", settings.GlobalProxy)
 
-		if len(unmuted) > 0 {
+		quietNow := notify.IsInQuietHours(time.Now(), settings.DNDEnabled, settings.DNDStart, settings.DNDEnd)
+		if len(unmuted) > 0 && !quietNow {
 			if settings.DesktopNotify {
 				w.mu.Lock()
 				desktopManaged := w.desktopManaged
@@ -376,14 +447,14 @@ func (w *AccountWorker) dispatchNewlyArrived(ctx context.Context, newlyArrived [
 					ProxyURL:    proxyForPush,
 				}
 				w.bgWG.Add(1)
-				go func() {
+				obs.Go(nil, "push_bark_notifications", func() {
 					defer w.bgWG.Done()
 					pushCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 					defer cancel()
 					if bErr := notify.SendBarkNotifications(pushCtx, barkMsgs, barkCfg); bErr != nil && ctx.Err() == nil {
 						log.Printf("[bark] 推送失败: %v", bErr)
 					}
-				}()
+				})
 			}
 			if settings.TGBotEnabled && strings.TrimSpace(settings.TGBotToken) != "" && strings.TrimSpace(settings.TGChatID) != "" {
 				tgMsgs := append([]store.MessageSummary(nil), unmuted...)
@@ -396,14 +467,52 @@ func (w *AccountWorker) dispatchNewlyArrived(ctx context.Context, newlyArrived [
 					ProxyURL:  proxyForPush,
 				}
 				w.bgWG.Add(1)
-				go func() {
+				obs.Go(nil, "push_tgbot_notifications", func() {
 					defer w.bgWG.Done()
 					pushCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 					defer cancel()
 					if tErr := notify.SendTelegramBotNotifications(pushCtx, tgMsgs, tgCfg); tErr != nil && ctx.Err() == nil {
 						log.Printf("[tgbot] 推送失败: %v", tErr)
 					}
-				}()
+				})
+			}
+			if settings.NtfyEnabled && strings.TrimSpace(settings.NtfyURL) != "" {
+				ntfyMsgs := append([]store.MessageSummary(nil), unmuted...)
+				ntfyCfg := notify.NtfyConfig{
+					Enabled:  settings.NtfyEnabled,
+					URL:      settings.NtfyURL,
+					Token:    settings.NtfyToken,
+					OnlyOTP:  settings.NtfyOnlyOTP,
+					ProxyURL: proxyForPush,
+				}
+				w.bgWG.Add(1)
+				obs.Go(nil, "push_ntfy_notifications", func() {
+					defer w.bgWG.Done()
+					pushCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+					defer cancel()
+					if nErr := notify.SendNtfyNotifications(pushCtx, ntfyMsgs, ntfyCfg); nErr != nil && ctx.Err() == nil {
+						log.Printf("[ntfy] 推送失败: %v", nErr)
+					}
+				})
+			}
+			if settings.WebhookEnabled && strings.TrimSpace(settings.WebhookURL) != "" {
+				hookMsgs := append([]store.MessageSummary(nil), unmuted...)
+				hookCfg := notify.WebhookConfig{
+					Enabled:  settings.WebhookEnabled,
+					URL:      settings.WebhookURL,
+					Secret:   settings.WebhookSecret,
+					OnlyOTP:  settings.WebhookOnlyOTP,
+					ProxyURL: proxyForPush,
+				}
+				w.bgWG.Add(1)
+				obs.Go(nil, "push_webhook_notifications", func() {
+					defer w.bgWG.Done()
+					pushCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+					defer cancel()
+					if hErr := notify.SendWebhookNotifications(pushCtx, hookMsgs, hookCfg); hErr != nil && ctx.Err() == nil {
+						log.Printf("[webhook] 推送失败: %v", hErr)
+					}
+				})
 			}
 		}
 		if len(inboundArrived) > 0 && settings.AutoPretranslate && !settings.DisableOnlineTranslate {
@@ -413,10 +522,10 @@ func (w *AccountWorker) dispatchNewlyArrived(ctx context.Context, newlyArrived [
 			}
 			targets := append([]store.MessageSummary(nil), inboundArrived[:limit]...)
 			w.bgWG.Add(1)
-			go func() {
+			obs.Go(nil, "pretranslate_new_messages", func() {
 				defer w.bgWG.Done()
 				w.pretranslateNewMessages(ctx, targets, proxyForPush)
-			}()
+			})
 		}
 	}
 }
@@ -593,6 +702,7 @@ func (w *AccountWorker) fetchAndPersistBatch(
 
 		// 即使半批中断返回错误，也优先把已完整接收到的邮件落库推进断点，杜绝重复重拉消耗带宽配额
 		handledSub := make(map[uint32]struct{}, len(fullList))
+		subParsedEntries := make([]parsedPersistEntry, 0, len(fullList))
 		for _, msgBuf := range fullList {
 			if msgBuf.UID == 0 {
 				continue
@@ -612,23 +722,38 @@ func (w *AccountWorker) fetchAndPersistBatch(
 				markResolved(u32, true)
 				continue
 			}
-			handledSub[u32] = struct{}{}
-			parsed, pErr := ParseRawMessage(rawBytes, w.attachmentsDir, acc.ID, u32, msgBuf.InternalDate, acc.Email)
-			if pErr != nil {
-				log.Printf("[worker:%s] 解析 UID=%d 失败: %v", acc.Email, msgBuf.UID, pErr)
+			if isLiteralAllMailFolder(mailbox) {
+				// 兜底拦截字面量 [Gmail]/All Mail 等聚合视图，避免与 INBOX 重复入库
+				handledSub[u32] = struct{}{}
 				markResolved(u32, true)
 				continue
 			}
-			summary, inserted, dbErr := w.persistParsedMessage(acc, mailbox, msgBuf.UID, msgBuf.Flags, msgBuf.RFC822Size, parsed, silentHistory)
-			if dbErr != nil {
-				log.Printf("[worker:%s] 写入邮件 UID=%d 失败: %v", acc.Email, msgBuf.UID, dbErr)
-				markFailed(u32)
+			handledSub[u32] = struct{}{}
+			parsed, pErr := ParseRawMessage(rawBytes, w.attachmentsDir, acc.ID, u32, msgBuf.InternalDate, accountRecipientHints(acc)...)
+			if pErr != nil {
+				slog.Warn("worker_parse_message_failed", "account_id", acc.ID, "account", obs.MaskEmail(acc.Email), "uid", msgBuf.UID, "err", pErr)
+				markResolved(u32, true)
 				continue
 			}
-			markResolved(u32, true)
-			if inserted && summary != nil {
-				insertedList = append(insertedList, *summary)
+			subParsedEntries = append(subParsedEntries, parsedPersistEntry{
+				uid:     msgBuf.UID,
+				flags:   msgBuf.Flags,
+				rawSize: msgBuf.RFC822Size,
+				parsed:  parsed,
+			})
+		}
+		if len(subParsedEntries) > 0 {
+			batchSummaries, failedUIDs := w.persistParsedBatch(acc, mailbox, subParsedEntries, silentHistory)
+			for _, entry := range subParsedEntries {
+				u32 := uint32(entry.uid)
+				if failedUIDs[u32] {
+					slog.Warn("worker_batch_persist_message_failed", "account_id", acc.ID, "account", obs.MaskEmail(acc.Email), "uid", entry.uid)
+					markFailed(u32)
+					continue
+				}
+				markResolved(u32, true)
 			}
+			insertedList = append(insertedList, batchSummaries...)
 		}
 
 		var remainingSub []imap.UID
@@ -707,7 +832,7 @@ func (w *AccountWorker) fetchAndPersistBatch(
 			if errors.Is(lErr, errRetryWithoutBodyStructure) || isClientClosed(client) {
 				return insertedList, resolvedUIDs, batchMaxUID, minFailedUID, lErr
 			}
-			log.Printf("[worker:%s] 拉取大邮件 UID=%d 失败: %v", acc.Email, lm.UID, lErr)
+			slog.Warn("worker_fetch_large_message_failed", "account_id", acc.ID, "account", obs.MaskEmail(acc.Email), "uid", lm.UID, "err", lErr)
 			markFailed(uint32(lm.UID))
 			continue
 		}
@@ -815,13 +940,13 @@ func (w *AccountWorker) fetchSingleMinimalMessage(
 		tries := w.incMinimalFetchTry(mailbox, uid)
 		var imapErr *imap.Error
 		if errors.As(err, &imapErr) {
-			log.Printf("[worker:%s] 远端拒绝读取损坏邮件 UID=%d (%v)，已隔离跳过", acc.Email, uid, err)
+			slog.Warn("worker_poison_message_skipped", "account_id", acc.ID, "account", obs.MaskEmail(acc.Email), "uid", uid, "err", err)
 			w.markPoisonSkipUID(mailbox, uid)
 			return nil, false, true, nil
 		}
 		if isIMAPWireError(err) {
 			if tries >= 2 {
-				log.Printf("[worker:%s] 单封邮件 UID=%d 连续触发协议语法异常 (%v)，已隔离跳过", acc.Email, uid, err)
+				slog.Warn("worker_imap_syntax_poison_skipped", "account_id", acc.ID, "account", obs.MaskEmail(acc.Email), "uid", uid, "err", err)
 				w.markPoisonSkipUID(mailbox, uid)
 			}
 			return nil, false, false, errRetryWithoutBodyStructure
@@ -835,9 +960,9 @@ func (w *AccountWorker) fetchSingleMinimalMessage(
 	if len(rawBytes) == 0 {
 		return nil, false, false, nil
 	}
-	parsed, pErr := ParseRawMessage(rawBytes, w.attachmentsDir, acc.ID, uint32(uid), time.Time{}, acc.Email)
+	parsed, pErr := ParseRawMessage(rawBytes, w.attachmentsDir, acc.ID, uint32(uid), time.Time{}, accountRecipientHints(acc)...)
 	if pErr != nil {
-		log.Printf("[worker:%s] 单封降级解析 UID=%d 失败: %v", acc.Email, uid, pErr)
+		slog.Warn("worker_minimal_parse_failed", "account_id", acc.ID, "account", obs.MaskEmail(acc.Email), "uid", uid, "err", pErr)
 		return nil, false, false, nil
 	}
 	summary, inserted, dbErr := w.persistParsedMessage(acc, mailbox, uid, nil, int64(len(rawBytes)), parsed, silentHistory)
@@ -956,7 +1081,7 @@ func (w *AccountWorker) fetchAndSaveLargeMessage(
 		}
 	}
 
-	parsed := ParseMessageHeader(headerBytes, internalDate, acc.Email)
+	parsed := ParseMessageHeader(headerBytes, internalDate, accountRecipientHints(acc)...)
 	parsed.Attachments = atts
 	parsed.TextBody = joinTrimmed(plainParts, "\n\n")
 	parsed.HTMLBody = joinTrimmed(htmlParts, "\n")
@@ -964,7 +1089,7 @@ func (w *AccountWorker) fetchAndSaveLargeMessage(
 		parsed.TextBody = htmlToPlainSnippet(parsed.HTMLBody, 0)
 	}
 	parsed.Snippet = buildSnippet(parsed.TextBody, parsed.HTMLBody)
-	parsed.OTPCode = otp.ExtractWithHints(parsed.Subject, parsed.TextBody, parsed.HTMLBody, acc.Email, parsed.ToAddress)
+	parsed.OTPCode = otp.ExtractWithHints(parsed.Subject, parsed.TextBody, parsed.HTMLBody, append(accountRecipientHints(acc), parsed.ToAddress, parsed.DeliveredTo)...)
 	parsed.VerifyURL = otp.ExtractVerifyURL(parsed.Subject, parsed.TextBody, parsed.HTMLBody)
 	for _, a := range atts {
 		if !a.IsInline {
@@ -1016,7 +1141,7 @@ func (w *AccountWorker) fetchAndSaveLargeMessageFallback(
 		if err != nil {
 			var imapErr *imap.Error
 			if errors.As(err, &imapErr) {
-				log.Printf("[worker:%s] 远端拒绝读取损坏大邮件 UID=%d (%v)，已隔离跳过", acc.Email, meta.UID, err)
+				slog.Warn("worker_large_poison_message_skipped", "account_id", acc.ID, "account", obs.MaskEmail(acc.Email), "uid", meta.UID, "err", err)
 				w.markPoisonSkipUID(mailbox, meta.UID)
 				return nil, false, true, nil
 			}
@@ -1029,7 +1154,7 @@ func (w *AccountWorker) fetchAndSaveLargeMessageFallback(
 		if len(rawBytes) == 0 {
 			return nil, false, false, nil
 		}
-		parsed, pErr := ParseRawMessage(rawBytes, w.attachmentsDir, acc.ID, uint32(meta.UID), meta.InternalDate, acc.Email)
+		parsed, pErr := ParseRawMessage(rawBytes, w.attachmentsDir, acc.ID, uint32(meta.UID), meta.InternalDate, accountRecipientHints(acc)...)
 		if pErr != nil {
 			return nil, false, false, fmt.Errorf("降级解析大邮件全文失败: %w", pErr)
 		}
@@ -1063,7 +1188,7 @@ func (w *AccountWorker) fetchAndSaveLargeMessageFallback(
 	if err != nil {
 		var imapErr *imap.Error
 		if errors.As(err, &imapErr) {
-			log.Printf("[worker:%s] 远端拒绝读取超巨型损坏邮件 UID=%d (%v)，已隔离跳过", acc.Email, meta.UID, err)
+			slog.Warn("worker_oversized_poison_message_skipped", "account_id", acc.ID, "account", obs.MaskEmail(acc.Email), "uid", meta.UID, "err", err)
 			w.markPoisonSkipUID(mailbox, meta.UID)
 			return nil, false, true, nil
 		}
@@ -1079,14 +1204,14 @@ func (w *AccountWorker) fetchAndSaveLargeMessageFallback(
 
 	var parsed *ParsedMessage
 	if len(previewBytes) > 0 {
-		if p, pErr := ParseRawMessage(previewBytes, "", acc.ID, uint32(meta.UID), meta.InternalDate, acc.Email); pErr == nil {
+		if p, pErr := ParseRawMessage(previewBytes, "", acc.ID, uint32(meta.UID), meta.InternalDate, accountRecipientHints(acc)...); pErr == nil {
 			parsed = p
 			parsed.Attachments = nil
 			parsed.HasAttachments = false
 		}
 	}
 	if parsed == nil {
-		parsed = ParseMessageHeader(prefetchedHeader, meta.InternalDate, acc.Email)
+		parsed = ParseMessageHeader(prefetchedHeader, meta.InternalDate, accountRecipientHints(acc)...)
 	}
 	summary, inserted, dbErr := w.persistParsedMessage(acc, mailbox, meta.UID, meta.Flags, meta.RFC822Size, parsed, silentHistory)
 	if dbErr != nil {
@@ -1128,6 +1253,198 @@ func isClientClosed(client *imapclient.Client) bool {
 	}
 }
 
+// accountRecipientHints 组装本账号归属校验提示：主邮箱 + 显式 catchall_domain（用于提取可信 Delivered-To 防伪造）
+func accountRecipientHints(acc *store.Account) []string {
+	if acc == nil {
+		return nil
+	}
+	hints := make([]string, 0, 2+len(acc.Identities))
+	if email := strings.TrimSpace(acc.Email); email != "" {
+		hints = append(hints, email)
+	}
+	for _, ident := range acc.Identities {
+		if identEmail := strings.TrimSpace(ident.Email); identEmail != "" {
+			hints = append(hints, identEmail)
+		}
+	}
+	if dom := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(acc.CatchallDomain), "@")); dom != "" {
+		hints = append(hints, "@"+dom)
+	}
+	return hints
+}
+
+type parsedPersistEntry struct {
+	uid     imap.UID
+	flags   []imap.Flag
+	rawSize int64
+	parsed  *ParsedMessage
+}
+
+type parsedInsertMeta struct {
+	otpCode   string
+	verifyURL string
+	direction string
+	isRead    bool
+	isStarred bool
+}
+
+func (w *AccountWorker) buildMessageInsert(
+	acc *store.Account,
+	mailbox string,
+	uid imap.UID,
+	flags []imap.Flag,
+	rawSize int64,
+	parsed *ParsedMessage,
+) (store.MessageInsert, parsedInsertMeta) {
+	if strings.TrimSpace(mailbox) == "" {
+		mailbox = "INBOX"
+	}
+	isSent := w.isSentMailbox(mailbox)
+	meta := parsedInsertMeta{
+		otpCode:   parsed.OTPCode,
+		verifyURL: parsed.VerifyURL,
+		direction: "inbound",
+		isRead:    hasFlag(flags, imap.FlagSeen),
+		isStarred: hasFlag(flags, imap.FlagFlagged),
+	}
+	if isSent {
+		meta.direction = "outbound"
+		meta.isRead = true
+		meta.otpCode = ""
+		meta.verifyURL = ""
+	}
+	ins := store.MessageInsert{
+		AccountID:           acc.ID,
+		Mailbox:             mailbox,
+		UID:                 uint32(uid),
+		MessageID:           parsed.MessageID,
+		Subject:             parsed.Subject,
+		FromName:            parsed.FromName,
+		FromAddress:         parsed.FromAddress,
+		ToAddress:           parsed.ToAddress,
+		CcAddress:           parsed.CcAddress,
+		ReplyTo:             parsed.ReplyTo,
+		InReplyTo:           parsed.InReplyTo,
+		References:          parsed.References,
+		DeliveredTo:         parsed.DeliveredTo,
+		ReceivedAt:          parsed.ReceivedAt,
+		Snippet:             parsed.Snippet,
+		TextBody:            parsed.TextBody,
+		HTMLBody:            parsed.HTMLBody,
+		OTPCode:             meta.otpCode,
+		VerifyURL:           meta.verifyURL,
+		Direction:           meta.direction,
+		IsRead:              meta.isRead,
+		IsStarred:           meta.isStarred,
+		HasAttachments:      parsed.HasAttachments,
+		RawSize:             rawSize,
+		ListUnsubscribe:     parsed.ListUnsubscribe,
+		ListUnsubscribePost: parsed.ListUnsubscribePost,
+		DKIMStatus:          parsed.DKIMStatus,
+		Attachments:         parsed.Attachments,
+	}
+	return ins, meta
+}
+
+func buildSummaryFromInsert(msgID int64, acc *store.Account, ins store.MessageInsert, meta parsedInsertMeta) store.MessageSummary {
+	return store.MessageSummary{
+		ID:               msgID,
+		AccountID:        acc.ID,
+		AccountEmail:     acc.Email,
+		AccountName:      acc.DisplayName,
+		AccountProvider:  acc.Provider,
+		AccountProxyMode: acc.ProxyMode,
+		Mailbox:          ins.Mailbox,
+		UID:              ins.UID,
+		MessageID:        ins.MessageID,
+		Subject:          ins.Subject,
+		FromName:         ins.FromName,
+		FromAddress:      ins.FromAddress,
+		ToAddress:        ins.ToAddress,
+		CcAddress:        ins.CcAddress,
+		ReplyTo:          ins.ReplyTo,
+		DeliveredTo:      ins.DeliveredTo,
+		ReceivedAt:       ins.ReceivedAt,
+		Snippet:          ins.Snippet,
+		OTPCode:          meta.otpCode,
+		VerifyURL:        meta.verifyURL,
+		Direction:        meta.direction,
+		IsRead:           meta.isRead,
+		IsStarred:        meta.isStarred,
+		HasAttachments:   ins.HasAttachments,
+		RawSize:          ins.RawSize,
+	}
+}
+
+func (w *AccountWorker) cleanupUnreferencedAttachments(parsed *ParsedMessage) {
+	if parsed == nil || len(parsed.Attachments) == 0 {
+		return
+	}
+	// 若命中本地已发邮件按 Message-ID 原地合并且原记录已有缓存附件，仅在确认全库零任何邮件引用该路径时清理冗余临时附件文件
+	for _, att := range parsed.Attachments {
+		if att.LocalPath != "" {
+			if used, rErr := w.store.IsAttachmentPathReferenced(att.LocalPath); rErr == nil && !used {
+				_ = os.Remove(att.LocalPath)
+			}
+		}
+	}
+}
+
+// persistParsedBatch 批量持久化回填批次：优先单事务调用 store.SaveMessagesBatch，显著减少逐封 SaveMessage 的 writeMu 锁争用与提交开销
+func (w *AccountWorker) persistParsedBatch(
+	acc *store.Account,
+	mailbox string,
+	entries []parsedPersistEntry,
+	silentHistory bool,
+) ([]store.MessageSummary, map[uint32]bool) {
+	insertedSummaries := make([]store.MessageSummary, 0, len(entries))
+	failedUIDs := make(map[uint32]bool)
+	if len(entries) == 0 {
+		return insertedSummaries, failedUIDs
+	}
+	inserts := make([]store.MessageInsert, len(entries))
+	metas := make([]parsedInsertMeta, len(entries))
+	for i, entry := range entries {
+		inserts[i], metas[i] = w.buildMessageInsert(acc, mailbox, entry.uid, entry.flags, entry.rawSize, entry.parsed)
+	}
+	if silentHistory && w.hub != nil {
+		w.hub.BeginSilentIngest()
+		defer w.hub.EndSilentIngest()
+	}
+	_, summaries, err := w.store.SaveMessagesBatch(inserts)
+	if err != nil {
+		// 批量事务异常时逐封回退落库，隔离单封失败并保留其余邮件
+		for _, entry := range entries {
+			summary, inserted, sErr := w.persistParsedMessage(acc, mailbox, entry.uid, entry.flags, entry.rawSize, entry.parsed, silentHistory)
+			if sErr != nil {
+				failedUIDs[uint32(entry.uid)] = true
+				continue
+			}
+			if inserted && summary != nil {
+				insertedSummaries = append(insertedSummaries, *summary)
+			}
+		}
+		return insertedSummaries, failedUIDs
+	}
+	byUID := make(map[uint32]store.MessageSummary, len(summaries))
+	for _, s := range summaries {
+		byUID[s.UID] = s
+	}
+	if silentHistory && w.hub != nil {
+		for _, s := range summaries {
+			w.hub.SuppressMessageBroadcast(s.ID)
+		}
+	}
+	for _, entry := range entries {
+		if s, ok := byUID[uint32(entry.uid)]; ok {
+			insertedSummaries = append(insertedSummaries, s)
+			continue
+		}
+		w.cleanupUnreferencedAttachments(entry.parsed)
+	}
+	return insertedSummaries, failedUIDs
+}
+
 func (w *AccountWorker) persistParsedMessage(
 	acc *store.Account,
 	mailbox string,
@@ -1137,98 +1454,27 @@ func (w *AccountWorker) persistParsedMessage(
 	parsed *ParsedMessage,
 	silentHistory bool,
 ) (*store.MessageSummary, bool, error) {
-	if strings.TrimSpace(mailbox) == "" {
-		mailbox = "INBOX"
-	}
-	isSent := w.isSentMailbox(mailbox)
-	direction := "inbound"
-	isRead := hasFlag(flags, imap.FlagSeen)
-	isStarred := hasFlag(flags, imap.FlagFlagged)
-	otpCode := parsed.OTPCode
-	verifyURL := parsed.VerifyURL
-	if isSent {
-		direction = "outbound"
-		isRead = true
-		otpCode = ""
-		verifyURL = ""
-	}
+	ins, meta := w.buildMessageInsert(acc, mailbox, uid, flags, rawSize, parsed)
 
 	if silentHistory && w.hub != nil {
 		w.hub.BeginSilentIngest()
 		defer w.hub.EndSilentIngest()
 	}
 
-	msgID, inserted, err := w.store.SaveMessage(store.MessageInsert{
-		AccountID:      acc.ID,
-		Mailbox:        mailbox,
-		UID:            uint32(uid),
-		MessageID:      parsed.MessageID,
-		Subject:        parsed.Subject,
-		FromName:       parsed.FromName,
-		FromAddress:    parsed.FromAddress,
-		ToAddress:      parsed.ToAddress,
-		CcAddress:      parsed.CcAddress,
-		ReplyTo:        parsed.ReplyTo,
-		InReplyTo:      parsed.InReplyTo,
-		References:     parsed.References,
-		ReceivedAt:     parsed.ReceivedAt,
-		Snippet:        parsed.Snippet,
-		TextBody:       parsed.TextBody,
-		HTMLBody:       parsed.HTMLBody,
-		OTPCode:        otpCode,
-		VerifyURL:      verifyURL,
-		Direction:      direction,
-		IsRead:         isRead,
-		IsStarred:      isStarred,
-		HasAttachments: parsed.HasAttachments,
-		RawSize:        rawSize,
-		Attachments:    parsed.Attachments,
-	})
+	msgID, inserted, err := w.store.SaveMessage(ins)
 	if err != nil {
 		return nil, false, err
 	}
 	if !inserted {
-		// 若命中本地已发邮件按 Message-ID 原地合并且原记录已有缓存附件，仅在确认全库零任何邮件引用该路径时清理冗余临时附件文件
-		if len(parsed.Attachments) > 0 {
-			for _, att := range parsed.Attachments {
-				if att.LocalPath != "" {
-					if used, rErr := w.store.IsAttachmentPathReferenced(att.LocalPath); rErr == nil && !used {
-						_ = os.Remove(att.LocalPath)
-					}
-				}
-			}
-		}
+		w.cleanupUnreferencedAttachments(parsed)
 		return nil, false, nil
 	}
 	if silentHistory && w.hub != nil {
 		w.hub.SuppressMessageBroadcast(msgID)
 	}
 
-	return &store.MessageSummary{
-		ID:              msgID,
-		AccountID:       acc.ID,
-		AccountEmail:    acc.Email,
-		AccountName:     acc.DisplayName,
-		AccountProvider: acc.Provider,
-		Mailbox:         mailbox,
-		UID:             uint32(uid),
-		MessageID:       parsed.MessageID,
-		Subject:         parsed.Subject,
-		FromName:        parsed.FromName,
-		FromAddress:     parsed.FromAddress,
-		ToAddress:       parsed.ToAddress,
-		CcAddress:       parsed.CcAddress,
-		ReplyTo:         parsed.ReplyTo,
-		ReceivedAt:      parsed.ReceivedAt,
-		Snippet:         parsed.Snippet,
-		OTPCode:         otpCode,
-		VerifyURL:       verifyURL,
-		Direction:       direction,
-		IsRead:          isRead,
-		IsStarred:       isStarred,
-		HasAttachments:  parsed.HasAttachments,
-		RawSize:         rawSize,
-	}, true, nil
+	summary := buildSummaryFromInsert(msgID, acc, ins, meta)
+	return &summary, true, nil
 }
 
 func chunkNormalUIDsByBytes(metas []*imapclient.FetchMessageBuffer, maxChunkBytes int64) [][]imap.UID {

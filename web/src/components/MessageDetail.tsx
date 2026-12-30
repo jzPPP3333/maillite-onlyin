@@ -28,6 +28,7 @@ import {
   api,
   copyText,
   formatBytes,
+  type Account,
   type MessageDetail as MessageDetailType,
   type MessageSummary,
 } from '../api/client';
@@ -40,8 +41,10 @@ import {
   useIsHostApp,
 } from '../platform/bridge';
 import {
+  resolveInitialMailRemoteMode,
   useMailDisplayPrefs,
   type DefaultMailBodyMode,
+  type RemoteImagePolicy,
 } from '../mailPrefs';
 import type { ResolvedTheme } from '../theme';
 import {
@@ -74,6 +77,7 @@ import { EmptyStageMood } from './EmptyStageMood';
 import { formatOtpDisplayCode } from '../utils/classicScope';
 import type { ClassicDetailViewMode } from '../utils/classicContactView';
 import type { ClassicLayoutStyle } from '../utils/classicLayoutPrefs';
+import { resolveOneClickUnsubscribeEndpoint } from '../utils/mailUnsubscribe';
 
 export interface MailTranslationPatch {
   translated_subject: string;
@@ -90,6 +94,7 @@ interface MessageDetailProps {
   layoutStyle?: ClassicLayoutStyle;
   unreadCount?: number;
   accountCount?: number;
+  accounts?: Account[];
   onBackMobile: () => void;
   onOpenPalette?: () => void;
   onToggleRead: (msg: MessageSummary | MessageDetailType) => void;
@@ -120,6 +125,7 @@ export const MessageDetail: React.FC<MessageDetailProps> = React.memo(({
   layoutStyle = 'floating-paper',
   unreadCount,
   accountCount,
+  accounts,
   onBackMobile,
   onOpenPalette,
   onToggleRead,
@@ -140,10 +146,10 @@ export const MessageDetail: React.FC<MessageDetailProps> = React.memo(({
   const hostApp = useIsHostApp();
   const {
     defaultBodyMode,
-    allowRemoteImages: defaultAllowRemoteImages,
+    remoteImagePolicy,
     attachmentThumbHeight,
     setDefaultBodyMode,
-    setAllowRemoteImages: setGlobalAllowRemoteImages,
+    setRemoteImagePolicy,
     setAttachmentThumbHeight,
   } = useMailDisplayPrefs();
   const activeThumbPreset = resolveAttachmentThumbPresetKey(attachmentThumbHeight);
@@ -154,10 +160,12 @@ export const MessageDetail: React.FC<MessageDetailProps> = React.memo(({
   const [forceLightMail, setForceLightMail] = useState(false);
   const [trackedResolvedTheme, setTrackedResolvedTheme] =
     useState<ResolvedTheme>(resolvedTheme);
-  const [allowRemoteImages, setAllowRemoteImages] = useState<boolean>(
-    defaultAllowRemoteImages
-  );
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [unsubscribeBusy, setUnsubscribeBusy] = useState(false);
+  const [unsubscribeFeedback, setUnsubscribeFeedback] = useState<{
+    tone: 'ok' | 'err';
+    text: string;
+  } | null>(null);
   const [previewTarget, setPreviewTarget] =
     useState<PreviewAttachmentTarget | null>(null);
 
@@ -185,6 +193,47 @@ export const MessageDetail: React.FC<MessageDetailProps> = React.memo(({
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
   const activeMail: MessageDetailType | MessageSummary | null =
     detail || pendingSummary;
+  const oneClickUnsubscribeEndpoint = useMemo(
+    () =>
+      detail
+        ? resolveOneClickUnsubscribeEndpoint(
+            detail.list_unsubscribe,
+            detail.list_unsubscribe_post
+          )
+        : null,
+    [detail?.list_unsubscribe, detail?.list_unsubscribe_post]
+  );
+  const accountProxyMode =
+    detail?.account_proxy_mode ||
+    pendingSummary?.account_proxy_mode ||
+    accounts?.find((a) => a.id === (detail?.account_id ?? pendingSummary?.account_id))
+      ?.proxy_mode ||
+    '';
+  const isCustomProxyAccount =
+    accountProxyMode.trim().toLowerCase() === 'custom';
+  const [remoteImageMode, setRemoteImageMode] = useState<
+    'strict' | 'smart' | 'always' | 'proxy'
+  >(() => resolveInitialMailRemoteMode(remoteImagePolicy, accountProxyMode));
+  const allowRemoteImages = remoteImageMode !== 'strict';
+  const [mediaStats, setMediaStats] = useState({
+    externalTotal: 0,
+    externalLoaded: 0,
+    trackersBlocked: 0,
+    viaProxy: false,
+  });
+  const [mediaStatsReported, setMediaStatsReported] = useState(false);
+  const handleRemoteMediaStats = React.useCallback(
+    (stats: {
+      externalTotal: number;
+      externalLoaded: number;
+      trackersBlocked: number;
+      viaProxy: boolean;
+    }) => {
+      setMediaStats(stats);
+      setMediaStatsReported(true);
+    },
+    []
+  );
   const detailModePill = useAnimeSlidingPill<HTMLDivElement>(
     onChangeDetailViewMode ? detailViewMode : null,
     `${isEn ? 'en' : 'zh'}:${contactMessageCount ?? 0}:${Boolean(activeMail)}`
@@ -208,7 +257,16 @@ export const MessageDetail: React.FC<MessageDetailProps> = React.memo(({
       setTranslateErr('');
       setBodyMode(defaultBodyMode);
       setForceLightMail(false);
-      setAllowRemoteImages(defaultAllowRemoteImages);
+      setRemoteImageMode(
+        resolveInitialMailRemoteMode(remoteImagePolicy, accountProxyMode)
+      );
+      setMediaStats({
+        externalTotal: 0,
+        externalLoaded: 0,
+        trackersBlocked: 0,
+        viaProxy: false,
+      });
+      setMediaStatsReported(false);
       setTransRev(0);
       setCopiedOTP(false);
       setCopiedVerify(false);
@@ -263,14 +321,32 @@ export const MessageDetail: React.FC<MessageDetailProps> = React.memo(({
   }, [defaultBodyMode]);
 
   useEffect(() => {
-    setAllowRemoteImages(defaultAllowRemoteImages);
-  }, [defaultAllowRemoteImages]);
+    if (isCustomProxyAccount) {
+      setRemoteImageMode((prev) => (prev === 'proxy' ? 'proxy' : 'strict'));
+    } else {
+      setRemoteImageMode(
+        resolveInitialMailRemoteMode(remoteImagePolicy, accountProxyMode)
+      );
+    }
+    setMediaStats({
+      externalTotal: 0,
+      externalLoaded: 0,
+      trackersBlocked: 0,
+      viaProxy: false,
+    });
+    setMediaStatsReported(false);
+  }, [remoteImagePolicy, isCustomProxyAccount, accountProxyMode]);
 
   useEffect(() => {
     translateReqSeqRef.current++;
   }, [activeMail?.id]);
 
   // 点击外部或按 Esc 关闭 ⋯ 更多浮层菜单（拦截 Esc 防止误退阅读视图）
+  useEffect(() => {
+    setUnsubscribeBusy(false);
+    setUnsubscribeFeedback(null);
+  }, [detail?.id]);
+
   useEffect(() => {
     if (!moreMenuOpen) return;
     const onPointerDown = (ev: MouseEvent) => {
@@ -426,37 +502,45 @@ export const MessageDetail: React.FC<MessageDetailProps> = React.memo(({
   };
 
   const iframeSrc = detail
-    ? buildMailSandboxUrl({
-        messageId: detail.id,
-        translatedMode: showTranslated ? transMode : 'off',
-        transRev,
-        dark: effectiveMailDark,
-        allowRemoteImages,
-        hostApp,
-      })
+    ? (() => {
+        const base = buildMailSandboxUrl({
+          messageId: detail.id,
+          translatedMode: showTranslated ? transMode : 'off',
+          transRev,
+          dark: effectiveMailDark,
+          allowRemoteImages,
+          hostApp,
+        });
+        if (remoteImageMode === 'strict') return base;
+        // remote_img 支持 strict/smart/always/proxy；独立代理邮箱通过 proxy 走同源后端代拉取
+        const sep = base.includes('?') ? '&' : '?';
+        return `${base}${sep}remote_img=${remoteImageMode}`;
+      })()
     : '';
 
   const iconBtnCls =
-    'p-1.5 rounded-lg text-[#66645E] dark:text-[#989690] hover:text-[#18181B] dark:hover:text-[#F4F3EF] hover:bg-black/[0.05] dark:hover:bg-white/[0.075] transition-colors shrink-0 cursor-pointer';
+    'p-1 @[360px]:p-1.5 rounded-lg text-[#66645E] dark:text-[#989690] hover:text-[#18181B] dark:hover:text-[#F4F3EF] hover:bg-black/[0.05] dark:hover:bg-white/[0.075] transition-colors shrink-0 cursor-pointer';
 
   return (
     <main className={`${islandShellCls} flex flex-col min-w-0 h-full safe-area-top safe-area-bottom`}>
       {/* 悬浮精装信纸顶栏：零蓝光实体键帽 + 克制高频单色线性图标 + ⋯ 更多渐进式披露菜单 */}
       <div
-        className={`classic-detail-topbar classic-detail-surface relative z-30 ${
+        className={`classic-detail-topbar classic-detail-surface @container relative z-30 ${
           isTriIslands
             ? 'h-14 bg-white dark:bg-tg-canvas border-b border-[#eef1f6] dark:border-white/[0.08]'
             : 'h-12.5 bg-white dark:bg-[#1F1F23] border-b border-black/[0.055] dark:border-white/[0.065]'
-        } px-4 md:px-6 flex items-center justify-between gap-2 shrink-0 desktop-drag-region`}
+        } px-2 @[380px]:px-2.5 @[420px]:px-4 @[560px]:px-6 flex items-center justify-between gap-1 @[380px]:gap-1.5 @[420px]:gap-2 shrink-0 desktop-drag-region`}
       >
-        <div className="flex items-center gap-2 min-w-0">
+        <div className="flex items-center gap-1.5 @[420px]:gap-2 min-w-0 shrink-0">
           <button
             type="button"
             onClick={onBackMobile}
-            className="md:hidden inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium text-[#484641] dark:text-[#D4D2CC] hover:bg-black/[0.05] dark:hover:bg-white/[0.08] shrink-0 cursor-pointer"
+            title={tr('返回列表', 'Back to list')}
+            aria-label={tr('返回列表', 'Back to list')}
+            className="md:hidden inline-flex items-center gap-1 p-1.5 @[580px]:px-2 rounded-lg text-xs font-medium text-[#484641] dark:text-[#D4D2CC] hover:bg-black/[0.05] dark:hover:bg-white/[0.08] shrink-0 cursor-pointer"
           >
-            <ArrowLeft className="w-4 h-4" />
-            <span>{tr('返回', 'Back')}</span>
+            <ArrowLeft className="w-4 h-4 shrink-0" />
+            <span className="hidden @[580px]:inline">{tr('返回', 'Back')}</span>
           </button>
 
           {onChangeDetailViewMode && (
@@ -478,7 +562,7 @@ export const MessageDetail: React.FC<MessageDetailProps> = React.memo(({
                 aria-selected={detailViewMode === 'single'}
                 data-classic-detail-mode="single"
                 onClick={() => onChangeDetailViewMode('single')}
-                className={`relative z-[1] px-2 py-1 rounded-[7px] text-[11.5px] font-medium transition-colors cursor-pointer ${
+                className={`relative z-[1] whitespace-nowrap px-1.5 @[400px]:px-2 py-1 rounded-[7px] text-[11.5px] font-medium transition-colors cursor-pointer ${
                   detailViewMode === 'single'
                     ? 'text-[#18181B] dark:text-[#F4F3EF]'
                     : 'text-[#6A6862] dark:text-[#989690] hover:text-[#18181B] dark:hover:text-white'
@@ -497,7 +581,7 @@ export const MessageDetail: React.FC<MessageDetailProps> = React.memo(({
                   '像 TeleMail 一样在右栏聚合查看此联系人的全部往来邮件',
                   'View all emails with this contact in a unified thread'
                 )}
-                className={`relative z-[1] inline-flex items-center gap-1 px-2 py-1 rounded-[7px] text-[11.5px] font-medium transition-colors cursor-pointer ${
+                className={`relative z-[1] whitespace-nowrap inline-flex items-center gap-1 px-1.5 @[400px]:px-2 py-1 rounded-[7px] text-[11.5px] font-medium transition-colors cursor-pointer ${
                   detailViewMode === 'thread'
                     ? 'text-[#18181B] dark:text-[#F4F3EF]'
                     : 'text-[#6A6862] dark:text-[#989690] hover:text-[#18181B] dark:hover:text-white'
@@ -505,7 +589,7 @@ export const MessageDetail: React.FC<MessageDetailProps> = React.memo(({
               >
                 <span>{tr('聚合', 'Thread')}</span>
                 {typeof contactMessageCount === 'number' && contactMessageCount > 1 && (
-                  <span className="text-[10px] tabular-nums opacity-70">
+                  <span className="hidden @[380px]:inline text-[10px] tabular-nums opacity-70">
                     {contactMessageCount}
                   </span>
                 )}
@@ -514,7 +598,7 @@ export const MessageDetail: React.FC<MessageDetailProps> = React.memo(({
           )}
         </div>
 
-        <div className="flex items-center gap-1 ml-auto shrink-0">
+        <div className="flex items-center gap-0.5 @[420px]:gap-1 ml-auto shrink-0">
           {!IS_LITE_EDITION ? (
             <>
               {onReply && (
@@ -523,10 +607,11 @@ export const MessageDetail: React.FC<MessageDetailProps> = React.memo(({
                   disabled={!detail}
                   onClick={() => detail && onReply(detail)}
                   title={tr('回复此邮件 (R)', 'Reply (R)')}
-                  className="classic-outline-chip mh-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[8px] text-xs font-medium bg-[#F4F3EE] hover:bg-[#EAE8E0] dark:bg-[#2A2A2F] dark:hover:bg-[#333339] border border-black/[0.08] dark:border-white/[0.10] disabled:opacity-50 text-[#1C1B19] dark:text-[#F2F1ED] shadow-[0_1px_1px_rgba(24,24,27,0.03)] transition-colors cursor-pointer disabled:cursor-wait"
+                  aria-label={tr('回复此邮件', 'Reply')}
+                  className="classic-outline-chip mh-pressable inline-flex items-center gap-1.5 px-1.5 @[360px]:px-2 @[460px]:px-3 py-1.5 rounded-[8px] text-xs font-medium bg-[#F4F3EE] hover:bg-[#EAE8E0] dark:bg-[#2A2A2F] dark:hover:bg-[#333339] border border-black/[0.08] dark:border-white/[0.10] disabled:opacity-50 text-[#1C1B19] dark:text-[#F2F1ED] shadow-[0_1px_1px_rgba(24,24,27,0.03)] transition-colors shrink-0 cursor-pointer disabled:cursor-wait"
                 >
-                  <Reply className="w-3.5 h-3.5 stroke-[1.85]" />
-                  <span>{tr('回复', 'Reply')}</span>
+                  <Reply className="w-3.5 h-3.5 stroke-[1.85] shrink-0" />
+                  <span className="hidden @[460px]:inline">{tr('回复', 'Reply')}</span>
                 </button>
               )}
 
@@ -541,21 +626,30 @@ export const MessageDetail: React.FC<MessageDetailProps> = React.memo(({
                     ? tr('一键保留排版译为英文', 'Translate to English')
                     : tr('一键保留排版译为中文', 'Translate to Chinese')
                 }
-                className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-[8px] text-xs font-medium border transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-wait ${
+                aria-label={
+                  showTranslated
+                    ? tr('切回原文', 'Show original')
+                    : tr('翻译邮件', 'Translate email')
+                }
+                className={`inline-flex items-center gap-1 ${
+                  isEn ? 'px-1.5 @[360px]:px-2 @[520px]:px-2.5' : 'px-1.5 @[360px]:px-2 @[460px]:px-2.5'
+                } py-1.5 rounded-[8px] text-xs font-medium border transition-colors shrink-0 cursor-pointer disabled:opacity-50 disabled:cursor-wait ${
                   showTranslated
                     ? 'bg-[#1C1B19] text-white border-[#1C1B19] dark:bg-[#ECEAE3] dark:text-[#141416] dark:border-[#ECEAE3]'
                     : 'classic-outline-chip bg-white text-[#57554F] border-black/[0.08] hover:bg-[#F5F4F0] hover:text-[#1C1B19] dark:bg-transparent dark:text-[#B4B2AC] dark:border-white/[0.10] dark:hover:bg-white/[0.06] dark:hover:text-white'
                 }`}
               >
                 {translating ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
                 ) : (
-                  <Languages className="w-3.5 h-3.5 stroke-[1.8]" />
+                  <Languages className="w-3.5 h-3.5 stroke-[1.8] shrink-0" />
                 )}
-                <span>{tr('译', 'Translate')}</span>
+                <span className={isEn ? 'hidden @[520px]:inline' : 'hidden @[460px]:inline'}>
+                  {tr('译', 'Translate')}
+                </span>
               </button>
 
-              <div className="w-px h-4 bg-black/[0.08] dark:bg-white/[0.09] mx-1" />
+              <div className="hidden @[380px]:block w-px h-4 bg-black/[0.08] dark:bg-white/[0.09] mx-0.5 @[460px]:mx-1 shrink-0" />
 
               <button
                 type="button"
@@ -605,7 +699,7 @@ export const MessageDetail: React.FC<MessageDetailProps> = React.memo(({
                 onClick={() => onDelete(activeMail)}
                 title={tr('删除 (#)', 'Delete (#)')}
                 aria-label={tr('删除', 'Delete')}
-                className="p-1.5 rounded-lg text-slate-500 dark:text-tg-muted hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-500/15 transition-colors shrink-0 cursor-pointer"
+                className="p-1 @[360px]:p-1.5 rounded-lg text-slate-500 dark:text-tg-muted hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-500/15 transition-colors shrink-0 cursor-pointer"
               >
                 <Trash2 className="w-4 h-4" />
               </button>
@@ -660,7 +754,7 @@ export const MessageDetail: React.FC<MessageDetailProps> = React.memo(({
                 onClick={() => onDelete(activeMail)}
                 title={tr('删除 (#)', 'Delete (#)')}
                 aria-label={tr('删除', 'Delete')}
-                className="p-1.5 rounded-lg text-slate-500 dark:text-tg-muted hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-500/15 transition-colors shrink-0 cursor-pointer"
+                className="p-1 @[360px]:p-1.5 rounded-lg text-slate-500 dark:text-tg-muted hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-500/15 transition-colors shrink-0 cursor-pointer"
               >
                 <Trash2 className="w-4 h-4" />
               </button>
@@ -675,7 +769,7 @@ export const MessageDetail: React.FC<MessageDetailProps> = React.memo(({
               title={tr('更多阅读与排版选项', 'More options')}
               aria-label={tr('更多选项', 'More options')}
               aria-expanded={moreMenuOpen}
-              className={`p-1.5 rounded-lg transition-colors cursor-pointer ${
+              className={`p-1 @[360px]:p-1.5 rounded-lg transition-colors cursor-pointer ${
                 moreMenuOpen
                   ? 'bg-black/[0.08] text-slate-900 dark:bg-white/[0.12] dark:text-white'
                   : 'text-slate-500 dark:text-tg-muted hover:text-slate-900 dark:hover:text-white hover:bg-black/[0.055] dark:hover:bg-white/[0.08]'
@@ -730,6 +824,73 @@ export const MessageDetail: React.FC<MessageDetailProps> = React.memo(({
                     </div>
                     <div className="h-px bg-slate-200/80 dark:bg-white/10 mx-1" />
                   </>
+                )}
+
+                {/* RFC 8058 一键退订：仅可信 DKIM pass 才可点击，非 pass 明确提示且不给绕过 */}
+                {detail && oneClickUnsubscribeEndpoint && (
+                  <div className="space-y-1">
+                    <div className="h-px bg-slate-200/80 dark:bg-white/10 mx-1" />
+                    {detail.dkim_status === 'pass' ? (
+                      <button
+                        type="button"
+                        disabled={unsubscribeBusy}
+                        onClick={async () => {
+                          if (unsubscribeBusy) return;
+                          setUnsubscribeBusy(true);
+                          setUnsubscribeFeedback(null);
+                          try {
+                            await api.unsubscribeMessage(detail.id, false);
+                            setUnsubscribeFeedback({
+                              tone: 'ok',
+                              text: tr('已提交一键退订请求', 'One-click unsubscribe request sent'),
+                            });
+                          } catch (err) {
+                            setUnsubscribeFeedback({
+                              tone: 'err',
+                              text:
+                                err instanceof Error && err.message
+                                  ? err.message
+                                  : tr('退订失败，请稍后重试', 'Unsubscribe failed'),
+                            });
+                          } finally {
+                            setUnsubscribeBusy(false);
+                          }
+                        }}
+                        className="w-full px-2.5 py-1.5 rounded-xl text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-500/15 flex items-center justify-between gap-2 transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+                      >
+                        <span className="inline-flex items-center gap-2 font-medium">
+                          {unsubscribeBusy ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <ExternalLink className="w-3.5 h-3.5" />
+                          )}
+                          <span>
+                            {unsubscribeBusy
+                              ? tr('正在退订…', 'Unsubscribing…')
+                              : tr('一键退订', 'One-click unsubscribe')}
+                          </span>
+                        </span>
+                      </button>
+                    ) : (
+                      <div className="px-2.5 py-1.5 rounded-xl bg-amber-50/80 dark:bg-amber-500/10 text-[11px] leading-relaxed text-amber-700 dark:text-amber-300">
+                        {tr(
+                          '该邮件 DKIM 未通过可信验证，已禁用一键退订',
+                          'DKIM verification not trusted — one-click unsubscribe disabled'
+                        )}
+                      </div>
+                    )}
+                    {unsubscribeFeedback && (
+                      <div
+                        className={`px-2.5 py-1 text-[11px] leading-relaxed ${
+                          unsubscribeFeedback.tone === 'ok'
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : 'text-rose-600 dark:text-rose-400'
+                        }`}
+                      >
+                        {unsubscribeFeedback.text}
+                      </div>
+                    )}
+                  </div>
                 )}
 
                 {/* 阅读排版单选组 + 设为默认勾选 */}
@@ -838,54 +999,92 @@ export const MessageDetail: React.FC<MessageDetailProps> = React.memo(({
                   )}
                 </div>
 
-                {/* 隐私图片开关 */}
+                {/* 隐私图片开关与全局默认策略 */}
                 <div className="h-px bg-slate-200/80 dark:bg-white/10 mx-1" />
-                <div className="space-y-0.5">
-                  <button
-                    type="button"
-                    onClick={() => setAllowRemoteImages((v) => !v)}
-                    className="w-full px-2.5 py-1.5 rounded-xl hover:bg-black/[0.06] dark:hover:bg-white/[0.09] flex items-center justify-between gap-2 transition-colors cursor-pointer"
-                  >
-                    <span className="inline-flex items-center gap-2">
-                      {allowRemoteImages ? (
-                        <ShieldCheck className="w-3.5 h-3.5 text-amber-500" />
-                      ) : (
-                        <ImageIcon className="w-3.5 h-3.5 text-tg-accent dark:text-tg-accent-soft" />
-                      )}
-                      <span>
-                        {allowRemoteImages
-                          ? tr('屏蔽本封外链图片', 'Block images in this mail')
-                          : tr('显示本封外链图片', 'Show images in this mail')}
-                      </span>
-                    </span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const next = !defaultAllowRemoteImages;
-                      setGlobalAllowRemoteImages(next);
-                      setAllowRemoteImages(next);
-                    }}
-                    className="w-full px-2.5 py-1.5 rounded-xl hover:bg-black/[0.06] dark:hover:bg-white/[0.09] flex items-center justify-between gap-2 text-[11px] text-slate-600 dark:text-tg-text/90 transition-colors cursor-pointer"
-                  >
-                    <span>
-                      {tr('默认自动加载外链图片', 'Auto-load remote images')}
-                    </span>
-                    <span
-                      className={`w-4 h-4 rounded flex items-center justify-center border ${
-                        defaultAllowRemoteImages
-                          ? IS_LITE_EDITION
-                            ? 'bg-emerald-600 border-emerald-600 text-white'
-                            : 'bg-tg-accent border-tg-accent text-white'
-                          : 'border-slate-300 dark:border-white/25'
-                      }`}
+                <div className="space-y-1">
+                  {isCustomProxyAccount ? (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setRemoteImageMode((m) => (m === 'proxy' ? 'strict' : 'proxy'))
+                      }
+                      className="w-full px-2.5 py-1.5 rounded-xl hover:bg-black/[0.06] dark:hover:bg-white/[0.09] flex items-center justify-between gap-2 transition-colors cursor-pointer"
                     >
-                      {defaultAllowRemoteImages && (
-                        <Check className="w-3 h-3" />
-                      )}
-                    </span>
-                  </button>
+                      <span className="inline-flex items-center gap-2">
+                        {remoteImageMode === 'proxy' ? (
+                          <ShieldCheck className="w-3.5 h-3.5 text-amber-500" />
+                        ) : (
+                          <ImageIcon className="w-3.5 h-3.5 text-tg-accent dark:text-tg-accent-soft" />
+                        )}
+                        <span>
+                          {remoteImageMode === 'proxy'
+                            ? tr('重新屏蔽外链图片', 'Block external images again')
+                            : tr('经账号代理加载图片', 'Load images via account proxy')}
+                        </span>
+                      </span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setRemoteImageMode((m) => (m === 'strict' ? 'always' : 'strict'))
+                      }
+                      className="w-full px-2.5 py-1.5 rounded-xl hover:bg-black/[0.06] dark:hover:bg-white/[0.09] flex items-center justify-between gap-2 transition-colors cursor-pointer"
+                    >
+                      <span className="inline-flex items-center gap-2">
+                        {allowRemoteImages ? (
+                          <ShieldCheck className="w-3.5 h-3.5 text-amber-500" />
+                        ) : (
+                          <ImageIcon className="w-3.5 h-3.5 text-tg-accent dark:text-tg-accent-soft" />
+                        )}
+                        <span>
+                          {allowRemoteImages
+                            ? tr('屏蔽本封外链图片', 'Block images in this mail')
+                            : tr('显示本封外链图片', 'Show images in this mail')}
+                        </span>
+                      </span>
+                    </button>
+                  )}
+                  <div className="px-1.5 pt-1 space-y-1">
+                    <div className="text-[10.5px] font-semibold uppercase tracking-wider text-slate-400 dark:text-tg-subtle px-1">
+                      {tr('默认外链图片策略', 'Default image policy')}
+                    </div>
+                    <div
+                      role="group"
+                      aria-label={tr('默认外链图片策略', 'Default image policy')}
+                      className="grid grid-cols-3 gap-1 p-0.5 rounded-xl bg-slate-100 dark:bg-white/[0.08]"
+                    >
+                      {(
+                        [
+                          ['strict', tr('严格全拦', 'Strict')],
+                          ['smart', tr('智能拦追踪', 'Smart')],
+                          ['always', tr('始终显示', 'Always')],
+                        ] as Array<[RemoteImagePolicy, string]>
+                      ).map(([policyKey, label]) => {
+                        const active = remoteImagePolicy === policyKey;
+                        return (
+                          <button
+                            key={policyKey}
+                            type="button"
+                            aria-pressed={active}
+                            onClick={() => {
+                              setRemoteImagePolicy(policyKey);
+                              if (!isCustomProxyAccount) {
+                                setRemoteImageMode(policyKey);
+                              }
+                            }}
+                            className={`py-1 px-1 rounded-lg text-[10.5px] font-medium transition-colors cursor-pointer ${
+                              active
+                                ? 'bg-white dark:bg-tg-elevated-alt text-slate-900 dark:text-white shadow-2xs'
+                                : 'text-slate-500 dark:text-tg-muted hover:text-slate-900 dark:hover:text-white'
+                            }`}
+                          >
+                            {label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
                 </div>
 
                 {/* 附件图片高度快捷调节（小 / 中 / 大，双向同步系统设置滑块） */}
@@ -1015,11 +1214,13 @@ export const MessageDetail: React.FC<MessageDetailProps> = React.memo(({
             : isOutboundDetail
             ? activeMail.to_address
             : activeMail.from_name;
-        const showBlockedImgHint = Boolean(
-          detail && viewMode === 'html' && detail.has_remote_images && !allowRemoteImages
+        const hasRemoteImagesForHint =
+          Boolean(detail?.has_remote_images) || mediaStats.externalTotal > 0;
+        const showRemoteImgHint = Boolean(
+          detail && viewMode === 'html' && hasRemoteImagesForHint
         );
         const showSmartStrip =
-          Boolean(activeMail.otp_code) || Boolean(smartActionLink) || showBlockedImgHint;
+          Boolean(activeMail.otp_code) || Boolean(smartActionLink) || showRemoteImgHint;
 
         return (
           <div
@@ -1356,19 +1557,96 @@ export const MessageDetail: React.FC<MessageDetailProps> = React.memo(({
                   </div>
                 )}
 
-                {showBlockedImgHint && (
+                {showRemoteImgHint && (
                   <div className="ml-auto inline-flex items-center gap-1.5 text-[11.3px] text-slate-500 dark:text-tg-muted">
                     <ShieldCheck className="w-3.5 h-3.5 text-amber-500 shrink-0" />
-                    <span className="hidden sm:inline">
-                      {tr('已屏蔽外链图片 ·', 'Images blocked ·')}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => setAllowRemoteImages(true)}
-                      className="text-slate-700 hover:text-tg-accent-ink dark:text-tg-text dark:hover:text-tg-accent-soft font-semibold underline underline-offset-2 cursor-pointer"
-                    >
-                      {tr('显示图片', 'Show Images')}
-                    </button>
+                    {isCustomProxyAccount ? (
+                      remoteImageMode === 'proxy' ? (
+                        <>
+                          <span>
+                            {tr(
+                              mediaStats.externalLoaded > 0
+                                ? `已通过该账号独立代理加载 ${mediaStats.externalLoaded} 张外部图片（零本机直连）`
+                                : '已通过该账号独立代理加载外部图片（零本机直连）',
+                              mediaStats.externalLoaded > 0
+                                ? `Loaded ${mediaStats.externalLoaded} external images via account proxy (no direct connection)`
+                                : 'Loaded external images via account proxy (no direct connection)' 
+                            )}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setRemoteImageMode('strict')}
+                            className="text-slate-700 hover:text-tg-accent-ink dark:text-tg-text dark:hover:text-tg-accent-soft font-semibold underline underline-offset-2 cursor-pointer"
+                          >
+                            {tr('重新屏蔽', 'Block again')}
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          <span>
+                            {tr(
+                              '零外联 · 独立代理邮箱已默认拦截外部图片防暴露本机 IP',
+                              'Zero outbound · Independent proxy mailbox blocks external images by default to protect local IP'
+                            )}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setRemoteImageMode('proxy')}
+                            className="text-slate-700 hover:text-tg-accent-ink dark:text-tg-text dark:hover:text-tg-accent-soft font-semibold underline underline-offset-2 cursor-pointer"
+                          >
+                            {tr('经账号代理加载图片', 'Load via account proxy')}
+                          </button>
+                        </>
+                      )
+                    ) : mediaStats.externalLoaded > 0 ? (
+                      <>
+                        <span>
+                          {mediaStats.externalLoaded > 0
+                            ? tr(
+                                `已加载 ${mediaStats.externalLoaded} 张外部图片`,
+                                `Loaded ${mediaStats.externalLoaded} external images`
+                              )
+                            : tr('外部图片已加载', 'External images loaded')}
+                          {mediaStats.trackersBlocked > 0
+                            ? tr(
+                                ` · 已拦截 ${mediaStats.trackersBlocked} 个追踪像素`,
+                                ` · blocked ${mediaStats.trackersBlocked} trackers`
+                              )
+                            : ''}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setRemoteImageMode('strict')}
+                          className="text-slate-700 hover:text-tg-accent-ink dark:text-tg-text dark:hover:text-tg-accent-soft font-semibold underline underline-offset-2 cursor-pointer"
+                        >
+                          {tr('屏蔽本封图片', 'Block images')}
+                        </button>
+                      </>
+                    ) : remoteImageMode === 'strict' || mediaStatsReported ? (
+                      <>
+                        <span>
+                          {tr('零外联 · 已屏蔽外部图片', 'Zero outbound · External images blocked')}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setRemoteImageMode('always')}
+                          className="text-slate-700 hover:text-tg-accent-ink dark:text-tg-text dark:hover:text-tg-accent-soft font-semibold underline underline-offset-2 cursor-pointer"
+                        >
+                          {tr('显示本封图片', 'Show images in this mail')}
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                        <span>{tr('已允许加载外部图片', 'External images allowed')}</span>
+                        <button
+                          type="button"
+                          onClick={() => setRemoteImageMode('strict')}
+                          className="text-slate-700 hover:text-tg-accent-ink dark:text-tg-text dark:hover:text-tg-accent-soft font-semibold underline underline-offset-2 cursor-pointer"
+                        >
+                          {tr('屏蔽本封图片', 'Block images')}
+                        </button>
+                      </>
+                    )}
                   </div>
                 )}
               </div>
@@ -1435,7 +1713,7 @@ export const MessageDetail: React.FC<MessageDetailProps> = React.memo(({
                 <MailSandboxFrame
                   frameKey={`${detail.id}-${showTranslated ? transMode : 'orig'}-${transRev}-${
                     effectiveMailDark ? 'dark' : 'light'
-                  }-${allowRemoteImages ? 'img1' : 'img0'}-${hostApp ? 'host1' : 'host0'}`}
+                  }-${remoteImageMode}-${hostApp ? 'host1' : 'host0'}`}
                   contentIdentity={String(detail.id)}
                   title={`message-${detail.id}`}
                   src={iframeSrc}
@@ -1473,6 +1751,8 @@ export const MessageDetail: React.FC<MessageDetailProps> = React.memo(({
                       attachments={detail.attachments}
                       resolvedTheme="light"
                       allowRemoteImages={allowRemoteImages}
+                      remoteImageMode={remoteImageMode}
+                      onRemoteMediaStats={handleRemoteMediaStats}
                       collapsible={false}
                     />
                   </div>
@@ -1484,6 +1764,8 @@ export const MessageDetail: React.FC<MessageDetailProps> = React.memo(({
                     attachments={detail.attachments}
                     resolvedTheme={resolvedTheme}
                     allowRemoteImages={allowRemoteImages}
+                    remoteImageMode={remoteImageMode}
+                    onRemoteMediaStats={handleRemoteMediaStats}
                     collapsible={false}
                   />
                 )

@@ -77,6 +77,15 @@ check_consistency() {
   check_item "README.md" "$rm_zh_ver" "$CURRENT_TAG"
   check_item "README.en.md" "$rm_en_ver" "$CURRENT_TAG"
   check_item "install.sh" "$inst_ver" "$CURRENT_TAG" "install.sh (examples)"
+  if [ -f Formula/maillite-onlyin.rb ]; then
+    fm_ver="$(sed -n 's/^[[:space:]]*version "\([^"]*\)".*/\1/p' Formula/maillite-onlyin.rb | head -n 1)"
+    if [ "$fm_ver" = "$CURRENT_VER" ]; then
+      printf "  [OK]   %-34s %s\n" "Formula/maillite-onlyin.rb" "$fm_ver"
+    else
+      printf "  [INFO] %-34s Formula=%s (run --sync-formula after GitHub Release %s is live)\n" \
+        "Formula/maillite-onlyin.rb" "$fm_ver" "$CURRENT_TAG"
+    fi
+  fi
   return "$status"
 }
 
@@ -140,6 +149,41 @@ rewrite_file "README.md" '/maillite-onlyin-v[0-9][^[:space:]]*-darwin-arm64\.tar
 rewrite_file "README.en.md" '/maillite-onlyin-v[0-9][^[:space:]]*-darwin-arm64\.tar\.gz/ { gsub(/maillite-onlyin-v[0-9][^[:space:]]*-darwin-arm64\.tar\.gz/, "maillite-onlyin-" tag "-darwin-arm64.tar.gz") } { print }'
 rewrite_file "install.sh" '/--version v[0-9][0-9A-Za-z.-]*/ { gsub(/--version v[0-9][0-9A-Za-z.-]*/, "--version " tag) } /\(e\.g\. v[0-9][0-9A-Za-z.-]*\)/ { gsub(/\(e\.g\. v[0-9][0-9A-Za-z.-]*\)/, "(e.g. " tag ")") } { print }'
 
+# Automatically stamp [Unreleased] in CHANGELOG.md with the new release tag & date if not already present
+if [ -f "CHANGELOG.md" ] && ! grep -Fq "## [${NEW_TAG}]" "CHANGELOG.md"; then
+  REL_DATE="$(date +%Y-%m-%d)"
+  cl_tmp="$(mktemp "CHANGELOG.md.tmp.XXXXXX")"
+  cp -p "CHANGELOG.md" "$cl_tmp"
+  if awk -v tag="$NEW_TAG" -v dt="$REL_DATE" '
+    /^## \[Unreleased\]/ && !stamped {
+      print "## [Unreleased]"
+      print ""
+      print "---"
+      print ""
+      print "## [" tag "] - " dt
+      stamped = 1
+      next
+    }
+    { print }
+  ' "CHANGELOG.md" > "$cl_tmp"; then
+    mv "$cl_tmp" "CHANGELOG.md"
+  else
+    rm -f "$cl_tmp"
+    exit 1
+  fi
+  echo "  [STAMP]  CHANGELOG.md                       ## [${NEW_TAG}] - ${REL_DATE}"
+fi
+
 CURRENT_TAG="$(read_current_tag)"
 CURRENT_VER="${CURRENT_TAG#v}"
 check_consistency
+
+cat <<EOF
+
+==> Next steps to cut standalone maillite-onlyin release ${NEW_TAG}:
+  1. make test && make build
+  2. git add -A && git commit -m "chore(release): bump version to ${NEW_TAG}"
+  3. git tag ${NEW_TAG} && git push origin main ${NEW_TAG}
+  4. Wait for GitHub Actions Release workflow to finish, then refresh Homebrew Formula:
+     ./scripts/bump-version.sh --sync-formula ${NEW_TAG}
+EOF

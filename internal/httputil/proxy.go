@@ -1,13 +1,19 @@
 package httputil
 
 import (
+	"bufio"
 	"context"
+	"crypto/tls"
+	"encoding/base64"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"golang.org/x/net/proxy"
@@ -193,6 +199,9 @@ func NewProxyTransport(proxyRaw string, directDialer DialContextFunc) (*http.Tra
 	tr := &http.Transport{
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: 15 * time.Second,
+		IdleConnTimeout:       30 * time.Second,
+		MaxIdleConns:          16,
+		MaxIdleConnsPerHost:   4,
 	}
 
 	if u == nil {
@@ -236,8 +245,357 @@ func NewProxyClient(proxyRaw string, timeout time.Duration, directDialer DialCon
 	if err != nil {
 		return nil, err
 	}
+	// 该构造器服务于短生命周期请求：关闭 Keep-Alive 并兜底空闲超时，
+	// 避免一次性 Transport 把空闲连接与读协程长期滞留在进程内（Go 中 IdleConnTimeout==0 表示永不过期）
+	tr.DisableKeepAlives = true
+	if tr.IdleConnTimeout <= 0 {
+		tr.IdleConnTimeout = 10 * time.Second
+	}
 	return &http.Client{
 		Transport: tr,
 		Timeout:   timeout,
 	}, nil
+}
+
+type bufferedConn struct {
+	net.Conn
+	r io.Reader
+}
+
+func (c *bufferedConn) Read(p []byte) (int, error) {
+	return c.r.Read(p)
+}
+
+func dialViaProxyPinnedAddr(ctx context.Context, proxyURL *url.URL, pinnedAddr string) (net.Conn, error) {
+	baseDialer := &net.Dialer{
+		Timeout:   10 * time.Second,
+		KeepAlive: 15 * time.Second,
+	}
+	switch proxyURL.Scheme {
+	case "socks5", "socks5h":
+		var auth *proxy.Auth
+		if proxyURL.User != nil {
+			pwd, _ := proxyURL.User.Password()
+			auth = &proxy.Auth{
+				User:     proxyURL.User.Username(),
+				Password: pwd,
+			}
+		}
+		sd, err := proxy.SOCKS5("tcp", proxyURL.Host, auth, baseDialer)
+		if err != nil {
+			return nil, fmt.Errorf("初始化 SOCKS5 代理失败: %w", err)
+		}
+		// pinnedAddr 为字面量 IP:Port，x/net/proxy 发送 ATYP=0x01/0x04 纯 IP 帧，代理端零 DNS 解析
+		if cd, ok := sd.(proxy.ContextDialer); ok {
+			return cd.DialContext(ctx, "tcp", pinnedAddr)
+		}
+		return sd.Dial("tcp", pinnedAddr)
+
+	case "http", "https":
+		rawConn, err := baseDialer.DialContext(ctx, "tcp", proxyURL.Host)
+		if err != nil {
+			return nil, fmt.Errorf("连接 HTTP 代理失败: %w", err)
+		}
+		conn := rawConn
+		if proxyURL.Scheme == "https" {
+			tlsProxy := tls.Client(rawConn, &tls.Config{
+				ServerName: proxyURL.Hostname(),
+				MinVersion: tls.VersionTLS12,
+			})
+			if err := tlsProxy.HandshakeContext(ctx); err != nil {
+				_ = rawConn.Close()
+				return nil, fmt.Errorf("HTTPS 代理 TLS 握手失败: %w", err)
+			}
+			conn = tlsProxy
+		}
+		if deadline, ok := ctx.Deadline(); ok {
+			_ = conn.SetDeadline(deadline)
+		} else {
+			_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+		}
+		var reqBuf strings.Builder
+		reqBuf.WriteString("CONNECT ")
+		reqBuf.WriteString(pinnedAddr)
+		reqBuf.WriteString(" HTTP/1.1\r\nHost: ")
+		reqBuf.WriteString(pinnedAddr)
+		reqBuf.WriteString("\r\n")
+		if proxyURL.User != nil {
+			pwd, _ := proxyURL.User.Password()
+			cred := base64.StdEncoding.EncodeToString([]byte(proxyURL.User.Username() + ":" + pwd))
+			reqBuf.WriteString("Proxy-Authorization: Basic ")
+			reqBuf.WriteString(cred)
+			reqBuf.WriteString("\r\n")
+		}
+		reqBuf.WriteString("\r\n")
+		if _, err := io.WriteString(conn, reqBuf.String()); err != nil {
+			_ = conn.Close()
+			return nil, fmt.Errorf("发送代理 CONNECT 失败: %w", err)
+		}
+		br := bufio.NewReader(conn)
+		resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
+		if err != nil {
+			_ = conn.Close()
+			return nil, fmt.Errorf("读取代理 CONNECT 响应失败: %w", err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			_ = conn.Close()
+			return nil, fmt.Errorf("代理拒绝 CONNECT 隧道: HTTP %d", resp.StatusCode)
+		}
+		_ = conn.SetDeadline(time.Time{})
+		if br.Buffered() > 0 {
+			return &bufferedConn{Conn: conn, r: io.MultiReader(io.LimitReader(br, int64(br.Buffered())), conn)}, nil
+		}
+		return conn, nil
+	default:
+		return nil, fmt.Errorf("不支持的代理协议: %s", proxyURL.Scheme)
+	}
+}
+
+type connClosingBody struct {
+	io.ReadCloser
+	conn net.Conn
+}
+
+func (b *connClosingBody) Close() error {
+	err := b.ReadCloser.Close()
+	_ = b.conn.Close()
+	return err
+}
+
+type pinnedHTTPProxyRoundTripper struct {
+	base          *http.Transport
+	proxyURL      *url.URL
+	resolvePinned func(host string) (netip.AddrPort, error)
+}
+
+// CloseIdleConnections 让 http.Client.CloseIdleConnections 能穿透到内层 Transport 清理空闲连接
+func (p *pinnedHTTPProxyRoundTripper) CloseIdleConnections() {
+	if p != nil && p.base != nil {
+		p.base.CloseIdleConnections()
+	}
+}
+
+func (p *pinnedHTTPProxyRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req == nil || req.URL == nil || !strings.EqualFold(req.URL.Scheme, "http") {
+		return p.base.RoundTrip(req)
+	}
+	origHost := req.URL.Hostname()
+	if origHost == "" {
+		return nil, fmt.Errorf("明文 HTTP 请求缺少主机名")
+	}
+	ap, err := p.resolvePinned(origHost)
+	if err != nil || !ap.IsValid() {
+		return nil, fmt.Errorf("目标主机未通过公网 IP 预检: %w", err)
+	}
+	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 15 * time.Second}
+	rawConn, err := dialer.DialContext(req.Context(), "tcp", p.proxyURL.Host)
+	if err != nil {
+		return nil, fmt.Errorf("连接 HTTP 代理失败: %w", err)
+	}
+	conn := rawConn
+	if p.proxyURL.Scheme == "https" {
+		tlsProxy := tls.Client(rawConn, &tls.Config{
+			ServerName: p.proxyURL.Hostname(),
+			MinVersion: tls.VersionTLS12,
+		})
+		if hErr := tlsProxy.HandshakeContext(req.Context()); hErr != nil {
+			_ = rawConn.Close()
+			return nil, fmt.Errorf("HTTPS 代理 TLS 握手失败: %w", hErr)
+		}
+		conn = tlsProxy
+	}
+	if deadline, ok := req.Context().Deadline(); ok {
+		_ = conn.SetDeadline(deadline)
+	} else {
+		_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
+	}
+
+	// Host 头必须保留原始虚拟主机名与非默认端口（req.URL.Host 含 :Port），不能只写 Hostname() 丢掉非 80 端口
+	hostHeader := strings.TrimSpace(req.Host)
+	if hostHeader == "" {
+		hostHeader = req.URL.Host
+	}
+	if hostHeader == "" {
+		hostHeader = origHost
+	}
+	if strings.ContainsAny(hostHeader, "\r\n\t ") {
+		_ = conn.Close()
+		return nil, fmt.Errorf("非法 Host 请求头")
+	}
+
+	// 请求体：已知长度直接流式透传并补 Content-Length；长度未知时先完整读入内存再显式声明字节数，
+	// 不能像旧实现那样只写请求头而丢弃 req.Body（否则经 HTTP 代理的 POST/OAuth/推送请求全部丢载荷）
+	var bodyBytes []byte
+	hasStreamBody := false
+	if req.Body != nil && req.Body != http.NoBody {
+		if req.ContentLength > 0 {
+			hasStreamBody = true
+		} else {
+			buf, bErr := io.ReadAll(io.LimitReader(req.Body, 8<<20))
+			if bErr != nil {
+				_ = conn.Close()
+				return nil, bErr
+			}
+			bodyBytes = buf
+		}
+	}
+
+	// RFC 9112 absolute-form：Request-Line 固定使用预验证字面量公网 IP:Port 消除代理端二次 DNS 解析，Host 头保留原始虚拟主机名与端口
+	var wire strings.Builder
+	method := req.Method
+	if method == "" {
+		method = http.MethodGet
+	}
+	wire.WriteString(method)
+	wire.WriteString(" http://")
+	wire.WriteString(ap.String())
+	wire.WriteString(req.URL.RequestURI())
+	wire.WriteString(" HTTP/1.1\r\nHost: ")
+	wire.WriteString(hostHeader)
+	wire.WriteString("\r\nConnection: close\r\n")
+	if hasStreamBody {
+		wire.WriteString("Content-Length: ")
+		wire.WriteString(strconv.FormatInt(req.ContentLength, 10))
+		wire.WriteString("\r\n")
+	} else if bodyBytes != nil {
+		wire.WriteString("Content-Length: ")
+		wire.WriteString(strconv.Itoa(len(bodyBytes)))
+		wire.WriteString("\r\n")
+	}
+	if p.proxyURL.User != nil {
+		pwd, _ := p.proxyURL.User.Password()
+		cred := base64.StdEncoding.EncodeToString([]byte(p.proxyURL.User.Username() + ":" + pwd))
+		wire.WriteString("Proxy-Authorization: Basic ")
+		wire.WriteString(cred)
+		wire.WriteString("\r\n")
+	}
+	for k, vals := range req.Header {
+		if strings.EqualFold(k, "Host") || strings.EqualFold(k, "Connection") || strings.EqualFold(k, "Proxy-Authorization") ||
+			strings.EqualFold(k, "Content-Length") || strings.EqualFold(k, "Transfer-Encoding") {
+			continue
+		}
+		for _, v := range vals {
+			if strings.ContainsAny(k+v, "\r\n") {
+				continue
+			}
+			wire.WriteString(k)
+			wire.WriteString(": ")
+			wire.WriteString(v)
+			wire.WriteString("\r\n")
+		}
+	}
+	wire.WriteString("\r\n")
+	if _, wErr := io.WriteString(conn, wire.String()); wErr != nil {
+		_ = conn.Close()
+		return nil, wErr
+	}
+	if hasStreamBody {
+		if _, cErr := io.CopyN(conn, req.Body, req.ContentLength); cErr != nil {
+			_ = conn.Close()
+			return nil, cErr
+		}
+	} else if bodyBytes != nil {
+		if _, cErr := conn.Write(bodyBytes); cErr != nil {
+			_ = conn.Close()
+			return nil, cErr
+		}
+	}
+	if req.Body != nil && req.Body != http.NoBody {
+		_ = req.Body.Close()
+	}
+	resp, rErr := http.ReadResponse(bufio.NewReader(conn), req)
+	if rErr != nil {
+		_ = conn.Close()
+		return nil, rErr
+	}
+	resp.Body = &connClosingBody{ReadCloser: resp.Body, conn: conn}
+	return resp, nil
+}
+
+// NewPinnedPublicTransport 构造在直连与代理双模式下均强制锁定预验证公网 IP:Port 的安全传输层：
+//   - 直连模式（proxyRaw == ""）：显式禁用环境变量代理（Proxy = nil），拨号至 resolvePinned 返回的公网 IP:Port 并附加内核级 Control 校验；
+//   - 代理模式（HTTP/HTTPS/SOCKS5）：HTTPS 通过 CONNECT/SOCKS5 直接隧道连接字面量公网 IP:Port 并在本机完成原始主机名 TLS SNI 校验；
+//     明文 HTTP 经 HTTP/HTTPS 代理时以字面量公网 IP:80 构造 absolute-form Request-URI 并保留原始 Host 头，彻底消除代理侧二次 DNS 解析引发的 DNS Rebinding。
+func NewPinnedPublicTransport(
+	proxyRaw string,
+	resolvePinned func(host string) (netip.AddrPort, error),
+	directControl func(network, address string, c syscall.RawConn) error,
+) (http.RoundTripper, error) {
+	u, err := NormalizeProxyURL(proxyRaw)
+	if err != nil {
+		return nil, err
+	}
+
+	extractHost := func(addr string) string {
+		if h, _, splitErr := net.SplitHostPort(addr); splitErr == nil {
+			return strings.Trim(h, "[]")
+		}
+		return strings.Trim(addr, "[]")
+	}
+
+	if u == nil {
+		rawDialer := &net.Dialer{
+			Timeout:   10 * time.Second,
+			KeepAlive: 15 * time.Second,
+			Control:   directControl,
+		}
+		return &http.Transport{
+			Proxy:                 nil, // 显式禁用环境变量代理，防止 direct 绕过本地 Control 守护
+			TLSHandshakeTimeout:   10 * time.Second,
+			ResponseHeaderTimeout: 15 * time.Second,
+			DisableKeepAlives:     true,
+			IdleConnTimeout:       10 * time.Second,
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				ap, rErr := resolvePinned(extractHost(addr))
+				if rErr != nil || !ap.IsValid() {
+					return nil, fmt.Errorf("目标主机未通过公网 IP 预检: %w", rErr)
+				}
+				return rawDialer.DialContext(ctx, network, ap.String())
+			},
+		}, nil
+	}
+
+	tr := &http.Transport{
+		Proxy:                 nil,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 15 * time.Second,
+		DisableKeepAlives:     true,
+		IdleConnTimeout:       10 * time.Second,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			ap, rErr := resolvePinned(extractHost(addr))
+			if rErr != nil || !ap.IsValid() {
+				return nil, fmt.Errorf("目标主机未通过公网 IP 预检: %w", rErr)
+			}
+			return dialViaProxyPinnedAddr(ctx, u, ap.String())
+		},
+		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			origHost := extractHost(addr)
+			ap, rErr := resolvePinned(origHost)
+			if rErr != nil || !ap.IsValid() {
+				return nil, fmt.Errorf("目标主机未通过公网 IP 预检: %w", rErr)
+			}
+			tunnelConn, dErr := dialViaProxyPinnedAddr(ctx, u, ap.String())
+			if dErr != nil {
+				return nil, dErr
+			}
+			tlsConn := tls.Client(tunnelConn, &tls.Config{
+				ServerName: origHost,
+				MinVersion: tls.VersionTLS12,
+			})
+			if hErr := tlsConn.HandshakeContext(ctx); hErr != nil {
+				_ = tunnelConn.Close()
+				return nil, hErr
+			}
+			return tlsConn, nil
+		},
+	}
+	if u.Scheme == "http" || u.Scheme == "https" {
+		return &pinnedHTTPProxyRoundTripper{
+			base:          tr,
+			proxyURL:      u,
+			resolvePinned: resolvePinned,
+		}, nil
+	}
+	return tr, nil
 }
